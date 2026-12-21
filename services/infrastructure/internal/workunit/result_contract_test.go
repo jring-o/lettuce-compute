@@ -9,7 +9,48 @@ import (
 
 	"github.com/lettuce-compute/infrastructure/internal/apierror"
 	"github.com/lettuce-compute/infrastructure/internal/leaf"
+	"github.com/lettuce-compute/infrastructure/internal/types"
 )
+
+func TestConfirmReservationsRejectsStaleSpotCheck(t *testing.T) {
+	pool, cleanup := setupTestDB(t)
+	defer cleanup()
+	ctx := t.Context()
+	uid := createTestUser(t, pool, "stale-confirmation")
+	repo := NewPgxWorkUnitRepository(pool)
+	vol := createTestVolunteer(t, pool)
+	single := createActiveTestLeaf(t, pool, &uid, "", "", `{"comparison_mode":"NONE","redundancy_factor":1,"output_schema":{"type":"object"}}`)
+	checked := createActiveTestLeaf(t, pool, &uid, "", "", `{"comparison_mode":"EXACT","redundancy_factor":1,"spot_check_enabled":true,"spot_check_percentage":20}`)
+	// The replica sampled both first reservations under its old EXACT snapshot.
+	stale := mustQueuedWU(t, ctx, repo, single)
+	valid := mustQueuedWU(t, ctx, repo, checked)
+	ordinary := mustQueuedWU(t, ctx, repo, single)
+	hold := func(wu *WorkUnit, spot bool) FlushReservation {
+		return FlushReservation{WorkUnitID: wu.ID, VolunteerID: vol, DeadlineSeconds: wu.DeadlineSeconds,
+			ReservedUntil: time.Now().Add(time.Minute), SpotCheck: spot}
+	}
+	landed, err := repo.FlushReservations(ctx, []FlushReservation{
+		hold(stale, true), hold(valid, true), hold(ordinary, false), hold(ordinary, true),
+	}, types.ID{}, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(landed) != 2 || !containsFlushedPair(landed, valid.ID, vol) || !containsFlushedPair(landed, ordinary.ID, vol) {
+		t.Errorf("confirmed %d copies, want only the current spot check and ordinary single result", len(landed))
+	}
+	for _, wu := range []*WorkUnit{stale, valid, ordinary} {
+		var spot bool
+		var holds int
+		if err := pool.QueryRow(ctx, `SELECT spot_check,
+			(SELECT count(*) FROM work_unit_assignment_history WHERE work_unit_id=wu.id)
+			FROM work_units wu WHERE id=$1`, wu.ID).Scan(&spot, &holds); err != nil {
+			t.Fatal(err)
+		}
+		if spot != (wu == valid) || (wu == stale && holds != 0) || (wu != stale && holds != 1) {
+			t.Errorf("stale=%t: spot check %t, reservations %d", wu == stale, spot, holds)
+		}
+	}
+}
 
 func TestSingleResultRejectsStaleSpotCheck(t *testing.T) {
 	pool, cleanup := setupTestDB(t)

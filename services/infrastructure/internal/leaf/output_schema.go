@@ -111,8 +111,20 @@ func CompileJSONSchema(raw []byte) (*CompiledJSONSchema, error) {
 	if extra, err := dec.Token(); err != io.EOF {
 		return nil, fmt.Errorf("unexpected trailing JSON token in schema: %v", extra)
 	}
-	if err := checkDecimalBounds(rootRaw); err != nil {
+	var expansion int
+	if err := checkDecimalBounds(rootRaw, &expansion); err != nil {
 		return nil, err
+	}
+	// JSONB prints decimals without exponents. Account for those bytes
+	// before accepting the schema, without constructing the expanded text.
+	if len(raw)+expansion > MaxOutputSchemaBytes {
+		var compact bytes.Buffer
+		if err := json.Compact(&compact, raw); err != nil {
+			return nil, err
+		}
+		if compact.Len()+expansion > MaxOutputSchemaBytes {
+			return nil, fmt.Errorf("JSON schema exceeds maximum size after decimal expansion (%d bytes)", MaxOutputSchemaBytes)
+		}
 	}
 
 	compiled := &CompiledJSONSchema{
@@ -207,7 +219,7 @@ func ValidateJSONSchemaOutput(vc ValidationConfig, raw []byte) error {
 
 // ValidateValue validates an already-decoded JSON value against the compiled schema.
 func (s *CompiledJSONSchema) ValidateValue(val any) error {
-	if err := checkDecimalBounds(val); err != nil {
+	if err := checkDecimalBounds(val, nil); err != nil {
 		return err
 	}
 	run := schemaEvaluation{CompiledJSONSchema: s, remaining: maxSchemaChecks}
@@ -815,22 +827,26 @@ func matchesJSONType(val any, t string) bool {
 // Check numbers before evaluating any branches. Otherwise a decimal
 // outside the supported range can turn a type failure into a successful
 // oneOf, or slip through in a nested enum or const value.
-func checkDecimalBounds(v any) error {
+func checkDecimalBounds(v any, expansion *int) error {
 	switch x := v.(type) {
 	case json.Number:
-		if !decimalInRange(x) {
+		size, ok := decimalSize(x)
+		if !ok {
 			return fmt.Errorf("JSON number exceeds %d significant digits, %d integer digits, or %d decimal places",
 				maxDecimalDigits, maxDecimalDigits, maxDecimalScale)
 		}
+		if expansion != nil {
+			*expansion += max(0, size-len(x))
+		}
 	case []any:
 		for _, item := range x {
-			if err := checkDecimalBounds(item); err != nil {
+			if err := checkDecimalBounds(item, expansion); err != nil {
 				return err
 			}
 		}
 	case map[string]any:
 		for _, item := range x {
-			if err := checkDecimalBounds(item); err != nil {
+			if err := checkDecimalBounds(item, expansion); err != nil {
 				return err
 			}
 		}
@@ -838,13 +854,13 @@ func checkDecimalBounds(v any) error {
 	return nil
 }
 
-func decimalInRange(n json.Number) bool {
+func decimalSize(n json.Number) (int, bool) {
 	// JSONB expands exponents. Bound the significant digits, integer
 	// width, and scale of that decimal before allocating a rational.
 	// The expanded form can also include a sign and decimal point.
 	s := n.String()
 	if len(s) == 0 || len(s) > maxDecimalDigits+maxDecimalScale+2 {
-		return false
+		return 0, false
 	}
 	mantissa := strings.TrimPrefix(s, "-")
 	var exponent int64
@@ -852,19 +868,32 @@ func decimalInRange(n json.Number) bool {
 		var err error
 		exponent, err = strconv.ParseInt(mantissa[i+1:], 10, 32)
 		if err != nil {
-			return false
+			return 0, false
 		}
 		mantissa = mantissa[:i]
 	}
 	whole, fraction, _ := strings.Cut(mantissa, ".")
 	digits := strings.TrimLeft(whole+fraction, "0")
 	scale := int64(len(fraction)) - exponent
-	return scale <= maxDecimalScale && int64(len(digits))-scale <= maxDecimalDigits &&
-		len(strings.TrimRight(digits, "0")) <= maxDecimalDigits
+	integerDigits := int64(len(digits)) - scale
+	if scale > maxDecimalScale || integerDigits > maxDecimalDigits ||
+		len(strings.TrimRight(digits, "0")) > maxDecimalDigits {
+		return 0, false
+	}
+	size := max(1, int(integerDigits))
+	if len(digits) == 0 {
+		size = 1
+	} else if s[0] == '-' {
+		size++
+	}
+	if scale > 0 {
+		size += 1 + int(scale)
+	}
+	return size, true
 }
 
 func parseJSONRat(n json.Number) (*big.Rat, bool) {
-	if !decimalInRange(n) {
+	if _, ok := decimalSize(n); !ok {
 		return nil, false
 	}
 	return new(big.Rat).SetString(n.String())

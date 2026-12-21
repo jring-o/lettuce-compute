@@ -196,6 +196,8 @@ func TestOutputContractDecimalRoundTrip(t *testing.T) {
 	defer cleanup()
 	ctx := t.Context()
 	o := hlDefaultLeafOpts("Measurement")
+	const raw = `{"value":1e-520}`
+	o.DataConfig.MaxOutputSizeBytes = int64(len(raw))
 	o.ValConfig.ComparisonMode = leaf.ComparisonNone
 	o.ValConfig.OutputSchema = json.RawMessage(`{"type":"object","required":["value"],"properties":{"value":{"type":"number"}}}`)
 	lf := createHLLeaf(t, env, ctx, createTestUser(t, env.pool, ctx, "sci"), o)
@@ -203,7 +205,7 @@ func TestOutputContractDecimalRoundTrip(t *testing.T) {
 	p := genVolunteerKey(t)
 	v := registerHLVolunteer(t, env, ctx, p, "measurement")
 	w := requestWUFromLeafs(t, env, ctx, v, p, []string{lf.ID.String()})
-	submitWUResult(t, env, ctx, v, p, w.WorkUnitId, []byte(`{"value":1e-520}`))
+	submitWUResult(t, env, ctx, v, p, w.WorkUnitId, []byte(raw))
 	var state, verdict string
 	var n, credits int
 	err := env.pool.QueryRow(ctx, `SELECT w.state,r.validation_status,length(r.output_data->>'value'),

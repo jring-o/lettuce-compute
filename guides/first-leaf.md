@@ -763,6 +763,8 @@ The supported subset covers types, required fields, properties, arrays,
 string and numeric bounds, patterns, enum, const, local references, and
 `allOf`, `anyOf`, and `oneOf`. Keep the compact schema within 256 KiB
 and 32 nested levels. The head bounds evaluation depth and total checks.
+The schema size limit includes the digits added when the database
+expands numbers written in scientific notation.
 
 The head compares numbers in a schema as exact decimals. After expanding
 any exponent, keep each value within 512 significant digits, 512 digits

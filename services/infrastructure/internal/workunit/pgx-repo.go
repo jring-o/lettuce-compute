@@ -1913,7 +1913,7 @@ func (r *PgxWorkUnitRepository) confirmReservations(ctx context.Context, recs []
 	}
 	accepted := make([]FlushReservation, 0, len(recs))
 	programs := make(map[FlushedCopy]*leaf.WorkUnitPin)
-	spots := make(map[types.ID]bool)
+	spots := make(map[FlushedCopy]bool)
 	for _, rec := range recs {
 		id := rec.WorkUnitID
 		if class, required := classes[id]; required {
@@ -1923,9 +1923,13 @@ func (r *PgxWorkUnitRepository) confirmReservations(ctx context.Context, recs []
 			classes[id] = rec.HRClass
 		}
 		accepted = append(accepted, rec)
-		spots[id] = rec.SpotCheck
+		cp := FlushedCopy{WorkUnitID: id, VolunteerID: rec.VolunteerID}
+		// The landing query keeps the first offer per subject.
+		if _, seen := spots[cp]; !seen {
+			spots[cp] = rec.SpotCheck
+		}
 		if rec.Program != nil {
-			programs[FlushedCopy{WorkUnitID: id, VolunteerID: rec.VolunteerID}] = rec.Program
+			programs[cp] = rec.Program
 		}
 	}
 	scoped := *r
@@ -1943,10 +1947,10 @@ func (r *PgxWorkUnitRepository) confirmReservations(ctx context.Context, recs []
 		if expected := programs[cp]; expected != nil {
 			selected[id] = expected
 		}
-		if classes[id] != "" || spots[id] {
+		if classes[id] != "" || spots[cp] {
 			ids = append(ids, id)
 			pins = append(pins, classes[id])
-			checks = append(checks, spots[id])
+			checks = append(checks, spots[cp])
 		}
 	}
 	if err := leaf.ConfirmWorkUnitPinsTx(ctx, tx, selected); err != nil {
@@ -1976,12 +1980,19 @@ func (r *PgxWorkUnitRepository) flushCopies(ctx context.Context, recs []FlushRes
 	hosts := make([]*types.ID, len(recs))
 	untils := make([]time.Time, len(recs))
 	deadlines := make([]int, len(recs))
+	var spotChecks []bool
 	for i, rec := range recs {
 		ids[i] = rec.WorkUnitID
 		vols[i] = rec.VolunteerID
 		hosts[i] = rec.HostID
 		untils[i] = rec.ReservedUntil
 		deadlines[i] = rec.DeadlineSeconds
+		if rec.SpotCheck {
+			if spotChecks == nil {
+				spotChecks = make([]bool, len(recs))
+			}
+			spotChecks[i] = true
+		}
 	}
 	// Land each in-memory hold as a RESERVED copy row. This is the authoritative
 	// per-volunteer eligibility gate for the normal (non-spot-check) hand-out path —
@@ -2028,9 +2039,9 @@ func (r *PgxWorkUnitRepository) flushCopies(ctx context.Context, recs []FlushRes
 			--      (correlation_group, trust subject) AND per (correlation_group, eff_host)
 			--      in a single batch so two correlated units for one upstream item cannot both
 			--      land for the same principal or machine against the same snapshot.
-			SELECT vd.id, vd.vol, vd.host_id, vd.reserved_until, vd.deadline_seconds
+			SELECT vd.id, vd.vol, vd.host_id, vd.reserved_until, vd.deadline_seconds, vd.spot
 			FROM (
-				SELECT u.id, u.vol, u.host_id, u.reserved_until, u.deadline_seconds, u.ord,
+				SELECT u.id, u.vol, u.host_id, u.reserved_until, u.deadline_seconds, u.spot, u.ord,
 				       ROW_NUMBER() OVER (
 				           PARTITION BY u.id, `+subjectExprSQL("dv")+`
 				           ORDER BY u.ord
@@ -2049,8 +2060,8 @@ func (r *PgxWorkUnitRepository) flushCopies(ctx context.Context, recs []FlushRes
 				               ORDER BY u.ord
 				           )
 				       ELSE 1 END AS rn_corr_host
-				FROM unnest($1::uuid[], $2::uuid[], $5::uuid[], $3::timestamptz[], $4::int[])
-				     WITH ORDINALITY AS u(id, vol, host_id, reserved_until, deadline_seconds, ord)
+				FROM unnest($1::uuid[], $2::uuid[], $5::uuid[], $3::timestamptz[], $4::int[], $9::boolean[])
+				     WITH ORDINALITY AS u(id, vol, host_id, reserved_until, deadline_seconds, spot, ord)
 				JOIN volunteers dv ON dv.id = u.vol
 				JOIN work_units du ON du.id = u.id
 			) vd
@@ -2063,6 +2074,10 @@ func (r *PgxWorkUnitRepository) flushCopies(ctx context.Context, recs []FlushRes
 		JOIN volunteers vv ON vv.id = v.vol
 		`+programJoinSQL+`
 		WHERE `+countableCoverageSQL("v.id")+` < `+effTargetWuL+`
+		  -- Recheck a cached sampling decision in the post-lock snapshot,
+		  -- before creating either a reservation or a spot-check stamp.
+		  -- Ordinary batches omit the flags and unnest pads them with NULL.
+		  AND (v.spot IS NOT TRUE OR l.validation_config->>'comparison_mode' IS DISTINCT FROM $10)
 		  -- Copy budget not exhausted (capsNotExhaustedSQL — TB-35): the landing twin of the
 		  -- refill gates. A stale staged candidate whose budget was exhausted after refill
 		  -- must not land one more row past the ceiling; the refused hold is voided.
@@ -2162,6 +2177,7 @@ func (r *PgxWorkUnitRepository) flushCopies(ctx context.Context, recs []FlushRes
 		r.trustDispatch.GateEnabled,
 		r.trustDispatch.DefaultMinCorroborators,
 		r.trustDispatch.DefaultFloor,
+		spotChecks, leaf.ComparisonNone,
 	)
 	if err != nil {
 		return nil, apierror.Internal("failed to flush reservations", err)

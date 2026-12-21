@@ -149,3 +149,15 @@ func TestSchemaDecimalBounds(t *testing.T) {
 		t.Error("literal enum member bypassed the decimal limit")
 	}
 }
+
+func TestSchemaDecimalExpansionLimit(t *testing.T) {
+	const prefix = `{"const":[`
+	large := prefix + strings.Repeat("1e-520,", 510) + "1]}"
+	if err := ValidateOutputSchemaConfig(json.RawMessage(large)); err == nil {
+		t.Fatalf("accepted %d bytes that expand beyond the schema limit", len(large))
+	}
+	small := prefix + strings.Repeat("1e-520,", 500) + "1]}"
+	if err := ValidateOutputSchemaConfig(json.RawMessage(small)); err != nil {
+		t.Fatalf("valid schema near decimal limit: %v", err)
+	}
+}
