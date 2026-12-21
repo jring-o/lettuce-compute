@@ -2309,6 +2309,8 @@ func TestContainerRuntime_VRAMLimitEnv(t *testing.T) {
 	mock := &MockDockerClient{}
 	dataDir := t.TempDir()
 	cr := NewContainerRuntimeWithClient(dataDir, logger, mock)
+	cr.SetBackend(BackendDocker)
+	cr.SetGPUPlatformForTest("linux")
 	cr.SetGPUs([]*GpuDetectionResult{
 		{Model: "NVIDIA RTX 3080", Vendor: "nvidia", VRAMMB: 10240},
 	})
