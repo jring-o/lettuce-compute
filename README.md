@@ -316,7 +316,7 @@ See [guides/first-leaf.md](guides/first-leaf.md) for a full walkthrough and two 
 
 | Service | Role |
 |---|---|
-| **infrastructure** (Go, REST + gRPC) | Dispatch, validation, credit, attestations. Runs as N replicas, but each keeps checkpoint files on its own disk. |
+| **infrastructure** (Go, REST + gRPC) | Dispatch, validation, credit, and attestations. The production Compose stack shares a checkpoint volume among replicas on one host. Replicas on separate hosts need shared storage. |
 | **postgres** | Leafs, work units, results, volunteers, credit ledger |
 | **redis** | Shared replay-dedup and rate-limit state across replicas |
 | **dashboard** (Next.js) | Accounts and API keys, visualization, browser volunteering, public leaf browser |

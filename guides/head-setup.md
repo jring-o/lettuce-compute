@@ -25,7 +25,7 @@ A production head is six containers behind one domain, all traffic on port 443:
 | Container | What it does |
 |-----------|--------------|
 | **postgres** | PostgreSQL database — stores leafs, work units, results, volunteers |
-| **infrastructure** | Go server — task distribution, result validation, credit tracking. Runs as N stateless replicas — scale with `--scale infrastructure=N` (default 1). |
+| **infrastructure** | Go server — task distribution, result validation, credit tracking. Same-host replicas share a checkpoint volume. Scale with `--scale infrastructure=N` (default 1). |
 | **redis** | Shared store for the cross-replica replay dedup + rate-limit buckets. Used when you run more than one `infrastructure` replica (see [Horizontal scale-out](#horizontal-scale-out)). |
 | **dashboard** | Next.js web app — public leaf browser + admin console |
 | **registry** | OCI image registry — hosts container images for container leafs |
@@ -573,6 +573,12 @@ wget -qO profile.pb.gz --header "Authorization: Bearer $LETTUCE_ADMIN_API_KEY" "
 
 ### Update to the latest version
 
+**First upgrade from container-local checkpoints.** Before replacing *any*
+infrastructure container, follow [Move existing checkpoints](#move-existing-checkpoints)
+below. The old containers hold the only copies of those files. Even one
+replica can lose progress on recreation. If upgrading from an older logging
+setup, save the logs as described below before recreating the containers too.
+
 ```bash
 git pull
 docker compose -f compose.production.yaml build infrastructure
@@ -1105,10 +1111,77 @@ is lost.
 > volunteers to run `lettuce-volunteer update` and restart. Updated clients re-register,
 > receive an issued id automatically, and continue with no manual steps.
 
+### Move existing checkpoints
+
+For the first upgrade, pull the code and build the new images but wait to run
+`up`. Use the same Compose project name and host as the old deployment. In a
+maintenance window, stop all infrastructure replicas together and keep their
+containers. These examples use Bash and Docker Compose from the repository
+root. Keep the backup outside the repository on a protected filesystem.
+
+```bash
+set -euo pipefail
+umask 077
+dc() { docker compose -f compose.production.yaml "$@"; }
+backup=$(mktemp -d "$HOME/lettuce-backup.XXXXXXXX")
+echo "$backup"
+dc stop infrastructure
+dc exec -T postgres pg_dump -U lettuce lettuce > "$backup/backup.sql"
+dc exec -T postgres psql -X -v ON_ERROR_STOP=1 -U lettuce -d lettuce -Atc \
+  "SELECT checksum_sha256 || '  ' || storage_key FROM file_uploads WHERE file_type = 'CHECKPOINT'" \
+  > "$backup/checksums"
+dc ps -aq infrastructure
+```
+
+If `checksums` is empty, there is no published checkpoint to move. Continue
+with the update. Otherwise, repeat this copy for **each** stopped replica
+using its ID from the last command. A replica that never saved a checkpoint
+may have no such directory. Keep each copy separate.
+
+```bash
+replica=REPLACE_WITH_CONTAINER_ID
+mkdir "$backup/$replica"
+docker cp "$replica:/app/data/checkpoints/." "$backup/$replica/"
+```
+
+Collect just the files matching the database. If two replicas have the same
+path with different bytes, only the copy with the recorded digest qualifies.
+Stop on any missing or mismatched file and recover it from another replica or
+backup before proceeding. Keep the old containers until verification passes.
+
+```bash
+mkdir "$backup/staged"
+while read -r digest file; do
+  for src in "$backup"/*/"$file"; do
+    if [ -f "$src" ] && [ "$(sha256sum < "$src" | cut -d' ' -f1)" = "$digest" ]; then
+      install -D -m 600 "$src" "$backup/staged/$file"
+      break
+    fi
+  done
+done < "$backup/checksums"
+(cd "$backup/staged" && sha256sum -c "$backup/checksums")
+tar -C "$backup/staged" -cf "$backup/checkpoints.tar" checkpoints
+```
+
+Use [Restore checkpoint files](#restore-checkpoint-files) to populate the new
+volume, then finish the update with `dc up -d`. Never run a mix of old
+container-local writers and new shared-volume writers during this move.
+
 ### Horizontal scale-out
 
-The head is **stateless** and can run as **N replicas** behind Caddy against one
-shared Postgres. The replica count is a single number.
+Replicas share PostgreSQL and the same writable checkpoint files. Production
+Compose mounts `checkpoint_data` at `/app/data/checkpoints` on every replica.
+Each database storage key is relative to that root, including its leading
+`checkpoints/` directory. Use the same Compose project and engine for
+all replicas. Keep the volume when updating or restarting. Avoid `down -v`.
+
+**Multiple hosts.** A local volume with the same name on a second host holds
+different data. Before enabling resumable jobs across hosts, mount the same
+durable, read-write filesystem at the checkpoint root on *every* host. The
+filesystem must make closed writes visible to every reader and allow UID/GID
+10001:10001 to create, read, and remove files. Check this by saving through
+one replica and restoring through another after a restart. Without shared
+storage, keep all replicas on one host.
 
 ```bash
 # In .env:
@@ -1124,7 +1197,7 @@ docker compose -f compose.production.yaml up -d --build --scale infrastructure=2
 > on the `up` command. (Docker Compose v2 honors `HEAD_REPLICAS` via `deploy.replicas`;
 > `--scale` works on both, so prefer it.)
 
-That's the whole change. Caddy fans out volunteer gRPC and the REST API across all
+Caddy fans out volunteer gRPC and the REST API across all
 replicas automatically (dynamic upstreams), so you never edit the `Caddyfile` to
 scale. Each replica:
 
@@ -1212,14 +1285,56 @@ keyed on the proxy IP and the whole fleet is throttled together.
 
 ### Back up
 
-Two things need backing up, and they are not equivalent. The database can be dumped
-and restored routinely; the signing key is a single irreplaceable file.
+Keep three things together. Back up PostgreSQL and the checkpoint volume
+at the same point in time. Protect the signing key separately as described
+below. A database dump stores checkpoint paths and checksums only.
+
+For a consistent backup of an upgraded deployment, run the first command
+block in [Move existing checkpoints](#move-existing-checkpoints) to stop
+writers and save the dump and checksum list. Then run the following.
+Keep the archive, checksum list, and dump together off the host.
 
 ```bash
-# Database
-docker compose -f compose.production.yaml exec postgres \
-  pg_dump -U lettuce lettuce > backup.sql
+dc run --rm --no-deps -T --entrypoint sh infrastructure -ec \
+  'cd /app/data/checkpoints && tar -cf - .' > "$backup/checkpoints.tar"
+dc start infrastructure
 ```
+
+#### Restore checkpoint files
+
+Keep all infrastructure replicas stopped. For disaster recovery, restore
+the matching database dump first. For the first upgrade, leave the existing
+database in place. Use the `dc` function above and set `backup` to the
+directory containing the archive and checksum list. The new image prepares
+the mount for UID/GID 10001:10001. Restore as that user to an **empty**
+volume. If the ownership check fails, fix the mount on the storage host
+before starting any replica.
+
+```bash
+dc run --rm --no-deps -T --entrypoint sh infrastructure -ec '
+  cd /app/data/checkpoints
+  test "$(stat -c %u:%g .)" = 10001:10001
+  test -w . && test -z "$(ls -A .)" || exit 1
+  tar -xf -
+' < "$backup/checkpoints.tar"
+if [ -s "$backup/checksums" ]; then
+  dc run --rm --no-deps -T --entrypoint sh infrastructure -ec \
+    'cd /app/data/checkpoints && sha256sum -c -' < "$backup/checksums"
+fi
+```
+
+The head keeps the latest checkpoint per work unit and volunteer. A newer
+save replaces that volunteer's older file. Cleanup after a CLI submission
+is best effort. A browser submission or background check can finish a unit
+without removing its checkpoints. Before backup, check the volume for files
+absent from the checksum list and review checkpoint rows on finished units.
+Keep any uncertain files until you verify the database and backup together.
+
+A `checkpoint unavailable` warning names a missing or damaged file.
+Check that every replica sees the same mount, verify that file against the
+database checksum, and restore the matching bytes from backup. Volunteers
+without a usable checkpoint can restart from the beginning. A later save or
+cleanup can supersede the old row, so check it before restoring a single file.
 
 #### Signing key — backup & restore
 
