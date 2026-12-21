@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"sync"
 	"testing"
 
 	"github.com/google/uuid"
@@ -395,6 +396,37 @@ func TestCursorGuardAbortsConcurrentTick(t *testing.T) {
 	}
 	if c := leafCursor(t, pool, leafID); c.TotalGenerated != 100 {
 		t.Errorf("cursor changed under a guarded-abort: %+v", c)
+	}
+}
+
+func TestConcurrentRefillScansPastFirstPage(t *testing.T) {
+	pool, cleanup := setupGenTestDB(t)
+	defer cleanup()
+	ctx := context.Background()
+	id := insertLazyLeaf(t, pool, "MONTE_CARLO", lazyMCDataConfig("sequential", 1, 1, 1), false)
+	// A full page of newer eager leaves, including tied creation times.
+	_, err := pool.Exec(ctx, `
+		INSERT INTO leafs (id, name, slug, description, state, task_pattern, execution_config,
+			validation_config, fault_tolerance_config, data_config, credit_config,
+			resource_requirements, is_ongoing, visibility, creator_id, created_at)
+		SELECT gen_random_uuid(), name, 'eager-' || n, description, state, task_pattern, execution_config,
+			validation_config, fault_tolerance_config, '{"generation_mode":"eager"}'::jsonb, credit_config,
+			resource_requirements, is_ongoing, visibility, creator_id, created_at + interval '1 second'
+		FROM leafs CROSS JOIN generate_series(1, 200) AS n WHERE id = $1`, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	one, _ := newGenManager(pool)
+	two, _ := newGenManager(pool)
+	var scans sync.WaitGroup
+	scans.Go(func() { one.ScanProjectsForTest(ctx) })
+	scans.Go(func() { two.ScanProjectsForTest(ctx) })
+	scans.Wait()
+	if units, batches := countWorkUnits(t, pool, id), countBatches(t, pool, id); units != 1 || batches != 1 {
+		t.Fatalf("concurrent refill at position 201: %d units in %d batches, want 1 in 1", units, batches)
+	}
+	if got := leafCursor(t, pool, id).TotalGenerated; got != 1 {
+		t.Errorf("generation cursor advanced to %d, want 1", got)
 	}
 }
 
