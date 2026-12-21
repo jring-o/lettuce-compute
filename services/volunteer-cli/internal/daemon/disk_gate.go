@@ -331,6 +331,9 @@ func (d *Daemon) wireArtifactBudget(rt runtime.Runtime) {
 // today (see DiskAllowanceGBToCover), computed from the gate's own inputs so
 // the API verdict and the disk-gate notice quote the same figure.
 func (d *Daemon) leafRaiseToGB(leaf CachedLeafInfo) int {
+	if leaf.HasPinnedAlternatives {
+		return int((leafDiskNeedMB(leaf) + 1023) / 1024)
+	}
 	need, isContainer, cached := d.leafDiskGateInputs(leaf)
 	cost := d.localDiskNeed(leaf, need, isContainer, cached)
 	return int((max(need, cost.usedMB+cost.extraMB) + 1023) / 1024)
@@ -342,6 +345,18 @@ func (d *Daemon) leafRaiseToGB(leaf CachedLeafInfo) int {
 // that don't).
 func (d *Daemon) leafDiskGate(leaf CachedLeafInfo) (bool, string) {
 	if d.limiter == nil {
+		return true, ""
+	}
+	if leaf.HasPinnedAlternatives {
+		// The leaf estimate includes files we may already have. Only the
+		// actual assignment can tell us which bytes to deduct. Keep the
+		// absolute free-space floor and the common capacity requirement.
+		if err := d.limiter.CheckDiskSpace(d.cfg.DataDir, DiskFloorMB); err != nil {
+			return false, err.Error()
+		}
+		if rr := leaf.ResourceRequirements; rr != nil && rr.MinDiskMB > int64(d.cfg.ResourceLimits.MaxDiskGB)*1024 {
+			return false, fmt.Sprintf("leaf requires %d MB of disk allowance", rr.MinDiskMB)
+		}
 		return true, ""
 	}
 
@@ -383,7 +398,20 @@ func (d *Daemon) leafImageCached(leaf CachedLeafInfo) bool {
 	if leaf.ExecutionSpec == nil || leaf.ExecutionSpec.Image == "" {
 		return false
 	}
-	return d.enabledImagesCached()[leaf.ExecutionSpec.Image]
+	image := leaf.ExecutionSpec.Image
+	if cached, known := d.enabledImagesCached()[image]; known {
+		return cached
+	}
+	// An older pinned image may not appear in the public catalog.
+	if d.runtimeRegistry != nil {
+		if cr, ok := d.runtimeRegistry.GetRuntime("container").(*runtime.ContainerRuntime); ok && cr.Client() != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			exists, err := cr.Client().ImageExists(ctx, image)
+			return err == nil && exists
+		}
+	}
+	return false
 }
 
 // enabledImagesCached returns image ref -> already-pulled for every enabled

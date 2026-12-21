@@ -1797,6 +1797,11 @@ func (d *Daemon) leafNeedsAbsentGPU(leaf CachedLeafInfo) bool {
 	if !d.HasGPU() {
 		return true
 	}
+	if leaf.HasPinnedAlternatives {
+		// The common requirement says a GPU is needed. Only the
+		// assignment identifies which runtime must be able to bind it.
+		return false
+	}
 	return !d.gpuFits(leafShapeUnit(leaf), false)
 }
 
@@ -2545,6 +2550,9 @@ func (d *Daemon) leafOfUnit(wu *runtime.WorkUnit) CachedLeafInfo {
 		return CachedLeafInfo{}
 	}
 	if l, ok := d.cachedLeaf(wu.LeafID); ok {
+		if l.HasPinnedAlternatives {
+			return l.assignmentShape(wu)
+		}
 		return l
 	}
 	return CachedLeafInfo{ID: wu.LeafID}
@@ -5171,6 +5179,20 @@ func (leaf CachedLeafInfo) fetchShape() CachedLeafInfo {
 			rr.GPUType = "" // from the current execution config
 			leaf.ResourceRequirements = &rr
 		}
+	}
+	return leaf
+}
+
+// assignmentShape resolves a mixed queue to the program on this copy.
+// The catalog still supplies the leaf's common CPU and disk requirements.
+func (leaf CachedLeafInfo) assignmentShape(wu *runtime.WorkUnit) CachedLeafInfo {
+	leaf = leaf.fetchShape()
+	leaf.HasPinnedAlternatives = false
+	spec := wu.ExecutionSpec
+	leaf.ExecutionSpec = &CachedExecutionSpec{
+		Binaries: spec.Binaries, Image: spec.Image, GPURequired: spec.GPURequired,
+		GPUType: spec.GPUType, MaxMemoryMB: spec.MaxMemoryMB, MaxDiskMB: spec.MaxDiskMB,
+		NetworkAccess: spec.NetworkAccess, SharedArtifacts: spec.SharedArtifacts,
 	}
 	return leaf
 }

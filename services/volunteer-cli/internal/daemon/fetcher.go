@@ -1094,7 +1094,7 @@ func (f *Fetcher) fetchRound(ctx context.Context) (fetchRound, error) {
 			// after repeated abandons, skip it BEFORE issuing RequestWorkUnit.
 			// This pre-request skip is the load-bearing stop for the
 			// grab->abandon churn and the head-side reassignment burn.
-			if reqRt := requiredRuntimeForLeaf(leaf); f.runtimePaused(reqRt) {
+			if reqRt := requiredRuntimeForLeaf(leaf); reqRt != "" && f.runtimePaused(reqRt) {
 				f.logger.Debug("fetcher: skipping leaf for paused runtime", "server", head.Name, "leaf_slug", leaf.Slug, "runtime", reqRt)
 				continue
 			}
@@ -1134,7 +1134,7 @@ func (f *Fetcher) fetchRound(ctx context.Context) (fetchRound, error) {
 			// A leaf whose units cannot finish before their deadline on this
 			// machine is not asked for; the daemon's notice names it and what
 			// would help (deadline_skip.go).
-			if f.leafDeadlineGateFn != nil {
+			if !leaf.HasPinnedAlternatives && f.leafDeadlineGateFn != nil {
 				if ok, reason := f.leafDeadlineGateFn(leaf); !ok {
 					f.logger.Debug("fetcher: skipping leaf this machine cannot finish before its deadline", "server", head.Name, "leaf_slug", leaf.Slug, "reason", reason)
 					continue
@@ -1588,6 +1588,16 @@ func (f *Fetcher) bufferBatch(ctx context.Context, head *ServerConnection, leaf 
 		}
 		f.logger.Debug("fetcher: selected runtime", "work_unit_id", wu.ID, "runtime_type", fmt.Sprintf("%T", rt))
 
+		// An earlier pin can use a different image and shared files. Apply
+		// the disk gate to those bytes before work directories or pulls.
+		if leaf.HasPinnedAlternatives && f.leafDiskGateFn != nil {
+			if ok, reason := f.leafDiskGateFn(leaf.assignmentShape(wu)); !ok {
+				f.giveBackWorkUnit(ctx, head, wu, reason)
+				returned++
+				continue
+			}
+		}
+
 		f.logger.Debug("fetcher: preparing work unit", "work_unit_id", wu.ID)
 		// A buffered (reserved) unit is leased purely via its reservation window
 		// (reserved_until), not a per-task heartbeat, so a long image pull no longer
@@ -1823,6 +1833,9 @@ func isContainerUnit(wu *runtime.WorkUnit) bool {
 // a wasm binary is present and no image; else native. Used to decide whether a
 // leaf must be skipped because its runtime is paused.
 func requiredRuntimeForLeaf(leaf CachedLeafInfo) string {
+	if leaf.HasPinnedAlternatives {
+		return "" // wait for the runtime on the pinned copy
+	}
 	spec := leaf.ExecutionSpec
 	if spec == nil {
 		return "native"
