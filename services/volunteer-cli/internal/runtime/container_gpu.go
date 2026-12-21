@@ -25,8 +25,8 @@ type GPUReservations struct {
 	changed     chan struct{}
 	// A failed removal must outlive the slot and its deferred release.
 	// Only the same engine can confirm what happened to the container.
-	retiring map[string]string // work unit ID -> engine socket
-	retireMu sync.Mutex        // serialize retries without holding mu over I/O
+	retiring map[string]ContainerEngineID // work unit ID -> original engine
+	retireMu sync.Mutex                   // serialize retries without holding mu over I/O
 }
 
 type gpuDevice struct {
@@ -292,10 +292,13 @@ func (p *GPUReservations) HoldForRecovery(unit, deviceID string) {
 
 func (p *GPUReservations) ReleaseAfterRecovery(unit string) { p.release(unit) }
 
-func (p *GPUReservations) RecoveryDevice(unit string) (string, bool) {
-	device := p.assigned(unit)
-	if device.card == nil {
-		return "", false
+// PendingGPUCleanup identifies an unresolved container after supervision.
+func (p *GPUReservations) PendingGPUCleanup(unit string) (string, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	_, pending := p.retiring[unit]
+	if d := p.held[unit]; d.card != nil {
+		return d.card.DeviceID, pending
 	}
-	return device.card.DeviceID, true
+	return "", pending
 }

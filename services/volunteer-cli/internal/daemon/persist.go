@@ -45,7 +45,8 @@ type PersistedTask struct {
 	// A worker awaiting confirmed retirement must never be resumed, even
 	// after re-saving its spec writes zero values for previously absent
 	// fields. Keep the original timestamp for the PID ownership check.
-	RetireGPU *gpuRetirement `json:"retire_gpu,omitempty"`
+	GPUEngine        *runtime.ContainerEngineID `json:"gpu_engine,omitempty"`
+	RetireGPU        *gpuRetirement            `json:"retire_gpu,omitempty"`
 	missingGPUFields bool
 	// ContainerID is the engine id of a container unit's container, recorded so
 	// the next launch can unpause and adopt it (a container has no PID to
@@ -73,14 +74,14 @@ func (pt *PersistedTask) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	s := pt.ExecutionSpec
-	if !s.GPURequired && s.GPUType == "" && s.MinGPUVRAMMB == 0 && s.GPUComputeCapability == "" && pt.GPUDeviceID == "" && pt.GPUGrantMB == 0 {
+	if !s.GPURequired && s.GPUType == "" && s.MinGPUVRAMMB == 0 && s.GPUComputeCapability == "" && pt.GPUDeviceID == "" && pt.GPUGrantMB == 0 && pt.GPUEngine == nil {
 		return nil
 	}
 	// A zero memory floor and an empty capability are both legitimate.
 	// The current leaf catalog may describe a different program version.
 	var saved struct {
 		Spec struct {
-			MinGPUVRAMMB *int32
+			MinGPUVRAMMB         *int32
 			GPUComputeCapability *string
 		} `json:"execution_spec"`
 	}

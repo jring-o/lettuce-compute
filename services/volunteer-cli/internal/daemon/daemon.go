@@ -151,8 +151,8 @@ type Daemon struct {
 	// hwMu beside cachedHW.
 	detectedGPUs    []*runtime.GpuDetectionResult
 	gpuReservations runtime.GPUReservations
-	gpuRecoveryMu sync.Mutex
-	retiringGPUs map[string]PersistedTask
+	gpuRecoveryMu   sync.Mutex
+	retiringGPUs    map[string]PersistedTask
 	// A crash can leave a stale buffer entry for a unit already in a slot.
 	// Active state takes precedence during the two startup passes.
 	recoveredGPUUnits map[string]bool
@@ -813,7 +813,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 		ClearBufferState(d.cfg.DataDir)
 
 		// Save preserved tasks to disk for next startup.
-		preserved = append(preserved, d.pendingGPURetirements()...)
+		preserved = d.withGPURetirements(preserved)
 		if len(preserved) > 0 {
 			if err := SaveActiveState(d.cfg.DataDir, preserved); err != nil {
 				d.logger.Error("failed to save active tasks for resume", "error", err)
@@ -1205,8 +1205,7 @@ func (d *Daemon) persistActiveTasks() {
 	if d.slotManager == nil {
 		return
 	}
-	tasks := d.slotManager.GetActivePersistableTasks()
-	tasks = append(tasks, d.pendingGPURetirements()...)
+	tasks := d.withGPURetirements(d.slotManager.GetActivePersistableTasks())
 	if len(tasks) > 0 {
 		if err := SaveActiveState(d.cfg.DataDir, tasks); err != nil {
 			d.logger.Warn("failed to persist active tasks", "error", err)
@@ -5638,8 +5637,17 @@ func (d *Daemon) resumePersistedTasks(ctx context.Context) {
 	// Resolve workers with unverifiable requirements before another
 	// restored task can choose a device, regardless of their order on disk.
 	d.recoveredGPUUnits = make(map[string]bool)
-	for _, pt := range state.Tasks {
+	for i, pt := range state.Tasks {
 		d.recoveredGPUUnits[pt.WorkUnitID] = true
+		if !pt.missingGPUFields && pt.RetireGPU == nil && pt.ExecutionSpec.GPURequired && persistedRuntime(pt.RuntimeName) == runtime.RuntimeContainer {
+			if cr := d.savedGPUEngine(ctx, pt); cr == nil {
+				pt.RetireGPU = &gpuRetirement{SavedAt: state.SavedAt}
+			} else {
+				owner := cr.EngineID()
+				pt.GPUEngine = &owner
+			}
+			state.Tasks[i] = pt
+		}
 		if pt.missingGPUFields || pt.RetireGPU != nil {
 			d.retireSavedGPU(ctx, pt, state.SavedAt, serverByAddr[pt.ServerGRPCAddress])
 		}
@@ -5790,6 +5798,13 @@ func (d *Daemon) resumePersistedTasks(ctx context.Context) {
 		}
 
 		rt := d.runtimeRegistry.GetRuntime(rtName)
+		if pt.GPUEngine != nil {
+			cr, _ := rt.(*runtime.ContainerRuntime)
+			if cr == nil || cr.EngineID() != *pt.GPUEngine {
+				d.retireSavedGPU(ctx, pt, state.SavedAt, conn)
+				continue
+			}
+		}
 		if rt == nil {
 			d.logger.Warn("runtime not available, skipping persisted task",
 				"work_unit_id", pt.WorkUnitID, "runtime", rtName)
@@ -5845,11 +5860,18 @@ func (d *Daemon) resumePersistedTasks(ctx context.Context) {
 		// is gone or not resumable falls through to re-execution, whose Execute
 		// removes the leftover before creating a new one.
 		var adoptedBy *runtime.ContainerRuntime
-		if pt.ContainerID != "" {
+		if pt.ContainerID != "" || pt.GPUEngine != nil {
 			if cr, ok := rt.(*runtime.ContainerRuntime); ok && cr != nil {
 				adopted, err := cr.RestoreContainer(ctx, wu, pt.ContainerID)
 				if err != nil {
-					d.logger.Warn("cannot retire container with old shared files; skipping restart", "work_unit_id", wu.ID, "error", err)
+					d.logger.Warn("cannot confirm old container stopped, skipping restart", "work_unit_id", wu.ID, "error", err)
+					if wu.ExecutionSpec.GPURequired {
+						owner := cr.EngineID()
+						pt.GPUEngine = &owner
+						pt.RetireGPU = &gpuRetirement{SavedAt: state.SavedAt}
+						pt.GPUDeviceID, _ = d.gpuReservations.PendingGPUCleanup(wu.ID)
+						d.keepGPUWorker(pt)
+					}
 					d.slotManager.ReturnSlotID(slotID)
 					continue
 				}

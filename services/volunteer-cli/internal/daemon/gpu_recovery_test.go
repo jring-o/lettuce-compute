@@ -197,10 +197,14 @@ func TestLegacyGPUWorkerSurvivesUncertainIdentity(t *testing.T) {
 	if _, err := child.cmd.Process.Wait(); err != nil {
 		t.Fatal(err)
 	}
+	// Windows may keep the process object visible briefly after Wait.
+	for deadline := time.Now().Add(5 * time.Second); isProcessAliveFunc(child.pid) && time.Now().Before(deadline); {
+		time.Sleep(20 * time.Millisecond)
+	}
 	d2.retryGPUCleanup(t.Context())
 	d2.retryGPUCleanup(t.Context())
 	if mc2.abandonCalls != 1 || !nr2.CanRunGPU(task.ExecutionSpec, true) || len(d2.heldWorkUnitIDs()) != 0 {
-		t.Fatal("confirmed exit did not return the unit exactly once and free the GPU")
+		t.Fatalf("confirmed exit: alive=%t, returns=%d, free=%t, held=%v", isProcessAliveFunc(child.pid), mc2.abandonCalls, nr2.CanRunGPU(task.ExecutionSpec, true), d2.heldWorkUnitIDs())
 	}
 	if state, err := LoadActiveState(d.cfg.DataDir); err != nil || state != nil {
 		t.Fatalf("retired worker still persisted: %v, %v", state, err)
@@ -217,6 +221,10 @@ func (e *gpuRecoveryEngine) ContainerRemove(ctx context.Context, id string) erro
 		return errors.New("engine unavailable")
 	}
 	return e.tb74Engine.ContainerRemove(ctx, id)
+}
+
+func (e *gpuRecoveryEngine) ContainerWait(context.Context, string) (int64, error) {
+	return -1, errors.New("socket disconnected")
 }
 
 func TestLegacyGPUContainerRetiredBeforeReturn(t *testing.T) {
@@ -245,9 +253,18 @@ func TestLegacyGPUContainerRetiredBeforeReturn(t *testing.T) {
 }
 
 func TestDeniedGPUStartRetainsWorkerForCleanupOnly(t *testing.T) {
+	checkGPUWorkerCleanup(t, false)
+}
+
+func TestDisconnectedGPUWaitRetainsWorkerForCleanupOnly(t *testing.T) {
+	checkGPUWorkerCleanup(t, true)
+}
+
+func checkGPUWorkerCleanup(t *testing.T, accepted bool) {
+	t.Helper()
 	d, mc, nr, task := savedGPUFixture(t)
 	mc.startWorkFn = func(context.Context, *lettucev1.StartWorkRequest) (*lettucev1.StartWorkResponse, error) {
-		return &lettucev1.StartWorkResponse{Ok: false}, nil
+		return &lettucev1.StartWorkResponse{Ok: accepted}, nil
 	}
 	engine := &gpuRecoveryEngine{newTB74Engine(t, []runtime.ContainerSummary{
 		{ID: "adopted", State: "running", Labels: map[string]string{runtime.WorkUnitIDLabel: task.WorkUnitID, runtime.DataDirLabel: d.cfg.DataDir}},
@@ -265,8 +282,8 @@ func TestDeniedGPUStartRetainsWorkerForCleanupOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	result := <-d.slotManager.results
-	if !errors.Is(result.Err, errStartWorkDropped) || nr.CanRunGPU(task.ExecutionSpec, true) || len(d.heldWorkUnitIDs()) != 0 {
-		t.Fatal("denied start must retain the device without renewing the head reservation")
+	if result.Err == nil || errors.Is(result.Err, errStartWorkDropped) == accepted || nr.CanRunGPU(task.ExecutionSpec, true) || len(d.heldWorkUnitIDs()) != 0 {
+		t.Fatalf("failed slot must retain the device without renewing the head reservation: %v", result.Err)
 	}
 	d.persistActiveTasks()
 	if _, err := os.Stat(task.WorkDir); err != nil {
@@ -284,5 +301,130 @@ func TestDeniedGPUStartRetainsWorkerForCleanupOnly(t *testing.T) {
 	d2.retryGPUCleanup(t.Context())
 	if !nr2.CanRunGPU(task.ExecutionSpec, true) || mc2.abandonCalls != 0 || len(engine.removed) != 1 {
 		t.Fatal("failed to release the device or returned a denied reservation twice")
+	}
+}
+
+func TestGPUCleanupStaysWithOriginalEngineAcrossRestarts(t *testing.T) {
+	for _, mode := range []string{"legacy", "failed restore"} {
+		t.Run(mode, func(t *testing.T) {
+			d, mc, nr, task := savedGPUFixture(t)
+			task.RuntimeName = runtime.RuntimeContainer
+			task.ContainerID = "worker"
+			engine := &gpuRecoveryEngine{newTB74Engine(t, []runtime.ContainerSummary{
+				{ID: task.ContainerID, State: "paused", Labels: map[string]string{
+					runtime.WorkUnitIDLabel: task.WorkUnitID, runtime.DataDirLabel: d.cfg.DataDir,
+				}},
+			}), true}
+			cr := runtime.NewContainerRuntimeWithClient(d.cfg.DataDir, d.logger, engine)
+			cr.SetBackend(runtime.BackendDocker)
+			cr.SetEngine("docker")
+			d.wireGPUReservations(cr)
+			d.runtimeRegistry.Register(cr)
+			if mode == "legacy" {
+				writeSavedGPU(t, activeTasksPath(d.cfg.DataDir), task, "MinGPUVRAMMB")
+			} else {
+				// A current task with a paused container and no GPU label
+				// must be retired before a new device can be chosen.
+				writeSavedGPU(t, activeTasksPath(d.cfg.DataDir), task)
+			}
+			d.resumePersistedTasks(t.Context())
+			if mc.abandonCalls != 0 || nr.CanRunGPU(task.ExecutionSpec, true) {
+				t.Fatal("lost ownership on initial failed cleanup")
+			}
+			if state, err := LoadActiveState(d.cfg.DataDir); err != nil || state == nil || len(state.Tasks) != 1 {
+				t.Fatalf("failed cleanup missing from active state after restart: %v, %v", state, err)
+			}
+			d2, mc2, nr2, _ := savedGPUFixture(t)
+			d2.cfg.DataDir = d.cfg.DataDir
+			other := runtime.NewContainerRuntimeWithClient(d.cfg.DataDir, d.logger, newTB74Engine(t, nil))
+			other.SetBackend(runtime.BackendDocker)
+			other.SetEngine("podman") // the Docker-compatible socket now reaches a different engine
+			d2.wireGPUReservations(other)
+			d2.runtimeRegistry.Register(other)
+			d2.resumePersistedTasks(t.Context())
+			d2.retryGPUCleanup(t.Context())
+			if mc2.abandonCalls != 0 || nr2.CanRunGPU(task.ExecutionSpec, true) {
+				t.Fatal("a different engine's empty list released the original worker's card")
+			}
+			engine.fail = false
+			d2.wireGPUReservations(cr)
+			d2.runtimeRegistry.Register(cr)
+			d2.retryGPUCleanup(t.Context())
+			if len(engine.removed) != 1 || mc2.abandonCalls != 1 || !nr2.CanRunGPU(task.ExecutionSpec, true) {
+				t.Fatal("original engine did not retire the task and free the card")
+			}
+		})
+	}
+}
+
+func TestSavedGPUContainerMustIdentifyOriginalEngine(t *testing.T) {
+	for _, id := range []string{"original", ""} {
+		t.Run("saved_id="+id, func(t *testing.T) {
+			checkSavedGPUEngine(t, id)
+		})
+	}
+}
+
+func checkSavedGPUEngine(t *testing.T, id string) {
+	t.Helper()
+	d, mc, nr, task := savedGPUFixture(t)
+	task.RuntimeName = runtime.RuntimeContainer
+	task.ContainerID = id
+	writeSavedGPU(t, activeTasksPath(d.cfg.DataDir), task, "MinGPUVRAMMB")
+	other := runtime.NewContainerRuntimeWithClient(d.cfg.DataDir, d.logger, newTB74Engine(t, nil))
+	other.SetEngine("podman")
+	d.wireGPUReservations(other)
+	d.runtimeRegistry.Register(other)
+	d.resumePersistedTasks(t.Context())
+	if mc.abandonCalls != 0 || nr.CanRunGPU(task.ExecutionSpec, true) {
+		t.Fatal("first available engine was trusted without seeing the saved container")
+	}
+	engine := newTB74Engine(t, []runtime.ContainerSummary{
+		{ID: "original", State: "running", Labels: map[string]string{runtime.WorkUnitIDLabel: task.WorkUnitID, runtime.DataDirLabel: d.cfg.DataDir}},
+	})
+	original := runtime.NewContainerRuntimeWithClient(d.cfg.DataDir, d.logger, engine)
+	original.SetEngine("docker")
+	d.wireGPUReservations(original)
+	d.runtimeRegistry.Register(original)
+	d.retryGPUCleanup(t.Context())
+	if mc.abandonCalls != 1 || len(engine.removed) != 1 || !nr.CanRunGPU(task.ExecutionSpec, true) {
+		t.Fatal("original container could not be retired")
+	}
+}
+
+func TestGPUContainerAppearsAfterSnapshot(t *testing.T) {
+	d, mc, nr, task := savedGPUFixture(t)
+	engine := &gpuRecoveryEngine{newTB74Engine(t, []runtime.ContainerSummary{
+		{ID: "late", State: "running", Labels: map[string]string{runtime.WorkUnitIDLabel: task.WorkUnitID, runtime.DataDirLabel: d.cfg.DataDir}},
+	}), true}
+	cr := runtime.NewContainerRuntimeWithClient(d.cfg.DataDir, d.logger, engine)
+	cr.SetBackend(runtime.BackendDocker)
+	cr.SetEngine("docker")
+	d.wireGPUReservations(cr)
+	d.runtimeRegistry.Register(cr)
+	d.refreshGPUInventory()
+	// The first slot snapshot precedes the container ID callback.
+	slot := d.slotManager.slots[0]
+	slot.active, slot.rt, slot.conn = true, cr, d.multiClient.Servers()[0]
+	slot.wu = &runtime.WorkUnit{ID: task.WorkUnitID, Runtime: runtime.RuntimeContainer, ExecutionSpec: task.ExecutionSpec}
+	slot.prep = &runtime.PrepareResult{WorkDir: task.WorkDir}
+	d.persistActiveTasks()
+	state, err := LoadActiveState(d.cfg.DataDir)
+	if err != nil || state == nil || len(state.Tasks) != 1 || state.Tasks[0].GPUEngine == nil || *state.Tasks[0].GPUEngine != cr.EngineID() {
+		t.Fatal("first snapshot lost its engine")
+	}
+	d.slotManager = NewSlotManager(1, d.logger)
+	mc.startWorkFn = func(context.Context, *lettucev1.StartWorkRequest) (*lettucev1.StartWorkResponse, error) {
+		t.Error("asked to start a new worker before retiring the old one")
+		return &lettucev1.StartWorkResponse{Ok: false}, nil
+	}
+	d.resumePersistedTasks(t.Context())
+	if nr.CanRunGPU(task.ExecutionSpec, true) || mc.abandonCalls != 0 || len(d.pendingGPURetirements()) != 1 {
+		t.Fatal("failed removal of a late container lost its claim")
+	}
+	engine.fail = false
+	d.retryGPUCleanup(t.Context())
+	if len(engine.removed) != 1 || !nr.CanRunGPU(task.ExecutionSpec, true) || mc.abandonCalls != 1 {
+		t.Fatal("late container was not retired exactly once")
 	}
 }

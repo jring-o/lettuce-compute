@@ -2,7 +2,9 @@ package runtime
 
 import (
 	"context"
+	"errors"
 	"strconv"
+	"time"
 )
 
 // WorkUnitIDLabel is the container label the volunteer stamps on every work-unit
@@ -20,6 +22,18 @@ const WorkUnitIDLabel = "lettuce.work-unit-id"
 // volunteer's own — those are exactly the leftovers a first launch after the
 // upgrade must clean up (TB-74).
 const DataDirLabel = "lettuce.data-dir"
+
+// ContainerEngineID stays local. Even the same socket can be served by
+// Docker on one launch and Podman on the next.
+type ContainerEngineID struct {
+	Backend ContainerBackend `json:"backend"`
+	Socket  string           `json:"socket"`
+	Engine  string           `json:"engine"`
+}
+
+func (c *ContainerRuntime) EngineID() ContainerEngineID {
+	return ContainerEngineID{Backend: c.backend, Socket: c.engineSocket, Engine: c.engine}
+}
 
 // ownsContainer reports whether a labelled work-unit container is this
 // volunteer's to manage: it names this data dir, or predates the label.
@@ -94,6 +108,22 @@ func (c *ContainerRuntime) workUnitContainers(ctx context.Context, workUnitID st
 		}
 	}
 	return out, nil
+}
+
+// OwnsSavedContainer identifies the original engine for an older snapshot
+// that did not record a socket. Before a container ID was recorded,
+// require both the unit and data directory labels.
+func (c *ContainerRuntime) OwnsSavedContainer(ctx context.Context, unit, id string) bool {
+	containers, err := c.workUnitContainers(ctx, unit)
+	if err != nil {
+		return false
+	}
+	for _, ct := range containers {
+		if (id != "" && ct.ID == id) || (id == "" && ct.Labels[DataDirLabel] == c.dataDir) {
+			return true
+		}
+	}
+	return false
 }
 
 // RemoveWorkUnitContainers force-removes every container this volunteer holds
@@ -188,6 +218,14 @@ func (c *ContainerRuntime) RestoreContainer(ctx context.Context, wu *WorkUnit, c
 			c.deferGPUCleanup(wu.ID)
 		}
 	}()
+	if wu.ExecutionSpec.GPURequired && containerID == "" {
+		// A worker can start after the slot snapshot. Without its exact
+		// ID, retire any owned workers before requesting a new start.
+		if _, stopped := c.retireContainers(ctx, wu.ID, ""); !stopped {
+			return false, errors.New("cannot confirm previous GPU container stopped")
+		}
+		return false, nil
+	}
 	if len(wu.ExecutionSpec.SharedArtifacts) == 0 {
 		return c.resumeContainer(ctx, wu.ID, containerID, wu.ExecutionSpec)
 	}
@@ -282,6 +320,8 @@ func (c *ContainerRuntime) resumeContainer(ctx context.Context, workUnitID, cont
 // DiscardResumedUnit undoes a successful resume if admission failed before
 // supervision started. Never free the card before removing its container.
 func (c *ContainerRuntime) DiscardResumedUnit(ctx context.Context, unit string) bool {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
 	p := c.gpuPool
 	p.retireMu.Lock()
 	defer p.retireMu.Unlock()
@@ -291,9 +331,9 @@ func (c *ContainerRuntime) DiscardResumedUnit(ctx context.Context, unit string) 
 func (c *ContainerRuntime) discard(ctx context.Context, unit string) bool {
 	p := c.gpuPool
 	p.mu.Lock()
-	socket, pending := p.retiring[unit]
+	owner, pending := p.retiring[unit]
 	p.mu.Unlock()
-	if pending && socket != c.engineSocket {
+	if pending && owner != c.EngineID() {
 		return false
 	}
 	_, stopped := c.retireContainers(ctx, unit, "")
@@ -316,9 +356,9 @@ func (c *ContainerRuntime) deferGPUCleanup(unit string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.retiring == nil {
-		p.retiring = make(map[string]string)
+		p.retiring = make(map[string]ContainerEngineID)
 	}
-	p.retiring[unit] = c.engineSocket
+	p.retiring[unit] = c.EngineID()
 }
 
 // ReconcileGPUCleanup retries failed removals, including after the daemon
@@ -331,8 +371,8 @@ func (c *ContainerRuntime) ReconcileGPUCleanup(ctx context.Context, handled map[
 	defer p.retireMu.Unlock()
 	p.mu.Lock()
 	var units []string
-	for unit, socket := range p.retiring {
-		if socket == c.engineSocket && !handled[unit] {
+	for unit, owner := range p.retiring {
+		if owner == c.EngineID() && !handled[unit] {
 			units = append(units, unit)
 		}
 	}
