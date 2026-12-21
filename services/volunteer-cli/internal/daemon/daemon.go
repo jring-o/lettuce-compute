@@ -5866,11 +5866,7 @@ func (d *Daemon) resumePersistedTasks(ctx context.Context) {
 				if err != nil {
 					d.logger.Warn("cannot confirm old container stopped, skipping restart", "work_unit_id", wu.ID, "error", err)
 					if wu.ExecutionSpec.GPURequired {
-						owner := cr.EngineID()
-						pt.GPUEngine = &owner
-						pt.RetireGPU = &gpuRetirement{SavedAt: state.SavedAt}
-						pt.GPUDeviceID, _ = d.gpuReservations.PendingGPUCleanup(wu.ID)
-						d.keepGPUWorker(pt)
+						d.keepFailedGPUAdoption(pt, state.SavedAt, cr)
 					}
 					d.slotManager.ReturnSlotID(slotID)
 					continue
@@ -5907,7 +5903,9 @@ func (d *Daemon) resumePersistedTasks(ctx context.Context) {
 			d.slotManager.ReturnSlotID(slotID)
 			if adoptedBy != nil {
 				// Unpaused above and now supervised by nothing.
-				adoptedBy.DiscardResumedUnit(ctx, pt.WorkUnitID)
+				if !adoptedBy.DiscardResumedUnit(ctx, pt.WorkUnitID) && pt.ExecutionSpec.GPURequired {
+					d.keepFailedGPUAdoption(pt, state.SavedAt, adoptedBy)
+				}
 			}
 			continue
 		}
@@ -5927,11 +5925,10 @@ func (d *Daemon) resumePersistedTasks(ctx context.Context) {
 		)
 	}
 
-	if len(d.pendingGPURetirements()) != 0 {
-		d.persistActiveTasks()
-	} else {
-		ClearActiveState(d.cfg.DataDir)
-	}
+	// An adopted worker is already running while its slot waits for
+	// StartWork. Keep the live snapshot across another crash. The normal
+	// writer clears the file when no slots or pending cleanups remain.
+	d.persistActiveTasks()
 
 	if resumed > 0 {
 		d.logger.Info("task resumption complete", "resumed", resumed, "total", len(state.Tasks))

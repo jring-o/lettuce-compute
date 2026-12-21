@@ -23,6 +23,14 @@ func (d *Daemon) keepGPUWorker(pt PersistedTask) {
 	d.retiringGPUs[pt.WorkUnitID] = pt
 }
 
+func (d *Daemon) keepFailedGPUAdoption(pt PersistedTask, savedAt time.Time, cr *runtime.ContainerRuntime) {
+	owner := cr.EngineID()
+	pt.GPUEngine = &owner
+	pt.RetireGPU = &gpuRetirement{SavedAt: savedAt}
+	pt.GPUDeviceID, _ = d.gpuReservations.PendingGPUCleanup(pt.WorkUnitID)
+	d.keepGPUWorker(pt)
+}
+
 // A shutdown snapshot can race the final slot cleanup. The cleanup record
 // takes precedence over a copy of the same task that still looks runnable.
 func (d *Daemon) withGPURetirements(tasks []PersistedTask) []PersistedTask {

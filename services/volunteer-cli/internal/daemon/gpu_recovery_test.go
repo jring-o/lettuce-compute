@@ -428,3 +428,50 @@ func TestGPUContainerAppearsAfterSnapshot(t *testing.T) {
 		t.Fatal("late container was not retired exactly once")
 	}
 }
+
+func TestGPUReadoptionSurvivesCrashDuringStartWork(t *testing.T) {
+	d, mc, nr, task := savedGPUFixture(t)
+	task.RuntimeName = runtime.RuntimeContainer
+	task.ContainerID = "owned"
+	engine := &gpuRecoveryEngine{newTB74Engine(t, []runtime.ContainerSummary{
+		{ID: task.ContainerID, State: "running", Labels: map[string]string{
+			runtime.WorkUnitIDLabel: task.WorkUnitID, runtime.DataDirLabel: d.cfg.DataDir,
+			"lettuce.gpu-device": "nvidia:GPU-large", "lettuce.gpu-vram-mb": "32768",
+		}},
+	}), true}
+	cr := runtime.NewContainerRuntimeWithClient(d.cfg.DataDir, d.logger, engine)
+	cr.SetBackend(runtime.BackendDocker)
+	cr.SetEngine("docker")
+	d.wireGPUReservations(cr)
+	d.runtimeRegistry.Register(cr)
+	d.refreshGPUInventory()
+	writeSavedGPU(t, activeTasksPath(d.cfg.DataDir), task)
+	started, release := make(chan struct{}), make(chan struct{})
+	mc.startWorkFn = func(context.Context, *lettucev1.StartWorkRequest) (*lettucev1.StartWorkResponse, error) {
+		close(started)
+		<-release
+		return &lettucev1.StartWorkResponse{Ok: false}, nil
+	}
+	d.resumePersistedTasks(t.Context())
+	select {
+	case <-started:
+		defer func() { close(release); <-d.slotManager.results }()
+	case <-time.After(3 * time.Second):
+		close(release)
+		t.Fatal("no adoption attempt")
+	}
+	if nr.CanRunGPU(task.ExecutionSpec, true) {
+		t.Fatal("first restart failed to reserve the worker's GPU")
+	}
+	d2, mc2, nr2, _ := savedGPUFixture(t)
+	d2.cfg.DataDir = d.cfg.DataDir
+	other := runtime.NewContainerRuntimeWithClient(d.cfg.DataDir, d.logger, newTB74Engine(t, nil))
+	other.SetEngine("podman")
+	d2.wireGPUReservations(other)
+	d2.runtimeRegistry.Register(other)
+	d2.resumePersistedTasks(t.Context())
+	pending := d2.pendingGPURetirements()
+	if nr2.CanRunGPU(task.ExecutionSpec, true) || mc2.abandonCalls != 0 || len(pending) != 1 || pending[0].ContainerID != task.ContainerID {
+		t.Fatal("second restart lost the adopted worker while StartWork was pending")
+	}
+}
