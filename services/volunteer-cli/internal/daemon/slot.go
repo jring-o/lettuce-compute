@@ -267,35 +267,16 @@ func (sm *SlotManager) runSlot(ctx context.Context, slot *ExecutionSlot, item *P
 		if pending {
 			sm.logger.Warn("keeping work directory until GPU worker stops", "work_unit_id", wu.ID)
 		} else if shutting && execErr != nil && !errors.Is(execErr, errStartWorkDropped) {
-			var ckptSeq int32
 			slot.mu.Lock()
-			if slot.checkpoint != nil {
-				ckptSeq = slot.checkpoint.Sequence()
+			pt := slot.persistedTask()
+			// The runtime finished cleanup. A failed removal took the pending
+			// branch above, and a stopped native process has no PID to wake.
+			pt.PID, pt.GPUDeviceID, pt.GPUGrantMB = 0, "", 0
+			pt.GPUContainerStopped = pt.GPUEngine != nil
+			if !pt.GPUContainerStopped {
+				pt.ContainerID = ""
 			}
-			slot.preserved = &PersistedTask{
-				WorkUnitID:             wu.ID,
-				LeafID:                 wu.LeafID,
-				ServerGRPCAddress:      conn.Config.GRPCAddress,
-				ServerName:             conn.Name,
-				VolunteerID:            conn.VolunteerID,
-				RuntimeName:            wu.Runtime,
-				WorkDir:                prep.WorkDir,
-				BinaryPath:             prep.BinaryPath,
-				InputPath:              prep.InputPath,
-				CodeArtifactURL:        wu.CodeArtifactURL,
-				ParametersJSON:         wu.ParametersJSON,
-				DeadlineSeconds:        wu.DeadlineSeconds,
-				EnvVars:                wu.EnvVars,
-				ExecutionSpec:          wu.ExecutionSpec,
-				RscFpopsEst:            wu.RscFpopsEst,
-				VizBundlePath:          prep.VizBundlePath,
-				CheckpointSequence:     ckptSeq,
-				CheckpointIntervalSecs: wu.CheckpointIntervalSeconds,
-				StartedAt:              slot.originalStartedAt,
-				ElapsedAccruedSeconds:  int64(slot.sessionElapsed().Seconds()),
-				PausedAccruedSeconds:   int64(slot.sessionPaused().Seconds()),
-				CPUGrantCores:          wu.CPUGrant.Cores,
-			}
+			slot.preserved = &pt
 			slot.mu.Unlock()
 
 			sm.logger.Info("preserving work directory for resume",
@@ -961,6 +942,53 @@ func (sm *SlotManager) attachProcessHandle(slot *ExecutionSlot, handle ProcessHa
 	slot.suspendPending = false
 }
 
+// persistedTask is the common snapshot for a crash or a graceful shutdown.
+// The caller holds slot.mu.
+func (slot *ExecutionSlot) persistedTask() PersistedTask {
+	pt := PersistedTask{
+		WorkUnitID:             slot.wu.ID,
+		LeafID:                 slot.wu.LeafID,
+		ServerGRPCAddress:      slot.conn.Config.GRPCAddress,
+		ServerName:             slot.conn.Name,
+		VolunteerID:            slot.conn.VolunteerID,
+		RuntimeName:            slot.wu.Runtime,
+		WorkDir:                slot.prep.WorkDir,
+		BinaryPath:             slot.prep.BinaryPath,
+		InputPath:              slot.prep.InputPath,
+		CodeArtifactURL:        slot.wu.CodeArtifactURL,
+		ParametersJSON:         slot.wu.ParametersJSON,
+		DeadlineSeconds:        slot.wu.DeadlineSeconds,
+		EnvVars:                slot.wu.EnvVars,
+		ExecutionSpec:          slot.wu.ExecutionSpec,
+		RscFpopsEst:            slot.wu.RscFpopsEst,
+		VizBundlePath:          slot.prep.VizBundlePath,
+		StartedAt:              slot.originalStartedAt,
+		ElapsedAccruedSeconds:  int64(slot.sessionElapsed().Seconds()),
+		PausedAccruedSeconds:   int64(slot.sessionPaused().Seconds()),
+		CPUGrantCores:          slot.wu.CPUGrant.Cores,
+		CheckpointIntervalSecs: slot.wu.CheckpointIntervalSeconds,
+	}
+	if slot.checkpoint != nil {
+		pt.CheckpointSequence = slot.checkpoint.Sequence()
+	}
+	if cr, ok := slot.rt.(*runtime.ContainerRuntime); ok && slot.wu.ExecutionSpec.GPURequired {
+		owner := cr.EngineID()
+		pt.GPUEngine = &owner
+		pt.GPUDeviceID = cr.GPUDeviceID(slot.wu.ID)
+		pt.ContainerID = slot.prep.OrphanContainerID
+	}
+	if slot.processHandle != nil {
+		pt.PID = slot.processHandle.PID()
+		if nr, ok := slot.rt.(*runtime.NativeRuntime); ok && pt.PID > 0 && slot.wu.ExecutionSpec.GPURequired {
+			pt.GPUDeviceID, pt.GPUGrantMB = nr.GPUGrant(slot.wu.ID)
+		}
+		if h, ok := slot.processHandle.(*containerProcessHandle); ok {
+			pt.ContainerID = h.ContainerID()
+		}
+	}
+	return pt
+}
+
 // GetActivePersistableTasks returns PersistedTask data for all currently active
 // slots. Called after every task start/completion to keep active-tasks.json
 // up to date — no graceful shutdown needed for persistence.
@@ -969,46 +997,7 @@ func (sm *SlotManager) GetActivePersistableTasks() []PersistedTask {
 	for _, slot := range sm.slots {
 		slot.mu.Lock()
 		if slot.active && slot.wu != nil && slot.prep != nil && slot.conn != nil {
-			pt := PersistedTask{
-				WorkUnitID:            slot.wu.ID,
-				LeafID:                slot.wu.LeafID,
-				ServerGRPCAddress:     slot.conn.Config.GRPCAddress,
-				ServerName:            slot.conn.Name,
-				VolunteerID:           slot.conn.VolunteerID,
-				RuntimeName:           slot.wu.Runtime,
-				WorkDir:               slot.prep.WorkDir,
-				BinaryPath:            slot.prep.BinaryPath,
-				InputPath:             slot.prep.InputPath,
-				CodeArtifactURL:       slot.wu.CodeArtifactURL,
-				ParametersJSON:        slot.wu.ParametersJSON,
-				DeadlineSeconds:       slot.wu.DeadlineSeconds,
-				EnvVars:               slot.wu.EnvVars,
-				ExecutionSpec:         slot.wu.ExecutionSpec,
-				RscFpopsEst:           slot.wu.RscFpopsEst,
-				VizBundlePath:         slot.prep.VizBundlePath,
-				StartedAt:             slot.originalStartedAt,
-				ElapsedAccruedSeconds: int64(slot.sessionElapsed().Seconds()),
-				PausedAccruedSeconds:  int64(slot.sessionPaused().Seconds()),
-				CPUGrantCores:         slot.wu.CPUGrant.Cores,
-			}
-			if slot.checkpoint != nil {
-				pt.CheckpointSequence = slot.checkpoint.Sequence()
-				pt.CheckpointIntervalSecs = int32(slot.wu.CheckpointIntervalSeconds)
-			}
-			if cr, ok := slot.rt.(*runtime.ContainerRuntime); ok && slot.wu.ExecutionSpec.GPURequired {
-				owner := cr.EngineID()
-				pt.GPUEngine = &owner
-			}
-			if slot.processHandle != nil {
-				pt.PID = slot.processHandle.PID()
-				if nr, ok := slot.rt.(*runtime.NativeRuntime); ok && pt.PID > 0 && slot.wu.ExecutionSpec.GPURequired {
-					pt.GPUDeviceID, pt.GPUGrantMB = nr.GPUGrant(slot.wu.ID)
-				}
-				if h, ok := slot.processHandle.(*containerProcessHandle); ok {
-					pt.ContainerID = h.ContainerID()
-				}
-			}
-			tasks = append(tasks, pt)
+			tasks = append(tasks, slot.persistedTask())
 		}
 		slot.mu.Unlock()
 	}

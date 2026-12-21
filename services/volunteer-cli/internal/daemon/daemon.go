@@ -5634,17 +5634,33 @@ func (d *Daemon) resumePersistedTasks(ctx context.Context) {
 		}
 	}
 
-	// Resolve workers with unverifiable requirements before another
-	// restored task can choose a device, regardless of their order on disk.
+	// Protect every possible container owner before any slot can choose
+	// a device. The resume loop may skip a task or run out of slots before
+	// reaching it. Only a successful handoff to RestoreContainer removes
+	// the worker from the set that still needs confirmed cleanup.
+	d.bindStoppedGPUContainers(state)
+	waiting := make(map[string]PersistedTask)
 	d.recoveredGPUUnits = make(map[string]bool)
 	for i, pt := range state.Tasks {
 		d.recoveredGPUUnits[pt.WorkUnitID] = true
+		if pt.GPUContainerStopped {
+			d.abandonUnit(&runtime.WorkUnit{ID: pt.WorkUnitID}, serverByAddr[pt.ServerGRPCAddress], "cannot restart stopped GPU container")
+			continue
+		}
 		if !pt.missingGPUFields && pt.RetireGPU == nil && pt.ExecutionSpec.GPURequired && persistedRuntime(pt.RuntimeName) == runtime.RuntimeContainer {
 			if cr := d.savedGPUEngine(ctx, pt); cr == nil {
 				pt.RetireGPU = &gpuRetirement{SavedAt: state.SavedAt}
 			} else {
 				owner := cr.EngineID()
 				pt.GPUEngine = &owner
+				possible := true
+				if pt.GPUDeviceID == "" {
+					pt.GPUDeviceID, possible = cr.SavedGPUDevice(ctx, pt.WorkUnitID)
+				}
+				if possible {
+					d.gpuReservations.HoldForRecovery(pt.WorkUnitID, pt.GPUDeviceID)
+					waiting[pt.WorkUnitID] = pt
+				}
 			}
 			state.Tasks[i] = pt
 		}
@@ -5654,7 +5670,7 @@ func (d *Daemon) resumePersistedTasks(ctx context.Context) {
 	}
 	resumed := 0
 	for _, pt := range state.Tasks {
-		if pt.missingGPUFields || pt.RetireGPU != nil {
+		if pt.GPUContainerStopped || pt.missingGPUFields || pt.RetireGPU != nil {
 			continue
 		}
 		conn := serverByAddr[pt.ServerGRPCAddress]
@@ -5801,6 +5817,7 @@ func (d *Daemon) resumePersistedTasks(ctx context.Context) {
 		if pt.GPUEngine != nil {
 			cr, _ := rt.(*runtime.ContainerRuntime)
 			if cr == nil || cr.EngineID() != *pt.GPUEngine {
+				delete(waiting, pt.WorkUnitID)
 				d.retireSavedGPU(ctx, pt, state.SavedAt, conn)
 				continue
 			}
@@ -5862,6 +5879,12 @@ func (d *Daemon) resumePersistedTasks(ctx context.Context) {
 		var adoptedBy *runtime.ContainerRuntime
 		if pt.ContainerID != "" || pt.GPUEngine != nil {
 			if cr, ok := rt.(*runtime.ContainerRuntime); ok && cr != nil {
+				if _, held := waiting[pt.WorkUnitID]; held {
+					// StartSlot reserves synchronously. No other slot can
+					// request a card during this handoff to the runtime.
+					delete(waiting, pt.WorkUnitID)
+					d.gpuReservations.ReleaseAfterRecovery(pt.WorkUnitID)
+				}
 				adopted, err := cr.RestoreContainer(ctx, wu, pt.ContainerID)
 				if err != nil {
 					d.logger.Warn("cannot confirm old container stopped, skipping restart", "work_unit_id", wu.ID, "error", err)
@@ -5925,6 +5948,9 @@ func (d *Daemon) resumePersistedTasks(ctx context.Context) {
 		)
 	}
 
+	for _, pt := range waiting {
+		d.retireSavedGPU(ctx, pt, state.SavedAt, serverByAddr[pt.ServerGRPCAddress])
+	}
 	// An adopted worker is already running while its slot waits for
 	// StartWork. Keep the live snapshot across another crash. The normal
 	// writer clears the file when no slots or pending cleanups remain.

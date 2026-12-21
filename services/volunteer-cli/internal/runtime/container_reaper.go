@@ -126,6 +126,20 @@ func (c *ContainerRuntime) OwnsSavedContainer(ctx context.Context, unit, id stri
 	return false
 }
 
+// SavedGPUDevice reports which card a saved worker may hold. Only a
+// successful empty listing proves there is nothing to protect. An
+// unavailable list or multiple workers leave the device unknown.
+func (c *ContainerRuntime) SavedGPUDevice(ctx context.Context, unit string) (id string, possible bool) {
+	containers, err := c.workUnitContainers(ctx, unit)
+	if err != nil || len(containers) > 1 {
+		return "", true
+	}
+	if len(containers) == 0 {
+		return "", false
+	}
+	return containers[0].Labels[gpuDeviceLabel], true
+}
+
 // RemoveWorkUnitContainers force-removes every container this volunteer holds
 // for the work unit except keep (empty keeps none) and reports how many it
 // removed. Execute calls it before creating a unit's container — a twin left by

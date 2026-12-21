@@ -38,6 +38,15 @@ type gpuDevice struct {
 // UseGPUReservations wires a daemon's reservations before publishing a runtime.
 func (c *ContainerRuntime) UseGPUReservations(pool *GPUReservations) { c.gpuPool = pool }
 
+// GPUDeviceID identifies the card to protect if the engine is unavailable
+// when a saved container is recovered.
+func (c *ContainerRuntime) GPUDeviceID(unit string) string {
+	if d := c.gpuPool.assigned(unit); d.card != nil {
+		return d.card.DeviceID
+	}
+	return ""
+}
+
 var pciBusPattern = regexp.MustCompile("^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}[.][0-7]$")
 var renderNodePattern = regexp.MustCompile("^renderD[0-9]+$")
 

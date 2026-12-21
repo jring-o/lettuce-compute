@@ -31,6 +31,46 @@ func (d *Daemon) keepFailedGPUAdoption(pt PersistedTask, savedAt time.Time, cr *
 	d.keepGPUWorker(pt)
 }
 
+// A shutdown snapshot can safely restart on a different engine. Bind the
+// next run to its engine on disk before any slot can create a container.
+// Otherwise a crash during startup could replay the old proof of removal.
+func (d *Daemon) bindStoppedGPUContainers(state *PersistedState) {
+	if d.runtimeRegistry == nil {
+		return
+	}
+	cr, _ := d.runtimeRegistry.GetRuntime(runtime.RuntimeContainer).(*runtime.ContainerRuntime)
+	if cr == nil {
+		return
+	}
+	owner := cr.EngineID()
+	var launching []int
+	for i := range state.Tasks {
+		pt := &state.Tasks[i]
+		if !pt.GPUContainerStopped || pt.missingGPUFields || pt.RetireGPU != nil {
+			continue
+		}
+		pt.GPUEngine, pt.ContainerID, pt.GPUContainerStopped = &owner, "", false
+		launching = append(launching, i)
+	}
+	if len(launching) == 0 {
+		return
+	}
+	// Preserve the original timestamp for native process identity and
+	// prevent rewriting an incomplete legacy spec as a complete one.
+	for i := range state.Tasks {
+		pt := &state.Tasks[i]
+		if pt.missingGPUFields && pt.RetireGPU == nil {
+			pt.RetireGPU = &gpuRetirement{SavedAt: state.SavedAt}
+		}
+	}
+	if err := saveActiveState(d.cfg.DataDir, state); err != nil {
+		d.logger.Warn("cannot record GPU engine before restart", "error", err)
+		for _, i := range launching {
+			state.Tasks[i].GPUContainerStopped = true
+		}
+	}
+}
+
 // A shutdown snapshot can race the final slot cleanup. The cleanup record
 // takes precedence over a copy of the same task that still looks runnable.
 func (d *Daemon) withGPURetirements(tasks []PersistedTask) []PersistedTask {
