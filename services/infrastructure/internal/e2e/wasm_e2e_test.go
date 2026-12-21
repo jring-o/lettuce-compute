@@ -14,6 +14,8 @@ import (
 
 // --- F29 E2E: WASM Leaf Execution ---
 
+const wasmTestChecksum = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
 // TestWasmE2E_LeafCreationAndExecution verifies that WASM leafs can be created,
 // activated, assigned to WASM-capable volunteers, executed, validated, and credited.
 func TestWasmE2E_LeafCreationAndExecution(t *testing.T) {
@@ -27,11 +29,12 @@ func TestWasmE2E_LeafCreationAndExecution(t *testing.T) {
 
 	// Create a WASM leaf with redundancy=2.
 	wasmExecConfig := leaf.ExecutionConfig{
-		Runtime:       "WASM",
-		Binaries:      map[string]string{"wasm": "https://example.com/bin/module.wasm"},
-		MaxMemoryMB:   2048,
-		MaxDiskMB:     5120,
-		MaxCPUSeconds: 1800,
+		Runtime:         "WASM",
+		BinaryChecksums: map[string]string{"wasm": wasmTestChecksum},
+		Binaries:        map[string]string{"wasm": "https://example.com/bin/module.wasm"},
+		MaxMemoryMB:     2048,
+		MaxDiskMB:       5120,
+		MaxCPUSeconds:   1800,
 	}
 	wasmValConfig := leaf.ValidationConfig{
 		RedundancyFactor:   2,
@@ -40,13 +43,13 @@ func TestWasmE2E_LeafCreationAndExecution(t *testing.T) {
 		MaxRetries:         3,
 	}
 	wasmLeaf := createHLLeaf(t, env, ctx, userID, hlLeafOpts{
-		Name:            "WASM Test Leaf",
-		TaskPattern:     leaf.PatternParameterSweep,
-		ExecConfig:      wasmExecConfig,
-		ValConfig:       wasmValConfig,
-		FTConfig:        defaultFTConfig(),
-		DataConfig:      defaultDataConfig(),
-		CreditConfig:    leaf.CreditConfig{CreditPerValidatedWorkUnit: 1.0},
+		Name:         "WASM Test Leaf",
+		TaskPattern:  leaf.PatternParameterSweep,
+		ExecConfig:   wasmExecConfig,
+		ValConfig:    wasmValConfig,
+		FTConfig:     defaultFTConfig(),
+		DataConfig:   defaultDataConfig(),
+		CreditConfig: leaf.CreditConfig{CreditPerValidatedWorkUnit: 1.0},
 	})
 
 	// Generate 2 WUs (parameter sweep with 2 combinations).
@@ -108,11 +111,12 @@ func TestWasmE2E_NonWasmVolunteerExcluded(t *testing.T) {
 		Name:        "WASM Only Leaf",
 		TaskPattern: leaf.PatternParameterSweep,
 		ExecConfig: leaf.ExecutionConfig{
-			Runtime:       "WASM",
-			Binaries:      map[string]string{"wasm": "https://example.com/bin/module.wasm"},
-			MaxMemoryMB:   2048,
-			MaxDiskMB:     5120,
-			MaxCPUSeconds: 1800,
+			Runtime:         "WASM",
+			BinaryChecksums: map[string]string{"wasm": wasmTestChecksum},
+			Binaries:        map[string]string{"wasm": "https://example.com/bin/module.wasm"},
+			MaxMemoryMB:     2048,
+			MaxDiskMB:       5120,
+			MaxCPUSeconds:   1800,
 		},
 		ValConfig:    defaultHLValConfig(),
 		FTConfig:     defaultFTConfig(),
@@ -146,11 +150,12 @@ func TestWasmE2E_GetHeadInfoExecutionSpec(t *testing.T) {
 		Name:        "WASM Leaf for HeadInfo",
 		TaskPattern: leaf.PatternParameterSweep,
 		ExecConfig: leaf.ExecutionConfig{
-			Runtime:       "WASM",
-			Binaries:      map[string]string{"wasm": "https://example.com/bin/module.wasm"},
-			MaxMemoryMB:   2048,
-			MaxDiskMB:     5120,
-			MaxCPUSeconds: 1800,
+			Runtime:         "WASM",
+			BinaryChecksums: map[string]string{"wasm": wasmTestChecksum},
+			Binaries:        map[string]string{"wasm": "https://example.com/bin/module.wasm"},
+			MaxMemoryMB:     2048,
+			MaxDiskMB:       5120,
+			MaxCPUSeconds:   1800,
 		},
 		ValConfig:    defaultHLValConfig(),
 		FTConfig:     defaultFTConfig(),
@@ -160,12 +165,12 @@ func TestWasmE2E_GetHeadInfoExecutionSpec(t *testing.T) {
 
 	// Create a NATIVE leaf.
 	createHLLeaf(t, env, ctx, userID, hlLeafOpts{
-		Name:        "Native Leaf for HeadInfo",
-		TaskPattern: leaf.PatternParameterSweep,
-		ExecConfig:  defaultExecConfig(),
-		ValConfig:   defaultHLValConfig(),
-		FTConfig:    defaultFTConfig(),
-		DataConfig:  defaultDataConfig(),
+		Name:         "Native Leaf for HeadInfo",
+		TaskPattern:  leaf.PatternParameterSweep,
+		ExecConfig:   defaultExecConfig(),
+		ValConfig:    defaultHLValConfig(),
+		FTConfig:     defaultFTConfig(),
+		DataConfig:   defaultDataConfig(),
 		CreditConfig: leaf.CreditConfig{CreditPerValidatedWorkUnit: 1.0},
 	})
 

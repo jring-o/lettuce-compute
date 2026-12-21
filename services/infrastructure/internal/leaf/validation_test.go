@@ -289,6 +289,7 @@ func TestValidateExecutionConfig(t *testing.T) {
 		{
 			name: "valid WASM leaf",
 			modify: func(c *ExecutionConfig) {
+				c.BinaryChecksums = map[string]string{"wasm": strings.Repeat("a", 64)}
 				c.Runtime = "WASM"
 				c.Binaries = map[string]string{"wasm": "https://example.com/compute.wasm"}
 			},
@@ -381,13 +382,24 @@ func TestValidateExecutionConfig(t *testing.T) {
 			errMsg:  "64-character lowercase hex",
 		},
 		{
-			name: "wasm without checksum allowed",
+			name: "wasm without checksum rejected",
 			modify: func(c *ExecutionConfig) {
 				c.Runtime = "WASM"
 				c.Binaries = map[string]string{"wasm": "https://example.com/compute.wasm"}
 				c.BinaryChecksums = nil
 			},
-			wantErr: false,
+			wantErr: true,
+			errMsg:  `binary_checksums["wasm"] is required`,
+		},
+		{
+			name: "shader checksum cannot replace module checksum",
+			modify: func(c *ExecutionConfig) {
+				c.Runtime = RuntimeWasm
+				c.Binaries = map[string]string{"wasm": "https://example.com/compute.wasm", "wgsl": "https://example.com/shader.wgsl"}
+				c.BinaryChecksums = map[string]string{"wgsl": strings.Repeat("b", 64)}
+			},
+			wantErr: true,
+			errMsg:  `binary_checksums["wasm"] is required`,
 		},
 		{
 			name: "invalid gpu_type",
@@ -512,6 +524,7 @@ func TestValidateExecutionConfig(t *testing.T) {
 		{
 			name: "WASM with gpu_required and empty gpu_type valid",
 			modify: func(c *ExecutionConfig) {
+				c.BinaryChecksums = map[string]string{"wasm": strings.Repeat("a", 64)}
 				c.Runtime = "WASM"
 				c.Binaries = map[string]string{"wasm": "https://example.com/compute.wasm"}
 				c.GPURequired = true
@@ -532,6 +545,7 @@ func TestValidateExecutionConfig(t *testing.T) {
 		{
 			name: "WASM with gpu_required and gpu_type WEBGPU",
 			modify: func(c *ExecutionConfig) {
+				c.BinaryChecksums = map[string]string{"wasm": strings.Repeat("a", 64)}
 				c.Runtime = "WASM"
 				c.Binaries = map[string]string{
 					"wasm": "https://example.com/compute.wasm",
@@ -567,6 +581,7 @@ func TestValidateExecutionConfig(t *testing.T) {
 		{
 			name: "WASM with gpu_required and gpu_type ANY valid",
 			modify: func(c *ExecutionConfig) {
+				c.BinaryChecksums = map[string]string{"wasm": strings.Repeat("a", 64)}
 				c.Runtime = "WASM"
 				c.Binaries = map[string]string{"wasm": "https://example.com/compute.wasm"}
 				c.GPURequired = true
@@ -577,6 +592,7 @@ func TestValidateExecutionConfig(t *testing.T) {
 		{
 			name: "WASM with MaxMemoryMB > 4096 passes (warn only)",
 			modify: func(c *ExecutionConfig) {
+				c.BinaryChecksums = map[string]string{"wasm": strings.Repeat("a", 64)}
 				c.Runtime = "WASM"
 				c.Binaries = map[string]string{"wasm": "https://example.com/compute.wasm"}
 				c.MaxMemoryMB = 8192

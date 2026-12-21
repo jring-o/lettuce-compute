@@ -1,5 +1,7 @@
 // WebGPU compute dispatch for browser volunteer GPU workloads.
 
+import { verifiedArtifact } from "./artifact";
+
 // Cached GPU device — reused across dispatches to avoid expensive adapter/device
 // negotiation on every work unit (can take 50-200ms per request).
 let cachedDevice: GPUDevice | null = null;
@@ -64,6 +66,7 @@ export async function isWebGPUAvailable(): Promise<boolean> {
 
 export async function dispatchGPUCompute(options: {
   wgslShaderUrl: string;
+  wgslChecksum?: string;
   inputData: Uint8Array;
   outputSize: number;
 }): Promise<Uint8Array> {
@@ -79,7 +82,9 @@ export async function dispatchGPUCompute(options: {
         `Failed to fetch WGSL shader: ${shaderResp.status} ${shaderResp.statusText}`
       );
     }
-    const wgslCode = await shaderResp.text();
+    const wgslCode = options.wgslChecksum === undefined
+      ? await shaderResp.text()
+      : new TextDecoder().decode(await verifiedArtifact(shaderResp, options.wgslChecksum, "WGSL"));
     const shaderModule = device.createShaderModule({ code: wgslCode });
 
     // Create pipeline.

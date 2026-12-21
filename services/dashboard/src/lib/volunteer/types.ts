@@ -23,6 +23,7 @@ export interface RequestWorkOptions {
 
 export interface ExecutionSpec {
   binaries: Record<string, string>;
+  binary_checksums?: Record<string, string>;
   gpu_required: boolean;
   gpu_type?: string;
   max_memory_mb: number;
