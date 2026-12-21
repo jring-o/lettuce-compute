@@ -78,6 +78,68 @@ func TestSingleResultRejectsStaleSpotCheck(t *testing.T) {
 	}
 }
 
+func TestSpotSamplingRequiresCurrentSingleCopyPolicy(t *testing.T) {
+	pool, cleanup := setupTestDB(t)
+	defer cleanup()
+	ctx := t.Context()
+	uid := createTestUser(t, pool, "sampling")
+	repo := NewPgxWorkUnitRepository(pool)
+	vol := createTestVolunteer(t, pool)
+	for _, tc := range []struct {
+		name, config string
+		target       int
+		already      bool
+	}{
+		{"disabled", `{"comparison_mode":"EXACT","redundancy_factor":1,"spot_check_enabled":false}`, 0, false},
+		{"explicit target", `{"comparison_mode":"EXACT","redundancy_factor":1,"target_copies":3,"spot_check_enabled":true,"spot_check_percentage":10}`, 0, false},
+		{"unit target", `{"comparison_mode":"EXACT","redundancy_factor":1,"spot_check_enabled":true,"spot_check_percentage":10}`, 3, false},
+		{"existing sample", `{"comparison_mode":"EXACT","redundancy_factor":1,"spot_check_enabled":false}`, 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			id := createActiveTestLeaf(t, pool, &uid, "", "", tc.config)
+			wu := newTestWorkUnit(id, nil)
+			wu.State = WorkUnitStateQueued
+			wu.TargetCopies = tc.target
+			wu.SpotCheck = tc.already
+			if err := repo.Create(ctx, wu); err != nil {
+				t.Fatal(err)
+			}
+			landed, err := repo.FlushReservations(ctx, []FlushReservation{{
+				WorkUnitID: wu.ID, VolunteerID: vol, SpotCheck: true, DeadlineSeconds: 60, ReservedUntil: time.Now().Add(time.Minute),
+			}}, types.NilID(), 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			mark := repo.MarkSpotCheck(ctx, wu.ID)
+			if (len(landed) == 1) != tc.already || (mark == nil) != tc.already {
+				t.Errorf("landed=%d, mark error=%v, existing sample=%v", len(landed), mark, tc.already)
+			}
+		})
+	}
+}
+
+func TestPriorSpotStampCannotLimitThreeCopies(t *testing.T) {
+	pool, cleanup := setupTestDB(t)
+	defer cleanup()
+	ctx := t.Context()
+	uid := createTestUser(t, pool, "prior-sample")
+	id := createActiveTestLeaf(t, pool, &uid, "", "", `{"comparison_mode":"EXACT","redundancy_factor":3}`)
+	wu := newTestWorkUnit(id, nil)
+	wu.State = WorkUnitStateQueued
+	wu.SpotCheck = true
+	if err := NewPgxWorkUnitRepository(pool).Create(ctx, wu); err != nil {
+		t.Fatal(err)
+	}
+	var target, quorum int
+	if err := pool.QueryRow(ctx, `SELECT `+effTargetWuL+`, `+effQuorumWuL+`
+		FROM work_units wu JOIN leafs l ON l.id = wu.leaf_id WHERE wu.id=$1`, wu.ID).Scan(&target, &quorum); err != nil {
+		t.Fatal(err)
+	}
+	if target != 3 || quorum != 3 {
+		t.Fatalf("existing stamp: target %d quorum %d, want 3 of 3", target, quorum)
+	}
+}
+
 func TestSpotCheckRevivalWaitsForComparisonChange(t *testing.T) {
 	pool, cleanup := setupTestDB(t)
 	defer cleanup()

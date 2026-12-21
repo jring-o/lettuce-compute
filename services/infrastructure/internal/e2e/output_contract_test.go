@@ -6,14 +6,76 @@ import (
 	"encoding/json"
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/lettuce-compute/infrastructure/internal/leaf"
+	"github.com/lettuce-compute/infrastructure/internal/types"
+	"github.com/lettuce-compute/infrastructure/internal/workunit"
 	lettucev1 "github.com/lettuce-compute/infrastructure/proto/lettuce/v1"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
 
 const measurementSchema = `{"type":"object","required":["value"],"properties":{"value":{"type":"integer"}}}`
+
+func TestStaleSamplingCannotReduceThreeCopyQuorum(t *testing.T) {
+	env, cleanup := setupHeadsLeafsServer(t)
+	defer cleanup()
+	ctx := t.Context()
+	o := hlDefaultLeafOpts("Three independent readings")
+	o.ValConfig.RedundancyFactor = 3
+	lf := createHLLeaf(t, env, ctx, createTestUser(t, env.pool, ctx, "three"), o)
+	generateLeafWUs(t, env, lf.ID, 1)
+	var id types.ID
+	if err := env.pool.QueryRow(ctx, "SELECT id FROM work_units WHERE leaf_id=$1", lf.ID).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	pins, err := leaf.NewPgxRepository(env.pool).PreviewWorkUnitPins(ctx, []types.ID{id})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pin := pins[id]
+	pub := genVolunteerKey(t)
+	v, err := types.ParseID(registerHLVolunteer(t, env, ctx, pub, "cached"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A stale head still samples first copies under the old single-copy policy.
+	repo := workunit.NewPgxWorkUnitRepository(env.pool)
+	landed, err := repo.FlushReservations(ctx, []workunit.FlushReservation{{
+		WorkUnitID: id, VolunteerID: v, SpotCheck: true, Program: &pin,
+		DeadlineSeconds: 60, ReservedUntil: time.Now().Add(time.Minute),
+	}}, types.NilID(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.MarkSpotCheck(ctx, id); err == nil {
+		t.Error("direct spot check succeeded on a three-copy unit")
+	}
+	wu, err := repo.GetByID(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(landed) != 0 || wu.SpotCheck {
+		t.Fatalf("stale sample: landed=%d, stored spot_check=%t", len(landed), wu.SpotCheck)
+	}
+	for _, name := range []string{"first", "second", "third"} {
+		key := genVolunteerKey(t)
+		vol := registerHLVolunteer(t, env, ctx, key, name)
+		w := requestWUFromLeafs(t, env, ctx, vol, key, []string{lf.ID.String()})
+		submitWUResult(t, env, ctx, vol, key, w.WorkUnitId, []byte(`{"value":1}`))
+	}
+	var state string
+	var credits int
+	if err := env.pool.QueryRow(ctx, `SELECT state,
+		(SELECT count(*) FROM credit_ledger WHERE work_unit_id=wu.id)
+		FROM work_units wu WHERE id=$1`, id).Scan(&state, &credits); err != nil {
+		t.Fatal(err)
+	}
+	if state != "VALIDATED" || credits != 3 {
+		t.Fatalf("three submissions: state %s, credits %d", state, credits)
+	}
+}
 
 func TestOutputContractWireLimit(t *testing.T) {
 	env, cleanup := setupHeadsLeafsServer(t)

@@ -2496,7 +2496,7 @@ func TestFindStuckSpotCheckUnits_QueuedTimeout(t *testing.T) {
 	defer cleanup()
 
 	userID := createTestUser(t, pool, "spotcheckexp")
-	leafID := createTestLeaf(t, pool, &userID)
+	leafID := createActiveTestLeaf(t, pool, &userID, "", "", `{"comparison_mode":"EXACT","redundancy_factor":1,"spot_check_enabled":true,"spot_check_percentage":10}`)
 	repo := NewPgxWorkUnitRepository(pool)
 	ctx := context.Background()
 
@@ -2559,7 +2559,7 @@ func TestClearSpotCheck(t *testing.T) {
 	defer cleanup()
 
 	userID := createTestUser(t, pool, "clearspot")
-	leafID := createTestLeaf(t, pool, &userID)
+	leafID := createActiveTestLeaf(t, pool, &userID, "", "", `{"comparison_mode":"EXACT","redundancy_factor":1,"spot_check_enabled":true,"spot_check_percentage":10}`)
 	repo := NewPgxWorkUnitRepository(pool)
 	ctx := context.Background()
 

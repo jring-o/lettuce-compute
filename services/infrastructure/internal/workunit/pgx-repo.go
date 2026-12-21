@@ -2077,7 +2077,7 @@ func (r *PgxWorkUnitRepository) flushCopies(ctx context.Context, recs []FlushRes
 		  -- Recheck a cached sampling decision in the post-lock snapshot,
 		  -- before creating either a reservation or a spot-check stamp.
 		  -- Ordinary batches omit the flags and unnest pads them with NULL.
-		  AND (v.spot IS NOT TRUE OR l.validation_config->>'comparison_mode' IS DISTINCT FROM $10)
+		  AND (v.spot IS NOT TRUE OR `+spotCheckAllowedSQL("$10")+`)
 		  -- Copy budget not exhausted (capsNotExhaustedSQL — TB-35): the landing twin of the
 		  -- refill gates. A stale staged candidate whose budget was exhausted after refill
 		  -- must not land one more row past the ceiling; the refused hold is voided.
@@ -3074,7 +3074,7 @@ func (r *PgxWorkUnitRepository) MarkSpotCheck(ctx context.Context, id types.ID) 
 	tag, err := r.db.Exec(ctx, `
 		UPDATE work_units wu SET spot_check = true
 		FROM leafs l WHERE wu.id = $1 AND wu.leaf_id = l.id AND wu.state = 'QUEUED'
-			AND l.validation_config->>'comparison_mode' IS DISTINCT FROM $2`, id, leaf.ComparisonNone)
+			AND `+spotCheckAllowedSQL("$2"), id, leaf.ComparisonNone)
 	if err != nil {
 		return apierror.Internal("failed to mark work unit for spot-check", err)
 	}
