@@ -11,6 +11,7 @@ import (
 	lettucev1 "github.com/lettuce-compute/infrastructure/proto/lettuce/v1"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 // The client that opens a saved assignment can be older than the one
@@ -28,8 +29,10 @@ func TestStartWorkRequiresPinnedSharedFiles(t *testing.T) {
 				defer cleanup()
 				ctx := t.Context()
 				opts := hlDefaultLeafOpts("Pinned files")
+				// A valid assignment can contain a URL larger than the
+				// per-method request limit for StartWork.
 				opts.ExecConfig.SharedArtifacts = []leaf.SharedArtifact{
-					{Name: "mesh", URL: "https://example.org/mesh", SHA256: wasmTestChecksum, SizeBytes: 4096},
+					{Name: "mesh", URL: "https://example.org/mesh#" + strings.Repeat("x", 1<<20), SHA256: wasmTestChecksum, SizeBytes: 4096},
 					{Name: "index", URL: "https://example.org/index", SHA256: strings.Repeat("b", 64), SizeBytes: 128},
 				}
 				lf := createHLLeaf(t, env, ctx, createTestUser(t, env.pool, ctx, "pin-owner"), opts)
@@ -82,15 +85,25 @@ func TestStartWorkRequiresPinnedSharedFiles(t *testing.T) {
 				publish("plain", defaultExecConfig())
 				reject(old)
 				files := unit.GetExecutionSpec().GetSharedArtifacts()
-				start := &lettucev1.StartWorkRequest{WorkUnitId: unit.WorkUnitId, VolunteerId: vol, SharedArtifacts: files[:1]}
+				start := &lettucev1.StartWorkRequest{WorkUnitId: unit.WorkUnitId, VolunteerId: vol}
+				start.SharedArtifactsSha256 = lettucev1.SharedArtifactsDigest(files[:1])
 				reject(start)
-				start.SharedArtifacts = []*lettucev1.SharedArtifact{files[0], files[0]}
+				start.SharedArtifactsSha256 = lettucev1.SharedArtifactsDigest([]*lettucev1.SharedArtifact{files[0], files[0]})
 				reject(start)
-				start.SharedArtifacts = files
-				digest := files[1].Sha256
-				files[1].Sha256 = strings.Repeat("c", 64)
+				start.SharedArtifactsSha256 = lettucev1.SharedArtifactsDigest([]*lettucev1.SharedArtifact{files[1], files[0]})
 				reject(start)
-				files[1].Sha256 = digest
+				for _, change := range []func(*lettucev1.SharedArtifact){
+					func(f *lettucev1.SharedArtifact) { f.Name = "other" },
+					func(f *lettucev1.SharedArtifact) { f.Url += "/other" },
+					func(f *lettucev1.SharedArtifact) { f.Sha256 = strings.Repeat("c", 64) },
+					func(f *lettucev1.SharedArtifact) { f.SizeBytes++ },
+				} {
+					changed := proto.Clone(files[1]).(*lettucev1.SharedArtifact)
+					change(changed)
+					start.SharedArtifactsSha256 = lettucev1.SharedArtifactsDigest([]*lettucev1.SharedArtifact{files[0], changed})
+					reject(start)
+				}
+				start.SharedArtifactsSha256 = lettucev1.SharedArtifactsDigest(files)
 				clock := func() *time.Time {
 					t.Helper()
 					var started *time.Time

@@ -1069,11 +1069,13 @@ type StartWorkRequest struct {
 	state       protoimpl.MessageState `protogen:"open.v1"`
 	WorkUnitId  string                 `protobuf:"bytes,1,opt,name=work_unit_id,json=workUnitId,proto3" json:"work_unit_id,omitempty"`
 	VolunteerId string                 `protobuf:"bytes,2,opt,name=volunteer_id,json=volunteerId,proto3" json:"volunteer_id,omitempty"`
-	// Echo the files in the local execution spec, in assignment order, on
-	// every start and resume. A different build may have saved the task.
-	SharedArtifacts []*SharedArtifact `protobuf:"bytes,3,rep,name=shared_artifacts,json=sharedArtifacts,proto3" json:"shared_artifacts,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	// Omit for no files. Otherwise send the raw SHA-256 of the local file
+	// count followed, in assignment order, by each name, URL, lowercase
+	// sha256 string, and size_bytes. Prefix each UTF-8 string with its
+	// byte length. Encode count, lengths, and sizes as big-endian uint64.
+	SharedArtifactsSha256 []byte `protobuf:"bytes,3,opt,name=shared_artifacts_sha256,json=sharedArtifactsSha256,proto3" json:"shared_artifacts_sha256,omitempty"`
+	unknownFields         protoimpl.UnknownFields
+	sizeCache             protoimpl.SizeCache
 }
 
 func (x *StartWorkRequest) Reset() {
@@ -1120,9 +1122,9 @@ func (x *StartWorkRequest) GetVolunteerId() string {
 	return ""
 }
 
-func (x *StartWorkRequest) GetSharedArtifacts() []*SharedArtifact {
+func (x *StartWorkRequest) GetSharedArtifactsSha256() []byte {
 	if x != nil {
-		return x.SharedArtifacts
+		return x.SharedArtifactsSha256
 	}
 	return nil
 }
@@ -3472,12 +3474,12 @@ const file_proto_lettuce_v1_volunteer_proto_rawDesc = "" +
 	"\x14SubmitResultResponse\x12\x1b\n" +
 	"\tresult_id\x18\x01 \x01(\tR\bresultId\x12\x1a\n" +
 	"\baccepted\x18\x02 \x01(\bR\baccepted\x12\x18\n" +
-	"\amessage\x18\x03 \x01(\tR\amessage\"\xa8\x01\n" +
+	"\amessage\x18\x03 \x01(\tR\amessage\"\x8f\x01\n" +
 	"\x10StartWorkRequest\x12 \n" +
 	"\fwork_unit_id\x18\x01 \x01(\tR\n" +
 	"workUnitId\x12!\n" +
-	"\fvolunteer_id\x18\x02 \x01(\tR\vvolunteerId\x12O\n" +
-	"\x10shared_artifacts\x18\x03 \x03(\v2$.lettuce.volunteer.v1.SharedArtifactR\x0fsharedArtifacts\"=\n" +
+	"\fvolunteer_id\x18\x02 \x01(\tR\vvolunteerId\x126\n" +
+	"\x17shared_artifacts_sha256\x18\x03 \x01(\fR\x15sharedArtifactsSha256\"=\n" +
 	"\x11StartWorkResponse\x12\x0e\n" +
 	"\x02ok\x18\x01 \x01(\bR\x02ok\x12\x18\n" +
 	"\amessage\x18\x02 \x01(\tR\amessage\"\xd5\x01\n" +
@@ -3774,55 +3776,54 @@ var file_proto_lettuce_v1_volunteer_proto_depIdxs = []int32{
 	42, // 4: lettuce.volunteer.v1.WorkUnitAssignment.env_vars:type_name -> lettuce.volunteer.v1.WorkUnitAssignment.EnvVarsEntry
 	21, // 5: lettuce.volunteer.v1.WorkUnitAssignment.execution_spec:type_name -> lettuce.volunteer.v1.ExecutionSpec
 	20, // 6: lettuce.volunteer.v1.SubmitResultRequest.metadata:type_name -> lettuce.volunteer.v1.ExecutionMetadata
-	22, // 7: lettuce.volunteer.v1.StartWorkRequest.shared_artifacts:type_name -> lettuce.volunteer.v1.SharedArtifact
-	19, // 8: lettuce.volunteer.v1.HardwareCapabilities.gpus:type_name -> lettuce.volunteer.v1.GpuInfo
-	43, // 9: lettuce.volunteer.v1.ExecutionSpec.binaries:type_name -> lettuce.volunteer.v1.ExecutionSpec.BinariesEntry
-	44, // 10: lettuce.volunteer.v1.ExecutionSpec.binary_checksums:type_name -> lettuce.volunteer.v1.ExecutionSpec.BinaryChecksumsEntry
-	22, // 11: lettuce.volunteer.v1.ExecutionSpec.shared_artifacts:type_name -> lettuce.volunteer.v1.SharedArtifact
-	26, // 12: lettuce.volunteer.v1.GetHeadInfoResponse.leafs:type_name -> lettuce.volunteer.v1.LeafInfo
-	45, // 13: lettuce.volunteer.v1.GetHeadInfoResponse.default_leaf_weights:type_name -> lettuce.volunteer.v1.GetHeadInfoResponse.DefaultLeafWeightsEntry
-	21, // 14: lettuce.volunteer.v1.LeafInfo.execution_spec:type_name -> lettuce.volunteer.v1.ExecutionSpec
-	23, // 15: lettuce.volunteer.v1.LeafInfo.resource_requirements:type_name -> lettuce.volunteer.v1.LeafResourceRequirements
-	33, // 16: lettuce.volunteer.v1.GetMyContributionResponse.by_leaf:type_name -> lettuce.volunteer.v1.LeafContribution
-	34, // 17: lettuce.volunteer.v1.GetMyContributionResponse.by_resource_type:type_name -> lettuce.volunteer.v1.ResourceTypeContribution
-	35, // 18: lettuce.volunteer.v1.GetMyContributionResponse.daily:type_name -> lettuce.volunteer.v1.DailyContribution
-	36, // 19: lettuce.volunteer.v1.GetMyContributionResponse.weekly:type_name -> lettuce.volunteer.v1.WeeklyContribution
-	31, // 20: lettuce.volunteer.v1.GetMyContributionResponse.work_status:type_name -> lettuce.volunteer.v1.WorkStatus
-	32, // 21: lettuce.volunteer.v1.WorkStatus.by_leaf:type_name -> lettuce.volunteer.v1.LeafWorkStatus
-	18, // 22: lettuce.volunteer.v1.ClaimAuditJobRequest.hardware:type_name -> lettuce.volunteer.v1.HardwareCapabilities
-	39, // 23: lettuce.volunteer.v1.ClaimAuditJobResponse.job:type_name -> lettuce.volunteer.v1.AuditJob
-	9,  // 24: lettuce.volunteer.v1.AuditJob.assignment:type_name -> lettuce.volunteer.v1.WorkUnitAssignment
-	1,  // 25: lettuce.volunteer.v1.VolunteerService.GetServerStatus:input_type -> lettuce.volunteer.v1.GetServerStatusRequest
-	3,  // 26: lettuce.volunteer.v1.VolunteerService.RegisterVolunteer:input_type -> lettuce.volunteer.v1.RegisterVolunteerRequest
-	5,  // 27: lettuce.volunteer.v1.VolunteerService.GetRegistrationChallenge:input_type -> lettuce.volunteer.v1.GetRegistrationChallengeRequest
-	7,  // 28: lettuce.volunteer.v1.VolunteerService.RequestWorkUnit:input_type -> lettuce.volunteer.v1.RequestWorkUnitRequest
-	10, // 29: lettuce.volunteer.v1.VolunteerService.SubmitResult:input_type -> lettuce.volunteer.v1.SubmitResultRequest
-	12, // 30: lettuce.volunteer.v1.VolunteerService.StartWork:input_type -> lettuce.volunteer.v1.StartWorkRequest
-	24, // 31: lettuce.volunteer.v1.VolunteerService.GetHeadInfo:input_type -> lettuce.volunteer.v1.GetHeadInfoRequest
-	14, // 32: lettuce.volunteer.v1.VolunteerService.SaveCheckpoint:input_type -> lettuce.volunteer.v1.SaveCheckpointRequest
-	16, // 33: lettuce.volunteer.v1.VolunteerService.GetCheckpoint:input_type -> lettuce.volunteer.v1.GetCheckpointRequest
-	27, // 34: lettuce.volunteer.v1.VolunteerService.AbandonWorkUnit:input_type -> lettuce.volunteer.v1.AbandonWorkUnitRequest
-	29, // 35: lettuce.volunteer.v1.VolunteerService.GetMyContribution:input_type -> lettuce.volunteer.v1.GetMyContributionRequest
-	37, // 36: lettuce.volunteer.v1.AuditService.ClaimJob:input_type -> lettuce.volunteer.v1.ClaimAuditJobRequest
-	40, // 37: lettuce.volunteer.v1.AuditService.SubmitResult:input_type -> lettuce.volunteer.v1.SubmitAuditResultRequest
-	2,  // 38: lettuce.volunteer.v1.VolunteerService.GetServerStatus:output_type -> lettuce.volunteer.v1.GetServerStatusResponse
-	4,  // 39: lettuce.volunteer.v1.VolunteerService.RegisterVolunteer:output_type -> lettuce.volunteer.v1.RegisterVolunteerResponse
-	6,  // 40: lettuce.volunteer.v1.VolunteerService.GetRegistrationChallenge:output_type -> lettuce.volunteer.v1.GetRegistrationChallengeResponse
-	8,  // 41: lettuce.volunteer.v1.VolunteerService.RequestWorkUnit:output_type -> lettuce.volunteer.v1.RequestWorkUnitResponse
-	11, // 42: lettuce.volunteer.v1.VolunteerService.SubmitResult:output_type -> lettuce.volunteer.v1.SubmitResultResponse
-	13, // 43: lettuce.volunteer.v1.VolunteerService.StartWork:output_type -> lettuce.volunteer.v1.StartWorkResponse
-	25, // 44: lettuce.volunteer.v1.VolunteerService.GetHeadInfo:output_type -> lettuce.volunteer.v1.GetHeadInfoResponse
-	15, // 45: lettuce.volunteer.v1.VolunteerService.SaveCheckpoint:output_type -> lettuce.volunteer.v1.SaveCheckpointResponse
-	17, // 46: lettuce.volunteer.v1.VolunteerService.GetCheckpoint:output_type -> lettuce.volunteer.v1.GetCheckpointResponse
-	28, // 47: lettuce.volunteer.v1.VolunteerService.AbandonWorkUnit:output_type -> lettuce.volunteer.v1.AbandonWorkUnitResponse
-	30, // 48: lettuce.volunteer.v1.VolunteerService.GetMyContribution:output_type -> lettuce.volunteer.v1.GetMyContributionResponse
-	38, // 49: lettuce.volunteer.v1.AuditService.ClaimJob:output_type -> lettuce.volunteer.v1.ClaimAuditJobResponse
-	41, // 50: lettuce.volunteer.v1.AuditService.SubmitResult:output_type -> lettuce.volunteer.v1.SubmitAuditResultResponse
-	38, // [38:51] is the sub-list for method output_type
-	25, // [25:38] is the sub-list for method input_type
-	25, // [25:25] is the sub-list for extension type_name
-	25, // [25:25] is the sub-list for extension extendee
-	0,  // [0:25] is the sub-list for field type_name
+	19, // 7: lettuce.volunteer.v1.HardwareCapabilities.gpus:type_name -> lettuce.volunteer.v1.GpuInfo
+	43, // 8: lettuce.volunteer.v1.ExecutionSpec.binaries:type_name -> lettuce.volunteer.v1.ExecutionSpec.BinariesEntry
+	44, // 9: lettuce.volunteer.v1.ExecutionSpec.binary_checksums:type_name -> lettuce.volunteer.v1.ExecutionSpec.BinaryChecksumsEntry
+	22, // 10: lettuce.volunteer.v1.ExecutionSpec.shared_artifacts:type_name -> lettuce.volunteer.v1.SharedArtifact
+	26, // 11: lettuce.volunteer.v1.GetHeadInfoResponse.leafs:type_name -> lettuce.volunteer.v1.LeafInfo
+	45, // 12: lettuce.volunteer.v1.GetHeadInfoResponse.default_leaf_weights:type_name -> lettuce.volunteer.v1.GetHeadInfoResponse.DefaultLeafWeightsEntry
+	21, // 13: lettuce.volunteer.v1.LeafInfo.execution_spec:type_name -> lettuce.volunteer.v1.ExecutionSpec
+	23, // 14: lettuce.volunteer.v1.LeafInfo.resource_requirements:type_name -> lettuce.volunteer.v1.LeafResourceRequirements
+	33, // 15: lettuce.volunteer.v1.GetMyContributionResponse.by_leaf:type_name -> lettuce.volunteer.v1.LeafContribution
+	34, // 16: lettuce.volunteer.v1.GetMyContributionResponse.by_resource_type:type_name -> lettuce.volunteer.v1.ResourceTypeContribution
+	35, // 17: lettuce.volunteer.v1.GetMyContributionResponse.daily:type_name -> lettuce.volunteer.v1.DailyContribution
+	36, // 18: lettuce.volunteer.v1.GetMyContributionResponse.weekly:type_name -> lettuce.volunteer.v1.WeeklyContribution
+	31, // 19: lettuce.volunteer.v1.GetMyContributionResponse.work_status:type_name -> lettuce.volunteer.v1.WorkStatus
+	32, // 20: lettuce.volunteer.v1.WorkStatus.by_leaf:type_name -> lettuce.volunteer.v1.LeafWorkStatus
+	18, // 21: lettuce.volunteer.v1.ClaimAuditJobRequest.hardware:type_name -> lettuce.volunteer.v1.HardwareCapabilities
+	39, // 22: lettuce.volunteer.v1.ClaimAuditJobResponse.job:type_name -> lettuce.volunteer.v1.AuditJob
+	9,  // 23: lettuce.volunteer.v1.AuditJob.assignment:type_name -> lettuce.volunteer.v1.WorkUnitAssignment
+	1,  // 24: lettuce.volunteer.v1.VolunteerService.GetServerStatus:input_type -> lettuce.volunteer.v1.GetServerStatusRequest
+	3,  // 25: lettuce.volunteer.v1.VolunteerService.RegisterVolunteer:input_type -> lettuce.volunteer.v1.RegisterVolunteerRequest
+	5,  // 26: lettuce.volunteer.v1.VolunteerService.GetRegistrationChallenge:input_type -> lettuce.volunteer.v1.GetRegistrationChallengeRequest
+	7,  // 27: lettuce.volunteer.v1.VolunteerService.RequestWorkUnit:input_type -> lettuce.volunteer.v1.RequestWorkUnitRequest
+	10, // 28: lettuce.volunteer.v1.VolunteerService.SubmitResult:input_type -> lettuce.volunteer.v1.SubmitResultRequest
+	12, // 29: lettuce.volunteer.v1.VolunteerService.StartWork:input_type -> lettuce.volunteer.v1.StartWorkRequest
+	24, // 30: lettuce.volunteer.v1.VolunteerService.GetHeadInfo:input_type -> lettuce.volunteer.v1.GetHeadInfoRequest
+	14, // 31: lettuce.volunteer.v1.VolunteerService.SaveCheckpoint:input_type -> lettuce.volunteer.v1.SaveCheckpointRequest
+	16, // 32: lettuce.volunteer.v1.VolunteerService.GetCheckpoint:input_type -> lettuce.volunteer.v1.GetCheckpointRequest
+	27, // 33: lettuce.volunteer.v1.VolunteerService.AbandonWorkUnit:input_type -> lettuce.volunteer.v1.AbandonWorkUnitRequest
+	29, // 34: lettuce.volunteer.v1.VolunteerService.GetMyContribution:input_type -> lettuce.volunteer.v1.GetMyContributionRequest
+	37, // 35: lettuce.volunteer.v1.AuditService.ClaimJob:input_type -> lettuce.volunteer.v1.ClaimAuditJobRequest
+	40, // 36: lettuce.volunteer.v1.AuditService.SubmitResult:input_type -> lettuce.volunteer.v1.SubmitAuditResultRequest
+	2,  // 37: lettuce.volunteer.v1.VolunteerService.GetServerStatus:output_type -> lettuce.volunteer.v1.GetServerStatusResponse
+	4,  // 38: lettuce.volunteer.v1.VolunteerService.RegisterVolunteer:output_type -> lettuce.volunteer.v1.RegisterVolunteerResponse
+	6,  // 39: lettuce.volunteer.v1.VolunteerService.GetRegistrationChallenge:output_type -> lettuce.volunteer.v1.GetRegistrationChallengeResponse
+	8,  // 40: lettuce.volunteer.v1.VolunteerService.RequestWorkUnit:output_type -> lettuce.volunteer.v1.RequestWorkUnitResponse
+	11, // 41: lettuce.volunteer.v1.VolunteerService.SubmitResult:output_type -> lettuce.volunteer.v1.SubmitResultResponse
+	13, // 42: lettuce.volunteer.v1.VolunteerService.StartWork:output_type -> lettuce.volunteer.v1.StartWorkResponse
+	25, // 43: lettuce.volunteer.v1.VolunteerService.GetHeadInfo:output_type -> lettuce.volunteer.v1.GetHeadInfoResponse
+	15, // 44: lettuce.volunteer.v1.VolunteerService.SaveCheckpoint:output_type -> lettuce.volunteer.v1.SaveCheckpointResponse
+	17, // 45: lettuce.volunteer.v1.VolunteerService.GetCheckpoint:output_type -> lettuce.volunteer.v1.GetCheckpointResponse
+	28, // 46: lettuce.volunteer.v1.VolunteerService.AbandonWorkUnit:output_type -> lettuce.volunteer.v1.AbandonWorkUnitResponse
+	30, // 47: lettuce.volunteer.v1.VolunteerService.GetMyContribution:output_type -> lettuce.volunteer.v1.GetMyContributionResponse
+	38, // 48: lettuce.volunteer.v1.AuditService.ClaimJob:output_type -> lettuce.volunteer.v1.ClaimAuditJobResponse
+	41, // 49: lettuce.volunteer.v1.AuditService.SubmitResult:output_type -> lettuce.volunteer.v1.SubmitAuditResultResponse
+	37, // [37:50] is the sub-list for method output_type
+	24, // [24:37] is the sub-list for method input_type
+	24, // [24:24] is the sub-list for extension type_name
+	24, // [24:24] is the sub-list for extension extendee
+	0,  // [0:24] is the sub-list for field type_name
 }
 
 func init() { file_proto_lettuce_v1_volunteer_proto_init() }

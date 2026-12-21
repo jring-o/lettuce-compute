@@ -15,7 +15,7 @@ func TestSavedTaskStartsWithItsSharedFiles(t *testing.T) {
 	for _, state := range []string{"active", "buffered"} {
 		t.Run(state, func(t *testing.T) {
 			files := []*lettucev1.SharedArtifact{
-				{Name: "mesh", Url: "https://example.org/mesh", Sha256: strings.Repeat("a", 64), SizeBytes: 4096},
+				{Name: "mesh", Url: "https://example.org/mesh#" + strings.Repeat("x", 1<<20), Sha256: strings.Repeat("a", 64), SizeBytes: 4096},
 				{Name: "index", Url: "https://example.org/index", Sha256: strings.Repeat("b", 64), SizeBytes: 128},
 			}
 			wu := runtime.WorkUnitFromProto(&lettucev1.WorkUnitAssignment{
@@ -23,7 +23,14 @@ func TestSavedTaskStartsWithItsSharedFiles(t *testing.T) {
 				ExecutionSpec: &lettucev1.ExecutionSpec{SharedArtifacts: files},
 			})
 			mc := &mockClient{startWorkFn: func(_ context.Context, req *lettucev1.StartWorkRequest) (*lettucev1.StartWorkResponse, error) {
-				want := &lettucev1.StartWorkRequest{WorkUnitId: wu.ID, VolunteerId: "test-volunteer-id", SharedArtifacts: files}
+				want := &lettucev1.StartWorkRequest{
+					WorkUnitId: wu.ID, VolunteerId: "test-volunteer-id",
+					SharedArtifactsSha256: lettucev1.SharedArtifactsDigest(files),
+				}
+				if size := proto.Size(req); size > 256 {
+					t.Errorf("StartWork carried %d bytes for two IDs and a file digest", size)
+					return &lettucev1.StartWorkResponse{Ok: false}, nil
+				}
 				if !proto.Equal(req, want) {
 					t.Errorf("StartWork for saved task = %v, want %v", req, want)
 					return &lettucev1.StartWorkResponse{Ok: false}, nil

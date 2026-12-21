@@ -2322,7 +2322,8 @@ func (s *volunteerService) StartWork(ctx context.Context, req *lettucev1.StartWo
 				"work_unit_id", workUnitID, "volunteer_id", volunteerID, "leaf_id", wu.LeafID)
 			return &lettucev1.StartWorkResponse{Ok: false, Message: "work unit no longer reserved for this volunteer"}, nil
 		}
-		if !matchesSharedFiles(files, req.GetSharedArtifacts()) {
+		want := lettucev1.SharedArtifactsDigest(protoSharedArtifacts(files))
+		if !bytes.Equal(want, req.GetSharedArtifactsSha256()) {
 			return nil, status.Error(codes.FailedPrecondition,
 				"saved work is missing or has different shared files. If your build is outdated, run 'lettuce-volunteer update'")
 		}
@@ -2357,19 +2358,6 @@ func (s *volunteerService) StartWork(ctx context.Context, req *lettucev1.StartWo
 	s.logger.Info("run-start", "work_unit_id", workUnitID, "volunteer_id", volunteerID, "leaf_id", wu.LeafID)
 
 	return &lettucev1.StartWorkResponse{Ok: true}, nil
-}
-
-func matchesSharedFiles(want []leaf.SharedArtifact, got []*lettucev1.SharedArtifact) bool {
-	if len(got) != len(want) {
-		return false
-	}
-	for i, file := range want {
-		if got[i].GetName() != file.Name || got[i].GetSha256() != file.SHA256 ||
-			got[i].GetSizeBytes() != file.SizeBytes || got[i].GetUrl() != file.URL {
-			return false
-		}
-	}
-	return true
 }
 
 func (s *volunteerService) SaveCheckpoint(ctx context.Context, req *lettucev1.SaveCheckpointRequest) (*lettucev1.SaveCheckpointResponse, error) {

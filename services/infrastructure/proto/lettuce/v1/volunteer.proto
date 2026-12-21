@@ -273,9 +273,11 @@ message SubmitResultResponse {
 message StartWorkRequest {
   string work_unit_id = 1;
   string volunteer_id = 2;
-  // Echo the files in the local execution spec, in assignment order, on
-  // every start and resume. A different build may have saved the task.
-  repeated SharedArtifact shared_artifacts = 3;
+  // Omit for no files. Otherwise send the raw SHA-256 of the local file
+  // count followed, in assignment order, by each name, URL, lowercase
+  // sha256 string, and size_bytes. Prefix each UTF-8 string with its
+  // byte length. Encode count, lengths, and sizes as big-endian uint64.
+  bytes shared_artifacts_sha256 = 3;
 }
 
 message StartWorkResponse {

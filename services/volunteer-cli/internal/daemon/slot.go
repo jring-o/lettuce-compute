@@ -401,25 +401,23 @@ func (sm *SlotManager) runSlot(ctx context.Context, slot *ExecutionSlot, item *P
 	// StartWork RPC here, replacing the old first-RUNNING-heartbeat run-start.
 	// Liveness from here is deadline-based.
 	//
-	// If StartWork reports the unit is no longer ours (Ok=false) or fails
-	// terminally, the head has already re-staged it (its reservation lapsed while
-	// it sat in the buffer, or it was reassigned). We DROP it instead of wasting an
-	// execution: cancel the (unused) exec context and return errStartWorkDropped so
-	// handleSlotResult skips submission. A saved task can also be missing files
-	// after a change of client. Report the declarations this slot actually has,
-	// including on resume when the original assignment message is gone.
+	// A saved task can lose files after a change of client. Digest the
+	// declarations this slot actually has, including on resume when the
+	// original assignment message is gone. If the head refuses the files
+	// or the reservation has lapsed, drop the task before execution.
 	if d != nil && conn != nil && conn.Client != nil {
-		req := &lettucev1.StartWorkRequest{
-			WorkUnitId:  wu.ID,
-			VolunteerId: conn.VolunteerID,
-		}
+		var files []*lettucev1.SharedArtifact
 		for _, file := range wu.ExecutionSpec.SharedArtifacts {
-			req.SharedArtifacts = append(req.SharedArtifacts, &lettucev1.SharedArtifact{
+			files = append(files, &lettucev1.SharedArtifact{
 				Name: file.Name, Url: file.URL, Sha256: file.SHA256, SizeBytes: file.SizeBytes,
 			})
 		}
 		swCtx, swCancel := context.WithTimeout(execCtx, startWorkTimeout)
-		swResp, swErr := conn.Client.StartWork(swCtx, req)
+		swResp, swErr := conn.Client.StartWork(swCtx, &lettucev1.StartWorkRequest{
+			WorkUnitId:            wu.ID,
+			VolunteerId:           conn.VolunteerID,
+			SharedArtifactsSha256: lettucev1.SharedArtifactsDigest(files),
+		})
 		swCancel()
 		if swErr != nil {
 			// A terminal rejection (NotFound/FailedPrecondition/PermissionDenied/
