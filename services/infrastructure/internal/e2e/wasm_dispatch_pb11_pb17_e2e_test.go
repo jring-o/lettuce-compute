@@ -40,11 +40,12 @@ func TestWasmE2E_CacheDispatchesToCLIVolunteer(t *testing.T) {
 		Name:        "WASM Cache Dispatch Leaf",
 		TaskPattern: leaf.PatternParameterSweep,
 		ExecConfig: leaf.ExecutionConfig{
-			Runtime:       "WASM",
-			Binaries:      map[string]string{"wasm": "https://example.com/bin/module.wasm"},
-			MaxMemoryMB:   2048,
-			MaxDiskMB:     5120,
-			MaxCPUSeconds: 1800,
+			Runtime:         "WASM",
+			BinaryChecksums: map[string]string{"wasm": wasmTestChecksum},
+			Binaries:        map[string]string{"wasm": "https://example.com/bin/module.wasm"},
+			MaxMemoryMB:     2048,
+			MaxDiskMB:       5120,
+			MaxCPUSeconds:   1800,
 		},
 		ValConfig:    defaultHLValConfig(), // redundancy 1: one result validates
 		FTConfig:     defaultFTConfig(),
@@ -125,11 +126,12 @@ func TestWasmE2E_CacheStillExcludesNonWasmVolunteer(t *testing.T) {
 		Name:        "WASM Cache Exclusion Leaf",
 		TaskPattern: leaf.PatternParameterSweep,
 		ExecConfig: leaf.ExecutionConfig{
-			Runtime:       "WASM",
-			Binaries:      map[string]string{"wasm": "https://example.com/bin/module.wasm"},
-			MaxMemoryMB:   2048,
-			MaxDiskMB:     5120,
-			MaxCPUSeconds: 1800,
+			Runtime:         "WASM",
+			BinaryChecksums: map[string]string{"wasm": wasmTestChecksum},
+			Binaries:        map[string]string{"wasm": "https://example.com/bin/module.wasm"},
+			MaxMemoryMB:     2048,
+			MaxDiskMB:       5120,
+			MaxCPUSeconds:   1800,
 		},
 		ValConfig:    defaultHLValConfig(),
 		FTConfig:     defaultFTConfig(),
@@ -165,8 +167,9 @@ func TestBrowserRequestWork_ServesCurrentArtifactConfig(t *testing.T) {
 	defer cancel()
 
 	const (
-		urlA = "https://example.com/bin/module-v1.wasm"
-		urlB = "https://example.com/bin/module-v2.wasm"
+		urlA            = "https://example.com/bin/module-v1.wasm"
+		urlB            = "https://example.com/bin/module-v2.wasm"
+		updatedChecksum = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 	)
 
 	userID := createTestUser(t, env.pool, ctx, "browser-current-artifact")
@@ -174,11 +177,12 @@ func TestBrowserRequestWork_ServesCurrentArtifactConfig(t *testing.T) {
 		Name:        "Browser Current Artifact Leaf",
 		TaskPattern: leaf.PatternParameterSweep,
 		ExecConfig: leaf.ExecutionConfig{
-			Runtime:       "WASM",
-			Binaries:      map[string]string{"wasm": urlA},
-			MaxMemoryMB:   2048,
-			MaxDiskMB:     5120,
-			MaxCPUSeconds: 1800,
+			Runtime:         "WASM",
+			BinaryChecksums: map[string]string{"wasm": wasmTestChecksum},
+			Binaries:        map[string]string{"wasm": urlA},
+			MaxMemoryMB:     2048,
+			MaxDiskMB:       5120,
+			MaxCPUSeconds:   1800,
 		},
 		ValConfig:    defaultHLValConfig(),
 		FTConfig:     defaultFTConfig(),
@@ -190,11 +194,12 @@ func TestBrowserRequestWork_ServesCurrentArtifactConfig(t *testing.T) {
 
 	// The leaf's artifact moves on (the E9 no-restart artifact-update flow).
 	newEC := leaf.ExecutionConfig{
-		Runtime:       "WASM",
-		Binaries:      map[string]string{"wasm": urlB},
-		MaxMemoryMB:   2048,
-		MaxDiskMB:     5120,
-		MaxCPUSeconds: 1800,
+		Runtime:         "WASM",
+		BinaryChecksums: map[string]string{"wasm": updatedChecksum},
+		Binaries:        map[string]string{"wasm": urlB},
+		MaxMemoryMB:     2048,
+		MaxDiskMB:       5120,
+		MaxCPUSeconds:   1800,
 	}
 	resp := httpReq(t, "PUT", env.httpURL+"/api/v1/leafs/"+wasmLeaf.ID.String(),
 		leaf.UpdateLeafRequest{ExecutionConfig: &newEC})
@@ -223,7 +228,8 @@ func TestBrowserRequestWork_ServesCurrentArtifactConfig(t *testing.T) {
 		WorkUnitID      string `json:"work_unit_id"`
 		CodeArtifactURL string `json:"code_artifact_url"`
 		ExecutionSpec   struct {
-			Binaries map[string]string `json:"binaries"`
+			Binaries        map[string]string `json:"binaries"`
+			BinaryChecksums map[string]string `json:"binary_checksums"`
 		} `json:"execution_spec"`
 	}
 	if err := json.NewDecoder(workResp.Body).Decode(&wr); err != nil {
@@ -232,6 +238,9 @@ func TestBrowserRequestWork_ServesCurrentArtifactConfig(t *testing.T) {
 
 	if wr.ExecutionSpec.Binaries["wasm"] != urlB {
 		t.Fatalf("execution_spec.binaries[wasm] = %q, want the current %q", wr.ExecutionSpec.Binaries["wasm"], urlB)
+	}
+	if wr.ExecutionSpec.BinaryChecksums["wasm"] != updatedChecksum {
+		t.Fatalf("expected the checksum for %s, got %v", urlB, wr.ExecutionSpec.BinaryChecksums)
 	}
 	if wr.CodeArtifactURL != urlB {
 		t.Fatalf("code_artifact_url = %q (the generation-time artifact), want the current %q: queued browser/WASM units serve stale artifacts forever after a publish/rollback (PB-17)", wr.CodeArtifactURL, urlB)

@@ -103,7 +103,7 @@ type ExecutionConfig struct {
 	// BinaryChecksums maps each platform key in Binaries to the lowercase hex
 	// SHA-256 of the artifact at that URL. Volunteers verify downloaded bytes
 	// against this before execution. Required for every Binaries entry when
-	// Runtime is NATIVE; optional (but format-validated) otherwise.
+	// Runtime is NATIVE and for the "wasm" entry when Runtime is WASM.
 	BinaryChecksums map[string]string `json:"binary_checksums,omitempty"`
 	Image           *string           `json:"image"`
 	Dockerfile    *string           `json:"dockerfile"`

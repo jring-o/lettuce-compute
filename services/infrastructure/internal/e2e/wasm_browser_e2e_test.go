@@ -196,9 +196,10 @@ type browserWorkResponse struct {
 	LeafID        string `json:"leaf_id"`
 	Runtime       string `json:"runtime"`
 	ExecutionSpec struct {
-		Binaries    map[string]string `json:"binaries"`
-		GPURequired bool              `json:"gpu_required"`
-		GPUType     string            `json:"gpu_type"`
+		Binaries        map[string]string `json:"binaries"`
+		BinaryChecksums map[string]string `json:"binary_checksums"`
+		GPURequired     bool              `json:"gpu_required"`
+		GPUType         string            `json:"gpu_type"`
 	} `json:"execution_spec"`
 }
 
@@ -215,14 +216,15 @@ func TestV093E2E_CLIVolunteerWASM(t *testing.T) {
 
 	// Create WASM leaf with redundancy=2.
 	wasmLeaf := createHLLeaf(t, env, ctx, userID, hlLeafOpts{
-		Name:            "CLI WASM Leaf",
-		TaskPattern:     leaf.PatternParameterSweep,
+		Name:        "CLI WASM Leaf",
+		TaskPattern: leaf.PatternParameterSweep,
 		ExecConfig: leaf.ExecutionConfig{
-			Runtime:       "WASM",
-			Binaries:      map[string]string{"wasm": "https://example.com/bin/module.wasm"},
-			MaxMemoryMB:   2048,
-			MaxDiskMB:     5120,
-			MaxCPUSeconds: 1800,
+			Runtime:         "WASM",
+			BinaryChecksums: map[string]string{"wasm": wasmTestChecksum},
+			Binaries:        map[string]string{"wasm": "https://example.com/bin/module.wasm"},
+			MaxMemoryMB:     2048,
+			MaxDiskMB:       5120,
+			MaxCPUSeconds:   1800,
 		},
 		ValConfig: leaf.ValidationConfig{
 			RedundancyFactor:   2,
@@ -291,11 +293,12 @@ func TestV093E2E_BrowserVolunteerWASM(t *testing.T) {
 		Name:        "Browser WASM Leaf",
 		TaskPattern: leaf.PatternParameterSweep,
 		ExecConfig: leaf.ExecutionConfig{
-			Runtime:       "WASM",
-			Binaries:      map[string]string{"wasm": "https://example.com/bin/module.wasm"},
-			MaxMemoryMB:   2048,
-			MaxDiskMB:     5120,
-			MaxCPUSeconds: 1800,
+			Runtime:         "WASM",
+			BinaryChecksums: map[string]string{"wasm": wasmTestChecksum},
+			Binaries:        map[string]string{"wasm": "https://example.com/bin/module.wasm"},
+			MaxMemoryMB:     2048,
+			MaxDiskMB:       5120,
+			MaxCPUSeconds:   1800,
 		},
 		ValConfig:    defaultHLValConfig(),
 		FTConfig:     defaultFTConfig(),
@@ -343,11 +346,13 @@ func TestV093E2E_BrowserWebGPUVolunteer(t *testing.T) {
 	userID := createTestUser(t, env.pool, ctx, "v093-browser-gpu")
 
 	// Create WASM leaf with GPU required and both wasm + wgsl binaries.
+	const shaderChecksum = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
 	gpuLeaf := createHLLeaf(t, env, ctx, userID, hlLeafOpts{
 		Name:        "GPU WASM Leaf",
 		TaskPattern: leaf.PatternParameterSweep,
 		ExecConfig: leaf.ExecutionConfig{
-			Runtime: "WASM",
+			Runtime:         "WASM",
+			BinaryChecksums: map[string]string{"wasm": wasmTestChecksum, "wgsl": shaderChecksum},
 			Binaries: map[string]string{
 				"wasm": "https://example.com/bin/module.wasm",
 				"wgsl": "https://example.com/shader.wgsl",
@@ -380,6 +385,9 @@ func TestV093E2E_BrowserWebGPUVolunteer(t *testing.T) {
 	}
 
 	// Verify execution spec has GPU fields.
+	if hashes := wu.ExecutionSpec.BinaryChecksums; hashes["wasm"] != wasmTestChecksum || hashes["wgsl"] != shaderChecksum {
+		t.Fatalf("wrong checksums for browser GPU unit: %v", hashes)
+	}
 	if !wu.ExecutionSpec.GPURequired {
 		t.Error("execution_spec.gpu_required should be true")
 	}
@@ -404,14 +412,15 @@ func TestV093E2E_MixedCLIBrowserVolunteers(t *testing.T) {
 
 	// Create WASM leaf with redundancy=2 for cross-validation.
 	mixedLeaf := createHLLeaf(t, env, ctx, userID, hlLeafOpts{
-		Name:            "Mixed Validation Leaf",
-		TaskPattern:     leaf.PatternParameterSweep,
+		Name:        "Mixed Validation Leaf",
+		TaskPattern: leaf.PatternParameterSweep,
 		ExecConfig: leaf.ExecutionConfig{
-			Runtime:       "WASM",
-			Binaries:      map[string]string{"wasm": "https://example.com/bin/module.wasm"},
-			MaxMemoryMB:   2048,
-			MaxDiskMB:     5120,
-			MaxCPUSeconds: 1800,
+			Runtime:         "WASM",
+			BinaryChecksums: map[string]string{"wasm": wasmTestChecksum},
+			Binaries:        map[string]string{"wasm": "https://example.com/bin/module.wasm"},
+			MaxMemoryMB:     2048,
+			MaxDiskMB:       5120,
+			MaxCPUSeconds:   1800,
 		},
 		ValConfig: leaf.ValidationConfig{
 			RedundancyFactor:   2,
@@ -476,11 +485,12 @@ func TestV093E2E_NonWASMVolunteerExcluded(t *testing.T) {
 		Name:        "WASM Exclusion Leaf",
 		TaskPattern: leaf.PatternParameterSweep,
 		ExecConfig: leaf.ExecutionConfig{
-			Runtime:       "WASM",
-			Binaries:      map[string]string{"wasm": "https://example.com/bin/module.wasm"},
-			MaxMemoryMB:   2048,
-			MaxDiskMB:     5120,
-			MaxCPUSeconds: 1800,
+			Runtime:         "WASM",
+			BinaryChecksums: map[string]string{"wasm": wasmTestChecksum},
+			Binaries:        map[string]string{"wasm": "https://example.com/bin/module.wasm"},
+			MaxMemoryMB:     2048,
+			MaxDiskMB:       5120,
+			MaxCPUSeconds:   1800,
 		},
 		ValConfig:    defaultHLValConfig(),
 		FTConfig:     defaultFTConfig(),

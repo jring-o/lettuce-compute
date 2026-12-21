@@ -1,3 +1,4 @@
+import { webcrypto } from "node:crypto";
 import { isWebGPUAvailable, dispatchGPUCompute, _resetDeviceCache } from "../webgpu-dispatch";
 
 // Store original navigator to restore later.
@@ -245,6 +246,27 @@ describe("WebGPU Dispatch", () => {
       expect(mockOutputBuffer.destroy).toHaveBeenCalled();
       expect(mockStagingBuffer.destroy).toHaveBeenCalled();
       expect(mockDevice.destroy).not.toHaveBeenCalled();
+    });
+
+    it("rejects changed shader bytes before creating the shader module", async () => {
+      const device = { createShaderModule: jest.fn(), destroy: jest.fn(), lost: new Promise<void>(() => {}) };
+      Object.defineProperty(global, "navigator", {
+        value: { gpu: { requestAdapter: async () => ({ requestDevice: async () => device }) } },
+        configurable: true,
+      });
+      Object.defineProperty(global, "crypto", { value: webcrypto, configurable: true });
+      global.fetch = jest.fn().mockResolvedValue({
+        ok: true,
+        text: async () => "changed",
+        arrayBuffer: async () => new TextEncoder().encode("changed").buffer,
+      });
+      await expect(dispatchGPUCompute({
+        wgslShaderUrl: "https://example.org/shader.wgsl",
+        wgslChecksum: "a".repeat(64),
+        inputData: new Uint8Array([1]),
+        outputSize: 4,
+      })).rejects.toThrow(/checksum/i);
+      expect(device.createShaderModule).not.toHaveBeenCalled();
     });
 
     it("throws when shader fetch fails", async () => {

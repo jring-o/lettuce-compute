@@ -133,12 +133,13 @@ type browserRequestWorkRequest struct {
 }
 
 type browserExecutionSpec struct {
-	Binaries      map[string]string `json:"binaries,omitempty"`
-	GPURequired   bool              `json:"gpu_required"`
-	GPUType       string            `json:"gpu_type,omitempty"`
-	MaxMemoryMB   int               `json:"max_memory_mb"`
-	MaxDiskMB     int               `json:"max_disk_mb"`
-	NetworkAccess bool              `json:"network_access"`
+	BinaryChecksums map[string]string `json:"binary_checksums,omitempty"`
+	Binaries        map[string]string `json:"binaries,omitempty"`
+	GPURequired     bool              `json:"gpu_required"`
+	GPUType         string            `json:"gpu_type,omitempty"`
+	MaxMemoryMB     int               `json:"max_memory_mb"`
+	MaxDiskMB       int               `json:"max_disk_mb"`
+	NetworkAccess   bool              `json:"network_access"`
 }
 
 type browserRequestWorkResponse struct {
@@ -689,12 +690,13 @@ func handleBrowserRequestWork(deps *browserVolunteerDeps) http.HandlerFunc {
 			EnvVars:         safeEnvVars,
 			RscFpopsEst:     effEC.RscFpopsEst,
 			ExecutionSpec: browserExecutionSpec{
-				Binaries:      effEC.Binaries,
-				GPURequired:   effEC.GPURequired,
-				GPUType:       effEC.GPUType,
-				MaxMemoryMB:   effEC.MaxMemoryMB,
-				MaxDiskMB:     effEC.MaxDiskMB,
-				NetworkAccess: effEC.NetworkAccess,
+				BinaryChecksums: effEC.BinaryChecksums,
+				Binaries:        effEC.Binaries,
+				GPURequired:     effEC.GPURequired,
+				GPUType:         effEC.GPUType,
+				MaxMemoryMB:     effEC.MaxMemoryMB,
+				MaxDiskMB:       effEC.MaxDiskMB,
+				NetworkAccess:   effEC.NetworkAccess,
 			},
 		}
 

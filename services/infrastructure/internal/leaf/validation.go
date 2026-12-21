@@ -72,7 +72,7 @@ func validateBinaryURL(rawURL string) error {
 
 // validateBinaryChecksums validates the format of every checksum present in
 // c.BinaryChecksums. Each value must be a 64-char lowercase hex SHA-256 digest.
-// It does not enforce presence — that is runtime-specific (required for NATIVE).
+// Runtime-specific checks enforce presence for native binaries and WASM modules.
 func validateBinaryChecksums(c *ExecutionConfig) *apierror.APIError {
 	for platform, checksum := range c.BinaryChecksums {
 		if !isValidSHA256Hex(checksum) {
@@ -379,8 +379,7 @@ func ValidateExecutionConfig(c *ExecutionConfig) *apierror.APIError {
 	}
 
 	// Validate the format of every provided checksum, regardless of runtime.
-	// Must be a 64-char lowercase hex SHA-256 digest. Checksums are optional for
-	// wasm/viz/container, but malformed entries are always rejected.
+	// Optional checksums (e.g. WGSL shaders) must also be valid when supplied.
 	if err := validateBinaryChecksums(c); err != nil {
 		return err
 	}
@@ -471,6 +470,11 @@ func ValidateExecutionConfig(c *ExecutionConfig) *apierror.APIError {
 		// Warn if MaxMemoryMB > 4096 (WASM 32-bit linear memory limit)
 		if c.MaxMemoryMB > 4096 {
 			slog.Warn("WASM leaf max_memory_mb exceeds 4GB WASM linear memory limit", "max_memory_mb", c.MaxMemoryMB)
+		}
+		if c.BinaryChecksums["wasm"] == "" {
+			return apierror.ValidationError(
+				`binary_checksums["wasm"] is required when runtime is WASM (SHA-256 of the module)`,
+				validationDetail{Field: "binary_checksums.wasm", Reason: "required_for_wasm"})
 		}
 	}
 

@@ -275,8 +275,9 @@ sets `checkpointing_enabled` and the unit runs as a single copy.
 
 Any language works. Ship the unit as a WASM module, a container image, or a native binary. GPU leafs must be container or
 WASM, since native binaries get no device passthrough. Publish a SHA-256 checksum for every
-artifact. The head requires them for native binaries, and the `lettuce-volunteer` client refuses to run an unverified
-WASM module even where the head does not insist on one. A browser tab runs the module with no checksum check.
+artifact. The head requires checksums for native binaries and WASM modules. Both the
+volunteer client and the browser verify a WASM module before running it. The browser
+also verifies a WGSL shader when its author supplies a checksum.
 
 You then choose how the head decides that two answers agree.
 

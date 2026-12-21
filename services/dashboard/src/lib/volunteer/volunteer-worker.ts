@@ -2,7 +2,7 @@
 // Runs in a dedicated Worker thread via `new Worker()`.
 
 import { BrowserWASI, WASIExitError } from "./wasi-shim";
-import { bytesToHex } from "./identity";
+import { sha256Hex, verifiedArtifact } from "./artifact";
 import { dispatchGPUCompute } from "./webgpu-dispatch";
 import type {
   MainToWorkerMessage,
@@ -17,26 +17,24 @@ function post(msg: WorkerToMainMessage): void {
   ctx.postMessage(msg);
 }
 
-async function sha256Hex(data: Uint8Array): Promise<string> {
-  const buf = new Uint8Array(data).buffer as ArrayBuffer;
-  const hash = await crypto.subtle.digest("SHA-256", buf);
-  return bytesToHex(new Uint8Array(hash));
-}
-
 let aborted = false;
 
-// Cache compiled WASM modules by URL to avoid redundant downloads and compilations
-// when processing multiple work units from the same leaf.
+// Compilation can be reused only after verifying this unit's download.
 // Bounded to MAX_MODULE_CACHE_SIZE entries to prevent unbounded memory growth.
 const MAX_MODULE_CACHE_SIZE = 8;
 const moduleCache = new Map<string, WebAssembly.Module>();
 
-async function getOrCompileModule(url: string): Promise<WebAssembly.Module> {
-  const cached = moduleCache.get(url);
+async function getOrCompileModule(url: string, checksum?: string): Promise<WebAssembly.Module> {
+  if (!checksum || !/^[0-9a-f]{64}$/.test(checksum)) {
+    throw new Error("Missing or invalid WASM checksum");
+  }
+  const response = await fetch(url, { cache: "no-cache" });
+  if (!response.ok) throw new Error(`WASM download failed: ${response.status}`);
+  const bytes = await verifiedArtifact(response, checksum, "WASM");
+  const cached = moduleCache.get(checksum);
   if (cached) return cached;
 
-  const response = fetch(url);
-  const wasmModule = await WebAssembly.compileStreaming(response);
+  const wasmModule = await WebAssembly.compile(bytes);
 
   // Evict oldest entry if cache is full (Map iteration order = insertion order).
   if (moduleCache.size >= MAX_MODULE_CACHE_SIZE) {
@@ -46,7 +44,7 @@ async function getOrCompileModule(url: string): Promise<WebAssembly.Module> {
     }
   }
 
-  moduleCache.set(url, wasmModule);
+  moduleCache.set(checksum, wasmModule);
   return wasmModule;
 }
 
@@ -103,7 +101,7 @@ async function executeWorkUnit(
 
   let wasmModule: WebAssembly.Module;
   try {
-    wasmModule = await getOrCompileModule(wasmUrl);
+    wasmModule = await getOrCompileModule(wasmUrl, workUnit.execution_spec.binary_checksums?.wasm);
   } catch (err) {
     post({
       type: "error",
@@ -177,6 +175,7 @@ async function executeWorkUnit(
       try {
         const gpuOutput = await dispatchGPUCompute({
           wgslShaderUrl: workUnit.execution_spec.binaries.wgsl,
+          wgslChecksum: workUnit.execution_spec.binary_checksums?.wgsl,
           inputData: gpuInput,
           outputSize: gpuInput.length,
         });
@@ -203,7 +202,7 @@ async function executeWorkUnit(
 
   const endTime = performance.now();
   const wallClockSeconds = Math.round((endTime - startTime) / 1000);
-  const checksum = await sha256Hex(output);
+  const checksum = await sha256Hex(new Uint8Array(output).buffer);
 
   const metrics: ExecutionMetrics = {
     wall_clock_seconds: wallClockSeconds,

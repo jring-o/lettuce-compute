@@ -242,7 +242,18 @@ func TestBG17_SubmitResult_NoSelfDeadlockOnSingleConnPool(t *testing.T) {
 // spot-check decision ran on the pool inside the open assignment transaction).
 func TestBG17_BrowserRequestWork_NoSelfDeadlockOnSingleConnPool(t *testing.T) {
 	pool := newBG17SingleConnPool(t)
-	_, _, _, pub := bg17Seed(t, pool)
+	leafID, _, _, pub := bg17Seed(t, pool)
+	const artifacts = `{
+		"binaries":{"wasm":"https://example.org/main.wasm","wgsl":"https://example.org/main.wgsl"},
+		"binary_checksums":{
+			"wasm":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+			"wgsl":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+		}
+	}`
+	if _, err := pool.Exec(context.Background(),
+		"UPDATE leafs SET execution_config = execution_config || $1::jsonb WHERE id = $2", artifacts, leafID); err != nil {
+		t.Fatal(err)
+	}
 
 	handler := handleBrowserRequestWork(bg17BrowserDeps(pool))
 
@@ -265,6 +276,11 @@ func TestBG17_BrowserRequestWork_NoSelfDeadlockOnSingleConnPool(t *testing.T) {
 	}
 	if resp["work_unit_id"] == "" {
 		t.Fatalf("expected an assigned work unit, got: %v", resp)
+	}
+	spec, _ := resp["execution_spec"].(map[string]any)
+	checksums, _ := spec["binary_checksums"].(map[string]any)
+	if checksums["wasm"] != strings.Repeat("a", 64) || checksums["wgsl"] != strings.Repeat("b", 64) {
+		t.Fatalf("missing or incorrect browser checksums: %v", spec)
 	}
 }
 
