@@ -1,6 +1,15 @@
 package generate
 
-import "github.com/lettuce-compute/infrastructure/internal/workunit"
+import (
+	"context"
+
+	"github.com/lettuce-compute/infrastructure/internal/workunit"
+)
+
+// ScanProjectsForTest runs one refill tick without a wall-clock timer.
+func (m *LazyManager) ScanProjectsForTest(ctx context.Context) {
+	m.scanProjects(ctx)
+}
 
 // LoadCursorForTest exposes the unexported cursor decoder to external (generate_test) tests.
 func LoadCursorForTest(raw []byte) *GenerationCursor {
