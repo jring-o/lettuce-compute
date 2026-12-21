@@ -185,10 +185,12 @@ curl -s -X POST $HEAD/api/v1/leafs/$LEAF_ID/versions \
   -d '{"version_label":"native-go-2.0","notes":"3D rewrite"}'
 ```
 
-The head stamps the current version into every new assignment, so a running volunteer
-runs the new artifact on its **next work request** (within the leaf-snapshot TTL, ~30s)
-— no restart. Old in-flight work finishes on its pinned version, and redundant copies
-of one work unit always run the same version (homogeneous redundancy).
+At **first dispatch** the head saves either the current version ID or, for
+an unversioned leaf, a copy of its execution configuration. Every copy of
+the unit runs that same program. A publication or rollback affects units
+the head has yet to assign. A unit that started before the first
+publication stays unversioned. Browser and CLI results can count toward
+the same quorum only when their versions match.
 
 - **List history:** `GET /api/v1/leafs/{id}/versions`
 - **Roll back / re-point:** `POST /api/v1/leafs/{id}/versions/{version_id}/activate`
@@ -196,14 +198,12 @@ of one work unit always run the same version (homogeneous redundancy).
   pin a digest (`repo@sha256:…`) or an immutable tag (`:2.0`). A re-pushed `:latest` is
   never re-pulled by volunteers, the exact bug this versioning fixes.
 - **Don't garbage-collect a published image's blobs while units still reference it.**
-  Work units are pinned to the artifact version that was current when they were
-  generated. If you push a new image and a registry GC removes the **old version's
+  A queued retry can still need the image from its first dispatch. If you push
+  a new image and a registry GC removes the **old version's
   blobs**, its manifest may still resolve (200) while its layers 404 — volunteers
   pinned to it can no longer pull, and the failure can surface only as a confusing
-  `container create: no such image` at run time. If you intend the old image to go
-  away, first move the affected QUEUED units onto the new version (regenerate them, or
-  re-point them and restart the head); otherwise keep the old blobs (disable registry
-  blob GC / `retention=all`). This bit a live head on 2026-06-27.
+  `container create: no such image` at run time. Keep the old blobs until the
+  pinned work finishes. Restarting the head preserves the pin.
 
 ---
 

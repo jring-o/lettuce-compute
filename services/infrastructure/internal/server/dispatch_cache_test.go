@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"sync"
@@ -521,6 +522,41 @@ func TestHandOutBasic(t *testing.T) {
 	}
 	if got := c.pendingWriteCount(); got != 1 {
 		t.Fatalf("expected 1 pending reservation write, got %d", got)
+	}
+}
+
+type failedVersionStore struct {
+	leaf.ArtifactVersionRepository
+	pinFails bool
+}
+
+func (s failedVersionStore) EnsureWorkUnitPin(context.Context, types.ID) (leaf.WorkUnitPin, error) {
+	if s.pinFails {
+		return leaf.WorkUnitPin{}, errors.New("cannot pin")
+	}
+	id := types.NewID()
+	return leaf.WorkUnitPin{VersionID: &id}, nil
+}
+
+func (failedVersionStore) GetVersionByID(context.Context, types.ID) (*leaf.ArtifactVersion, error) {
+	return nil, errors.New("cannot load immutable version")
+}
+
+func TestHandOutRejectsUnresolvedArtifact(t *testing.T) {
+	for _, failPin := range []bool{true, false} {
+		repo := &fakeLeafRepo{}
+		c := newTestCache(&fakeWURepo{}, repo, &fakeAssignRepo{})
+		c.deps.artifactVersionRepo = failedVersionStore{pinFails: failPin}
+		lf := nativeLeaf(types.NewID(), 1, false, 0)
+		version := types.NewID()
+		lf.CurrentArtifactVersionID = &version
+		c.warm(lf, repo)
+		c.stageUnit(types.NewID(), lf.ID, 1, 0)
+		vol := types.NewID()
+		got, _ := c.HandOut(vol, capableOpts(vol, 0), 1)
+		if len(got) != 0 || c.pendingWriteCount() != 0 {
+			t.Errorf("pin failure=%v: assignments=%d pending=%d, want 0/0", failPin, len(got), c.pendingWriteCount())
+		}
 	}
 }
 

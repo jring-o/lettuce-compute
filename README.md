@@ -339,9 +339,9 @@ to a `lettuce-volunteer` work request, including
 After an overload or rate-limit refusal the client waits about 30 seconds on its own, and browser
 volunteers retry every 10 seconds.
 The `lettuce-volunteer` client requests work in batches and holds a buffer measured in hours, making zero requests while
-it is full. Its requests are served from an in-memory pool with reservations written back
-asynchronously; under sustained overload the head serves from that pool until it empties, then sheds
-fast rather than letting database connections pile up.
+it is full. The head selects work in memory and writes reservations asynchronously.
+Each assignment also needs a database check to confirm the program it should run.
+If that check fails, the head withholds the assignment even when the pool has work.
 
 Buffered work is leased rather than started. The run deadline begins only when a unit actually
 runs, and a unit not returned by its deadline is reassigned. A buffered copy not started within one

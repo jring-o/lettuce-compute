@@ -119,7 +119,7 @@ type volunteerService struct {
 	loadEstimator *loadEstimator
 
 	// Layer 2: in-process dispatch cache (single-replica). When non-nil,
-	// RequestWorkUnit serves reservations from the cache (zero DB on the hot path)
+	// RequestWorkUnit selects reservations in memory and resolves artifact pins
 	// and sheds with ResourceExhausted under overload. nil keeps the Layer-1
 	// per-request transaction path (used by the gRPC-plumbing unit tests that never
 	// start the cache goroutines).
@@ -169,6 +169,15 @@ func estimatedDurationSecondsForLeaf(rscFpopsEst float64) float64 {
 func asArtifactVersionRepo(r leaf.Repository) leaf.ArtifactVersionRepository {
 	av, _ := r.(leaf.ArtifactVersionRepository)
 	return av
+}
+
+// Both submit paths read the same pin before acquiring a transaction
+// connection. A failed lookup must leave the copy open for retry.
+func submissionVersion(ctx context.Context, repo leaf.ArtifactVersionRepository, workUnitID types.ID) (*types.ID, error) {
+	if repo == nil {
+		return nil, nil // test repositories without versioning
+	}
+	return repo.ResolveWorkUnitVersion(ctx, workUnitID)
 }
 
 // NewVolunteerService creates a new VolunteerService gRPC implementation.
@@ -490,8 +499,8 @@ func defaultFloat(v, def float64) float64 {
 // StartDispatchCache builds the Layer-2 in-process dispatch cache from the
 // captured dispatch config and the service's repos/pool, then launches its
 // refiller, flusher, and reconciler goroutines (returning when ctx is cancelled).
-// After this call RequestWorkUnit serves reservations from the cache (zero DB on
-// the hot path) and sheds with ResourceExhausted under overload.
+// RequestWorkUnit selects reservations in memory, resolves the artifact pin
+// outside the cache lock, and sheds with ResourceExhausted under overload.
 //
 // Layer 3: each replica runs its OWN cache safely under N replicas. The refill
 // stamps a per-head dispatch claim (this head's instance id) on the units it pulls,
@@ -1321,8 +1330,8 @@ func (s *volunteerService) RequestWorkUnit(ctx context.Context, req *lettucev1.R
 	return s.requestWorkUnitFromDB(ctx, volunteerID, opts, n, retryAfter)
 }
 
-// requestWorkUnitFromCache serves a hand-out from the in-memory dispatch cache
-// (zero DB I/O on this path) and sheds with ResourceExhausted under overload.
+// requestWorkUnitFromCache selects work in memory, resolves artifact pins
+// under database admission, and sheds with ResourceExhausted under overload.
 func (s *volunteerService) requestWorkUnitFromCache(volunteerID types.ID, opts workunit.AssignmentOptions, n int, retryAfter int32) (*lettucev1.RequestWorkUnitResponse, error) {
 	cache := s.dispatchCache
 
@@ -1410,6 +1419,7 @@ func (s *volunteerService) requestWorkUnitFromDB(ctx context.Context, volunteerI
 	type reservedUnit struct {
 		wu   *workunit.WorkUnit
 		leaf *leaf.Leaf
+		exec *leaf.ExecutionConfig
 	}
 	var reserved []reservedUnit
 
@@ -1446,7 +1456,12 @@ func (s *volunteerService) requestWorkUnitFromDB(ctx context.Context, volunteerI
 			}
 			wu.SpotCheck = true
 		}
-		reserved = append(reserved, reservedUnit{wu: wu, leaf: lf})
+		exec, err := leaf.PinExecutionConfigTx(ctx, tx, wu.ID)
+		if err != nil {
+			s.logger.Error("failed to resolve assignment artifact", "work_unit_id", wu.ID, "error", err)
+			return nil, status.Error(codes.Internal, "could not resolve assignment artifact")
+		}
+		reserved = append(reserved, reservedUnit{wu: wu, leaf: lf, exec: exec})
 	}
 	// Fold the batch's assignment-query cost into the latency signal (per call,
 	// not per unit, so an empty no-work probe still reports its find cost).
@@ -1471,7 +1486,7 @@ func (s *volunteerService) requestWorkUnitFromDB(ctx context.Context, volunteerI
 
 	assignments := make([]*lettucev1.WorkUnitAssignment, 0, len(reserved))
 	for _, ru := range reserved {
-		assignments = append(assignments, buildWorkUnitAssignment(ru.wu, ru.leaf, nil))
+		assignments = append(assignments, buildWorkUnitAssignment(ru.wu, ru.leaf, ru.exec))
 		// TB-38 (1): the same per-unit hand-out Info the cache path (HandOut) emits,
 		// so this fallback dispatch path leaves the same head-side record.
 		s.logger.Info("hand-out",
@@ -1727,15 +1742,10 @@ func (s *volunteerService) SubmitResult(ctx context.Context, req *lettucev1.Subm
 	// so hoisting them is behavior-neutral; the one read that follows tx state (the
 	// completion leaf) runs on the tx connection via leaf.GetByIDTx below.
 
-	// Stamp the result with the artifact version the volunteer ran (TODO #38): the
-	// unit's pinned version (redundancy>1) else the leaf's current version. Drives
-	// version-homogeneous validation and per-result provenance. Best-effort: a resolve
-	// failure (or an unversioned leaf) leaves it nil — legacy behavior.
-	var artifactVersionID *types.ID
-	if s.artifactVersionRepo != nil {
-		if vid, verr := s.artifactVersionRepo.ResolveWorkUnitVersion(ctx, workUnitID); verr == nil {
-			artifactVersionID = vid
-		}
+	artifactVersionID, err := submissionVersion(ctx, s.artifactVersionRepo, workUnitID)
+	if err != nil {
+		s.logger.Error("failed to resolve result artifact", "work_unit_id", workUnitID, "error", err)
+		return nil, status.Error(codes.Internal, "could not resolve result artifact")
 	}
 
 	// Stamp the account-level trust snapshot (see internal/trust): the subject resolved for

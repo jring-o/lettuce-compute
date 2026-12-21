@@ -84,7 +84,11 @@ func (r *PgxRepository) PublishVersion(ctx context.Context, v *ArtifactVersion) 
 
 // GetVersionByID returns one version row.
 func (r *PgxRepository) GetVersionByID(ctx context.Context, id types.ID) (*ArtifactVersion, error) {
-	row := r.pool.QueryRow(ctx,
+	return getVersionByID(ctx, r.pool, id)
+}
+
+func getVersionByID(ctx context.Context, db rowQuerier, id types.ID) (*ArtifactVersion, error) {
+	row := db.QueryRow(ctx,
 		"SELECT "+artifactVersionColumns+" FROM leaf_artifact_versions WHERE id = $1", id)
 	v, err := scanArtifactVersion(row)
 	if err != nil {
@@ -303,23 +307,59 @@ func (r *PgxRepository) PruneVersions(ctx context.Context, leafID types.ID, keep
 	return int(tag.RowsAffected()), nil
 }
 
-// EnsureWorkUnitPin pins workUnitID to currentVersionID if unpinned (first-writer-
-// wins via COALESCE) and returns the effective pin.
-func (r *PgxRepository) EnsureWorkUnitPin(ctx context.Context, workUnitID, currentVersionID types.ID) (types.ID, error) {
-	var pinned types.ID
-	err := r.pool.QueryRow(ctx, `
-		UPDATE work_units
-		SET pinned_artifact_version_id = COALESCE(pinned_artifact_version_id, $2)
-		WHERE id = $1
-		RETURNING pinned_artifact_version_id`,
-		workUnitID, currentVersionID).Scan(&pinned)
+// EnsureWorkUnitPin resolves the program for a cache-backed assignment.
+func (r *PgxRepository) EnsureWorkUnitPin(ctx context.Context, workUnitID types.ID) (WorkUnitPin, error) {
+	return ensureWorkUnitPin(ctx, r.pool, workUnitID)
+}
+
+// Read both fields from one leaf snapshot. A concurrent dispatch that loses
+// the conditional UPDATE sees the winner on the next READ COMMITTED statement.
+// Later copies never rewrite the work unit or its snapshot.
+func ensureWorkUnitPin(ctx context.Context, db rowQuerier, workUnitID types.ID) (WorkUnitPin, error) {
+	var pin WorkUnitPin
+	err := db.QueryRow(ctx, `
+		UPDATE work_units w
+		SET pinned_artifact_version_id = l.current_artifact_version_id,
+			pinned_execution_config = CASE WHEN l.current_artifact_version_id IS NULL THEN l.execution_config END
+		FROM leafs l
+		WHERE w.id = $1 AND l.id = w.leaf_id
+		  AND w.pinned_artifact_version_id IS NULL AND w.pinned_execution_config IS NULL
+		RETURNING w.pinned_artifact_version_id, w.pinned_execution_config`,
+		workUnitID).Scan(&pin.VersionID, &pin.Config)
+	if errors.Is(err, pgx.ErrNoRows) {
+		err = db.QueryRow(ctx, `
+			SELECT pinned_artifact_version_id, pinned_execution_config
+			FROM work_units WHERE id = $1`, workUnitID).Scan(&pin.VersionID, &pin.Config)
+	}
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return types.ID{}, apierror.NotFound("work_unit", workUnitID.String())
+			return WorkUnitPin{}, apierror.NotFound("work_unit", workUnitID.String())
 		}
-		return types.ID{}, apierror.Internal("failed to pin work unit artifact version", err)
+		return WorkUnitPin{}, apierror.Internal("failed to pin work unit artifact", err)
 	}
-	return pinned, nil
+	if (pin.VersionID == nil) == (pin.Config == nil) {
+		return WorkUnitPin{}, apierror.Internal("invalid work unit artifact pin", nil)
+	}
+	return pin, nil
+}
+
+// PinExecutionConfigTx resolves the immutable artifact on the same connection
+// as the reservation. The caller rolls back the assignment on error. Even
+// when the pin matches the current version, the editable configuration
+// may already contain changes for the next publication.
+func PinExecutionConfigTx(ctx context.Context, tx pgx.Tx, workUnitID types.ID) (*ExecutionConfig, error) {
+	pin, err := ensureWorkUnitPin(ctx, tx, workUnitID)
+	if err != nil {
+		return nil, err
+	}
+	if pin.Config != nil {
+		return pin.Config, nil
+	}
+	version, err := getVersionByID(ctx, tx, *pin.VersionID)
+	if err != nil {
+		return nil, err
+	}
+	return &version.ExecutionConfig, nil
 }
 
 // PruneAllVersions enforces keep-newest-N retention across all leaves in one sweep.
@@ -351,15 +391,12 @@ func (r *PgxRepository) PruneAllVersions(ctx context.Context, keep int) (int, er
 	return int(tag.RowsAffected()), nil
 }
 
-// ResolveWorkUnitVersion returns the unit's pinned version, else the leaf's current
-// version (nil if unversioned), in one read.
+// ResolveWorkUnitVersion reads the unit's dispatch pin. A later publication
+// must not retroactively label an unversioned result.
 func (r *PgxRepository) ResolveWorkUnitVersion(ctx context.Context, workUnitID types.ID) (*types.ID, error) {
 	var vid *types.ID
 	err := r.pool.QueryRow(ctx, `
-		SELECT COALESCE(wu.pinned_artifact_version_id, l.current_artifact_version_id)
-		FROM work_units wu
-		JOIN leafs l ON l.id = wu.leaf_id
-		WHERE wu.id = $1`, workUnitID).Scan(&vid)
+		SELECT pinned_artifact_version_id FROM work_units WHERE id = $1`, workUnitID).Scan(&vid)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, apierror.NotFound("work_unit", workUnitID.String())

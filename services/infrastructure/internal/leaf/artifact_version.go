@@ -43,6 +43,13 @@ type ArtifactVersion struct {
 // IsCurrent reports whether this version is the leaf's active (non-superseded) one.
 func (v *ArtifactVersion) IsCurrent() bool { return v != nil && v.SupersededAt == nil }
 
+// WorkUnitPin is the artifact selected on first dispatch. Exactly one field is
+// populated. An anonymous snapshot stays anonymous across a first publication.
+type WorkUnitPin struct {
+	VersionID *types.ID
+	Config    *ExecutionConfig
+}
+
 // ArtifactVersionRepository is the persistence surface for the per-leaf artifact
 // version registry. It is a separate interface from Repository so existing leaf.
 // Repository mocks are unaffected; PgxRepository implements both.
@@ -84,16 +91,12 @@ type ArtifactVersionRepository interface {
 	// (no-op). Returns the number deleted.
 	PruneVersions(ctx context.Context, leafID types.ID, keep int) (int, error)
 
-	// EnsureWorkUnitPin pins a work unit to currentVersionID if it is not already
-	// pinned (first-writer-wins) and returns the EFFECTIVE pinned version id (the
-	// pre-existing pin if one was set, else currentVersionID). Called at a unit's
-	// first dispatch so all redundant replicas of that unit run ONE homogeneous
-	// artifact version, even across a mid-flight publish.
-	EnsureWorkUnitPin(ctx context.Context, workUnitID, currentVersionID types.ID) (types.ID, error)
+	// EnsureWorkUnitPin freezes the current program only at first dispatch.
+	// Every subsequent assignment receives the original pin.
+	EnsureWorkUnitPin(ctx context.Context, workUnitID types.ID) (WorkUnitPin, error)
 
-	// ResolveWorkUnitVersion returns the artifact version a result for this unit should
-	// be stamped with: the unit's pinned version if set, else the leaf's current
-	// version (nil when the leaf is unversioned). One read; used at SubmitResult.
+	// ResolveWorkUnitVersion returns the unit's dispatch pin, nil for an
+	// unversioned unit, or an error if the lookup failed.
 	ResolveWorkUnitVersion(ctx context.Context, workUnitID types.ID) (*types.ID, error)
 
 	// PruneAllVersions enforces keep-newest-N retention across ALL leaves in one sweep
