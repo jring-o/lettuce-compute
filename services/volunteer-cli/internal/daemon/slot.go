@@ -216,6 +216,7 @@ func (sm *SlotManager) runSlot(ctx context.Context, slot *ExecutionSlot, item *P
 
 	var execResult *runtime.ExecutionResult
 	var execErr error
+	var cleanupPending bool
 
 	defer func() {
 		// Read the execution log BEFORE either branch below: the cleanup branch
@@ -281,6 +282,8 @@ func (sm *SlotManager) runSlot(ctx context.Context, slot *ExecutionSlot, item *P
 
 			sm.logger.Info("preserving work directory for resume",
 				"work_unit_id", wu.ID, "slot", slot.ID, "work_dir", prep.WorkDir)
+		} else if cleanupPending {
+			sm.logger.Warn("keeping work directory until GPU worker stops", "work_unit_id", wu.ID)
 		} else if restart {
 			sm.logger.Info("task stopped for a restart; its work directory is kept for the new run",
 				"work_unit_id", wu.ID, "slot", slot.ID)
@@ -425,7 +428,7 @@ func (sm *SlotManager) runSlot(ctx context.Context, slot *ExecutionSlot, item *P
 			sm.logger.Warn("run-start StartWork failed; dropping unit",
 				"work_unit_id", wu.ID, "slot", slot.ID, "error", swErr)
 			cancelExec()
-			sm.killDroppedOrphan(slot, wu, prep, rt)
+			cleanupPending = sm.killDroppedOrphan(slot, wu, prep, rt, d)
 			execErr = errStartWorkDropped
 			return
 		}
@@ -433,7 +436,7 @@ func (sm *SlotManager) runSlot(ctx context.Context, slot *ExecutionSlot, item *P
 			sm.logger.Info("run-start denied (unit reassigned or reservation lapsed); dropping unit",
 				"work_unit_id", wu.ID, "slot", slot.ID, "message", swResp.GetMessage())
 			cancelExec()
-			sm.killDroppedOrphan(slot, wu, prep, rt)
+			cleanupPending = sm.killDroppedOrphan(slot, wu, prep, rt, d)
 			execErr = errStartWorkDropped
 			return
 		}
@@ -486,20 +489,28 @@ var stopProcessFunc = StopProcess
 // burn CPU unmonitored after runSlot deletes its work dir. An adopted container
 // (OrphanContainerID, TB-74) was likewise already unpaused; it is removed, since
 // nothing else would ever supervise it.
-func (sm *SlotManager) killDroppedOrphan(slot *ExecutionSlot, wu *runtime.WorkUnit, prep *runtime.PrepareResult, rt runtime.Runtime) {
+func (sm *SlotManager) killDroppedOrphan(slot *ExecutionSlot, wu *runtime.WorkUnit, prep *runtime.PrepareResult, rt runtime.Runtime, d *Daemon) bool {
 	if prep == nil {
-		return
+		return false
 	}
 	if prep.OrphanContainerID != "" {
 		if cr, ok := rt.(*runtime.ContainerRuntime); ok && cr != nil {
 			sm.logger.Info("removing adopted container whose reservation lapsed at run-start",
 				"work_unit_id", wu.ID, "slot", slot.ID, "container", prep.OrphanContainerID)
-			cr.DiscardResumedUnit(context.Background(), wu.ID)
+			if !cr.DiscardResumedUnit(context.Background(), wu.ID) && wu.ExecutionSpec.GPURequired {
+				id, _ := d.gpuReservations.RecoveryDevice(wu.ID)
+				d.keepGPUWorker(PersistedTask{
+					WorkUnitID: wu.ID, RuntimeName: runtime.RuntimeContainer, ExecutionSpec: wu.ExecutionSpec,
+					WorkDir: prep.WorkDir, ContainerID: prep.OrphanContainerID, GPUDeviceID: id,
+					RetireGPU: &gpuRetirement{SavedAt: time.Now(), Dropped: true},
+				})
+				return true
+			}
 		}
-		return
+		return false
 	}
 	if prep.OrphanPID <= 0 {
-		return
+		return false
 	}
 	sm.logger.Info("terminating resumed orphan whose reservation lapsed at run-start",
 		"work_unit_id", wu.ID, "slot", slot.ID, "pid", prep.OrphanPID)
@@ -507,6 +518,7 @@ func (sm *SlotManager) killDroppedOrphan(slot *ExecutionSlot, wu *runtime.WorkUn
 		sm.logger.Warn("failed to kill resumed orphan on run-start drop",
 			"work_unit_id", wu.ID, "slot", slot.ID, "pid", prep.OrphanPID, "error", err)
 	}
+	return false
 }
 
 // waitForOrphan polls a previously-frozen orphan process until it exits or the

@@ -151,6 +151,11 @@ type Daemon struct {
 	// hwMu beside cachedHW.
 	detectedGPUs    []*runtime.GpuDetectionResult
 	gpuReservations runtime.GPUReservations
+	gpuRecoveryMu sync.Mutex
+	retiringGPUs map[string]PersistedTask
+	// A crash can leave a stale buffer entry for a unit already in a slot.
+	// Active state takes precedence during the two startup passes.
+	recoveredGPUUnits map[string]bool
 
 	// Podman machine lifecycle (Windows/macOS). Whether this process started the
 	// machine (and so may stop it at shutdown, PB-27) is tracked by the manager
@@ -808,6 +813,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 		ClearBufferState(d.cfg.DataDir)
 
 		// Save preserved tasks to disk for next startup.
+		preserved = append(preserved, d.pendingGPURetirements()...)
 		if len(preserved) > 0 {
 			if err := SaveActiveState(d.cfg.DataDir, preserved); err != nil {
 				d.logger.Error("failed to save active tasks for resume", "error", err)
@@ -971,7 +977,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 			d.userPaused = shouldPause
 			d.mu.Unlock()
 		case <-ticker.C:
-			// Periodic maintenance — drop expiring items, refresh weights.
+			d.retryGPUCleanup(ctx)
 		}
 	}
 }
@@ -1200,6 +1206,7 @@ func (d *Daemon) persistActiveTasks() {
 		return
 	}
 	tasks := d.slotManager.GetActivePersistableTasks()
+	tasks = append(tasks, d.pendingGPURetirements()...)
 	if len(tasks) > 0 {
 		if err := SaveActiveState(d.cfg.DataDir, tasks); err != nil {
 			d.logger.Warn("failed to persist active tasks", "error", err)
@@ -1260,6 +1267,11 @@ func (d *Daemon) heldWorkUnits() []*runtime.WorkUnit {
 	if sm := d.slotManager; sm != nil {
 		for _, wu := range sm.ActiveWorkUnits() {
 			add(wu)
+		}
+	}
+	for _, pt := range d.pendingGPURetirements() {
+		if !pt.RetireGPU.Dropped {
+			add(&runtime.WorkUnit{ID: pt.WorkUnitID, LeafID: pt.LeafID, Runtime: pt.RuntimeName, ExecutionSpec: pt.ExecutionSpec})
 		}
 	}
 	return held
@@ -5623,8 +5635,20 @@ func (d *Daemon) resumePersistedTasks(ctx context.Context) {
 		}
 	}
 
+	// Resolve workers with unverifiable requirements before another
+	// restored task can choose a device, regardless of their order on disk.
+	d.recoveredGPUUnits = make(map[string]bool)
+	for _, pt := range state.Tasks {
+		d.recoveredGPUUnits[pt.WorkUnitID] = true
+		if pt.missingGPUFields || pt.RetireGPU != nil {
+			d.retireSavedGPU(ctx, pt, state.SavedAt, serverByAddr[pt.ServerGRPCAddress])
+		}
+	}
 	resumed := 0
 	for _, pt := range state.Tasks {
+		if pt.missingGPUFields || pt.RetireGPU != nil {
+			continue
+		}
 		conn := serverByAddr[pt.ServerGRPCAddress]
 		rtName := persistedRuntime(pt.RuntimeName)
 		if conn == nil || !conn.Config.TrustsRuntime(rtName) || (pt.PID > 0 && rtName != runtime.RuntimeNative) {
@@ -5881,8 +5905,11 @@ func (d *Daemon) resumePersistedTasks(ctx context.Context) {
 		)
 	}
 
-	// Clear the state file now that we've processed it.
-	ClearActiveState(d.cfg.DataDir)
+	if len(d.pendingGPURetirements()) != 0 {
+		d.persistActiveTasks()
+	} else {
+		ClearActiveState(d.cfg.DataDir)
+	}
 
 	if resumed > 0 {
 		d.logger.Info("task resumption complete", "resumed", resumed, "total", len(state.Tasks))
@@ -5896,6 +5923,7 @@ func (d *Daemon) resumePersistedTasks(ctx context.Context) {
 // when a slot frees. A unit whose work directory, server, or runtime is gone is dropped
 // (the head reclaims it via the buffer reconcile or its deadline).
 func (d *Daemon) resumePrefetchBuffer(ctx context.Context) {
+	defer func() { d.recoveredGPUUnits = nil }()
 	state, err := LoadBufferState(d.cfg.DataDir)
 	if err != nil {
 		d.logger.Warn("failed to load persisted prefetch buffer", "error", err)
@@ -5918,6 +5946,19 @@ func (d *Daemon) resumePrefetchBuffer(ctx context.Context) {
 
 	restored := 0
 	for _, pt := range state.Tasks {
+		if d.recoveredGPUUnits[pt.WorkUnitID] {
+			continue
+		}
+		if pt.missingGPUFields || pt.RetireGPU != nil {
+			// Return the unstarted reservation even if preparation files have
+			// already gone. Startup work-dir GC will spare any live workers.
+			d.abandonItem(&PreFetchItem{Conn: serverByAddr[pt.ServerGRPCAddress], WU: &runtime.WorkUnit{ID: pt.WorkUnitID}}, missingGPURequirements)
+			if d.recoveredGPUUnits == nil {
+				d.recoveredGPUUnits = make(map[string]bool)
+			}
+			d.recoveredGPUUnits[pt.WorkUnitID] = true
+			continue
+		}
 		// The buffered unit was already prepared; its work dir must survive for us to
 		// run it without re-fetching. If it is gone, drop the item.
 		if _, statErr := os.Stat(pt.WorkDir); statErr != nil {
@@ -6022,6 +6063,9 @@ var workDirTrees = []string{"work", "container-work", "wasm-work"}
 // created container is never mistaken for a crash leftover and removed.
 func (d *Daemon) ownedWorkUnitIDs() map[string]bool {
 	owned := make(map[string]bool)
+	for _, pt := range d.pendingGPURetirements() {
+		owned[pt.WorkUnitID] = true
+	}
 	for _, wu := range d.slotManager.ActiveWorkUnits() {
 		if wu != nil && wu.ID != "" {
 			owned[wu.ID] = true
@@ -6037,6 +6081,9 @@ func (d *Daemon) ownedWorkUnitIDs() map[string]bool {
 
 func (d *Daemon) gcOrphanedWorkDirs() {
 	owned := make(map[string]struct{})
+	for _, pt := range d.pendingGPURetirements() {
+		owned[filepath.Clean(pt.WorkDir)] = struct{}{}
+	}
 	for _, dir := range d.slotManager.ActiveWorkDirs() {
 		if dir != "" {
 			owned[filepath.Clean(dir)] = struct{}{}

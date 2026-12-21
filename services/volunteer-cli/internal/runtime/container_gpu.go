@@ -23,6 +23,10 @@ type GPUReservations struct {
 	nativeCards []gpuDevice
 	held        map[string]gpuDevice // work unit ID -> physical device
 	changed     chan struct{}
+	// A failed removal must outlive the slot and its deferred release.
+	// Only the same engine can confirm what happened to the container.
+	retiring map[string]string // work unit ID -> engine socket
+	retireMu sync.Mutex        // serialize retries without holding mu over I/O
 }
 
 type gpuDevice struct {
@@ -134,7 +138,7 @@ func (p *GPUReservations) find(kind string, spec ExecutionSpec, id string) (gpuD
 		matched = true
 		busy := false
 		for _, h := range p.held {
-			if h.card.DeviceID == d.card.DeviceID {
+			if h.card.DeviceID == "" || h.card.DeviceID == d.card.DeviceID {
 				busy = true
 				break
 			}
@@ -264,8 +268,34 @@ func (p *GPUReservations) assigned(unit string) gpuDevice {
 func (p *GPUReservations) release(unit string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if _, pending := p.retiring[unit]; pending {
+		return
+	}
 	if _, ok := p.held[unit]; ok {
 		delete(p.held, unit)
 		p.notify()
 	}
+}
+
+// HoldForRecovery blocks reuse while a saved worker cannot be stopped.
+// If the old client recorded no device identity, any card could be busy.
+func (p *GPUReservations) HoldForRecovery(unit, deviceID string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.held == nil {
+		p.held = make(map[string]gpuDevice)
+	}
+	if _, held := p.held[unit]; !held {
+		p.held[unit] = gpuDevice{card: &GpuDetectionResult{DeviceID: deviceID}}
+	}
+}
+
+func (p *GPUReservations) ReleaseAfterRecovery(unit string) { p.release(unit) }
+
+func (p *GPUReservations) RecoveryDevice(unit string) (string, bool) {
+	device := p.assigned(unit)
+	if device.card == nil {
+		return "", false
+	}
+	return device.card.DeviceID, true
 }

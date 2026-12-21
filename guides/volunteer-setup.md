@@ -350,6 +350,13 @@ work files.
   intended card's `device_id`. Save one entry per card. If a disabled card
   has an NVIDIA UUID and the probe cannot read UUIDs, Lettuce skips
   unidentified NVIDIA cards until it can tell them apart.
+- **Saved GPU tasks after an upgrade.** Older clients sometimes saved a
+  task without its original memory or compute capability requirements.
+  Lettuce returns those tasks to the head so it can assign them again.
+  If a worker may still be running, Lettuce keeps its GPU reserved until
+  it can confirm the worker stopped. If the saved task does not identify
+  the card, new GPU tasks wait. Start Docker or Podman if the engine
+  is offline so Lettuce can retry cleanup automatically.
 - **Moving the data dir changes your identity** unless you copy
   `identity.key`/`.pub` across — a new keypair is a new volunteer.
 
