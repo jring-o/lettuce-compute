@@ -23,6 +23,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -42,6 +43,8 @@ import (
 	"github.com/lettuce-compute/infrastructure/internal/volunteer"
 	"github.com/lettuce-compute/infrastructure/internal/workunit"
 	lettucev1 "github.com/lettuce-compute/infrastructure/proto/lettuce/v1"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // bg17Timeout bounds each handler call. A healthy submit on an idle test DB
@@ -234,6 +237,59 @@ func TestBG17_SubmitResult_NoSelfDeadlockOnSingleConnPool(t *testing.T) {
 	}
 	if !resp.Accepted {
 		t.Fatalf("expected result to be accepted, got: %+v", resp)
+	}
+}
+
+type unavailableResultVersion struct{ leaf.ArtifactVersionRepository }
+
+func (unavailableResultVersion) ResolveWorkUnitVersion(context.Context, types.ID) (*types.ID, error) {
+	return nil, errors.New("version store unavailable")
+}
+
+func TestMixedSubmitRejectsVersionLookupFailure(t *testing.T) {
+	for _, client := range []string{"browser", "CLI"} {
+		t.Run(client, func(t *testing.T) {
+			pool := newBG17SingleConnPool(t)
+			_, id, vol, pub := bg17Seed(t, pool)
+			bg17OpenCopy(t, pool, id, vol.ID)
+			deps := bg17BrowserDeps(pool)
+			deps.artifactVersionRepo = unavailableResultVersion{}
+			ctx, cancel := context.WithTimeout(context.Background(), bg17Timeout)
+			defer cancel()
+			out := []byte(`{"answer":42}`)
+			digest := sha256.Sum256(out)
+			checksum := hex.EncodeToString(digest[:])
+			if client == "browser" {
+				body := `{"work_unit_id":"` + id.String() + `","output_data":"` + base64.StdEncoding.EncodeToString(out) +
+					`","output_checksum":"` + checksum + `","metrics":{"wall_clock_seconds":1}}`
+				req := httptest.NewRequestWithContext(ContextWithEd25519PubKey(ctx, pub), http.MethodPost, "/api/v1/volunteers/submit-result", strings.NewReader(body))
+				rec := httptest.NewRecorder()
+				handleBrowserSubmitResult(deps).ServeHTTP(rec, req)
+				if rec.Code != http.StatusInternalServerError {
+					t.Errorf("submit returned %d, want 500", rec.Code)
+				}
+			} else {
+				svc := NewVolunteerService(pool, "test", time.Now(), deps.volunteerRepo, deps.wuRepo, deps.leafRepo, deps.assignRepo, deps.resultRepo, deps.batchRepo, nil, nil, deps.logger, transition.TrustPolicy{}).(*volunteerService)
+				svc.artifactVersionRepo = unavailableResultVersion{}
+				_, err := svc.SubmitResult(contextWithGRPCAuthPublicKey(ctx, pub), &lettucev1.SubmitResultRequest{
+					WorkUnitId: id.String(), VolunteerId: vol.ID.String(), PublicKey: pub, OutputData: out,
+					OutputChecksumSha256: checksum, Metadata: &lettucev1.ExecutionMetadata{WallClockSeconds: 1},
+				})
+				if status.Code(err) != codes.Internal {
+					t.Errorf("submit returned %v, want Internal", err)
+				}
+			}
+			var n int
+			if err := pool.QueryRow(ctx, "SELECT count(*) FROM results WHERE work_unit_id=$1", id).Scan(&n); err != nil {
+				t.Fatal(err)
+			}
+			if n != 0 {
+				t.Errorf("stored %d unversioned results on lookup failure", n)
+			}
+			if _, err := deps.assignRepo.FindActiveByWorkUnitAndVolunteer(ctx, id, vol.ID); err != nil {
+				t.Errorf("copy must remain open for retry: %v", err)
+			}
+		})
 	}
 }
 

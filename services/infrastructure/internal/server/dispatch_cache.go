@@ -20,11 +20,10 @@ import (
 
 // --- Layer 2/3: in-process dispatch cache (per-replica, claim-on-refill) -------
 //
-// The dispatch cache takes Postgres OFF the RequestWorkUnit hot path. A background
-// refiller bulk-fetches QUEUED, dispatch-eligible units into an in-memory ready
-// pool; RequestWorkUnit serves reservations from that pool in memory (zero DB I/O
-// on the hot path); a background flusher writes the reservations to Postgres
-// asynchronously in batched multi-row UPDATEs.
+// A background refiller bulk-fetches QUEUED, dispatch-eligible units into an
+// in-memory ready pool. RequestWorkUnit selects reservations in memory, then
+// resolves each unit's durable artifact pin outside the cache lock. A background
+// flusher writes the reservations to Postgres asynchronously in batches.
 //
 // It is an in-memory MIRROR of the existing Layer-1 reservation-columns model, not
 // a new ASSIGNED-at-handout model: a hand-out produces a reservation (the unit
@@ -41,7 +40,7 @@ import (
 // short lease) on each staged unit. A unit one replica stages is invisible to every
 // other replica's refill (its claim is live and owned by another head), so two
 // replicas can NEVER double-hand the same QUEUED unit. The claim is amortized at
-// bulk-refill, so the per-request hand-out hot path stays 100% in memory. A held
+// bulk-refill, so the selection step stays in memory. A held
 // unit's claim is renewed off the hot path by the async reservation flush. When no
 // head id is configured (single-replica) the cache uses the claim-free Layer-2
 // refill/flush — identical behavior, no DB column writes for claims.
@@ -527,9 +526,8 @@ type dispatchCache struct {
 	leafMu    sync.Mutex
 	leafCache map[types.ID]*cachedLeaf
 
-	// versionCache caches IMMUTABLE artifact version rows by id. A published version
-	// never changes, so these are safe to keep for the process lifetime; only used to
-	// build an assignment for a unit pinned to a version other than the leaf's current.
+	// versionCache holds immutable execution snapshots by published version ID.
+	// Different units can reuse the same program across assignments.
 	versionMu    sync.Mutex
 	versionCache map[types.ID]*leaf.ArtifactVersion
 
@@ -797,9 +795,8 @@ func (r *DispatchCacheRef) InvalidateLeaf(id types.ID) {
 type handOutResult struct {
 	unit *workunit.WorkUnit
 	leaf *leaf.Leaf
-	// execConfig overrides leaf.ExecutionConfig when the unit is pinned to an artifact
-	// version that differs from the leaf's current one (homogeneous redundancy across a
-	// mid-flight publish). Nil = build from leaf.ExecutionConfig (the common path).
+	// execConfig is the program frozen at first dispatch. Test repositories
+	// without pinning can leave it nil to use leaf.ExecutionConfig.
 	execConfig *leaf.ExecutionConfig
 }
 
@@ -1236,16 +1233,15 @@ func (c *dispatchCache) HandOutWithReason(volunteerID types.ID, opts workunit.As
 			continue
 		}
 		r.leaf = lf
-		// Artifact pinning (TODO #38): on a versioned leaf, pin EVERY unit to the
-		// current version at its first dispatch (first-writer-wins). This gives every
-		// work unit and result exact per-unit version provenance
-		// and is what makes redundant replicas of one unit run a homogeneous version. If
-		// a unit was ALREADY pinned to a different version (e.g. a reassignment after a
-		// mid-flight publish), the assignment is built from the PINNED version, not the
-		// leaf's current one. Unversioned leaves (no current version) keep the legacy
-		// path with no pin.
-		if c.deps.artifactVersionRepo != nil && lf.CurrentArtifactVersionID != nil {
-			r.execConfig = c.resolvePinnedExecConfig(r.unit.ID, *lf.CurrentArtifactVersionID)
+		// A leaf can publish its first version between copies. Resolve even
+		// unversioned work from the pin, outside the cache lock.
+		if c.deps.artifactVersionRepo != nil || lf.CurrentArtifactVersionID != nil {
+			r.execConfig = c.resolvePinnedExecConfig(r.unit.ID)
+			if r.execConfig == nil {
+				// Never send a different program under an existing pin.
+				c.releaseInMem(r.unit.ID, volunteerID)
+				continue
+			}
 		}
 		// HR durable pin (first-writer-wins): persist the hardware-class pin set in memory
 		// during hand-out so it survives a re-stage / restart / cross-replica and gates the
@@ -2377,20 +2373,23 @@ func (c *dispatchCache) getVersion(id types.ID) (*leaf.ArtifactVersion, error) {
 	return ver, nil
 }
 
-// ensurePin pins unitID to currentVersionID if unpinned and returns the effective pin
-// (ok=false on DB pressure / error, so the caller falls back to the current config).
-func (c *dispatchCache) ensurePin(unitID, currentVersionID types.ID) (types.ID, bool) {
+// ensurePin freezes the program at first dispatch and returns the effective pin
+// (ok=false on DB pressure or error, so the caller withholds the assignment).
+func (c *dispatchCache) ensurePin(unitID types.ID) (leaf.WorkUnitPin, bool) {
+	if c.deps.artifactVersionRepo == nil {
+		return leaf.WorkUnitPin{}, false
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), dispatchDBTimeout)
 	defer cancel()
 	release, ok := c.acquire(ctx)
 	if !ok {
-		return types.ID{}, false
+		return leaf.WorkUnitPin{}, false
 	}
 	defer release()
-	pinned, err := c.deps.artifactVersionRepo.EnsureWorkUnitPin(ctx, unitID, currentVersionID)
+	pinned, err := c.deps.artifactVersionRepo.EnsureWorkUnitPin(ctx, unitID)
 	if err != nil {
 		c.logger.Warn("dispatch cache: failed to pin work unit version", "work_unit_id", unitID, "error", err)
-		return types.ID{}, false
+		return leaf.WorkUnitPin{}, false
 	}
 	return pinned, true
 }
@@ -2412,19 +2411,20 @@ func (c *dispatchCache) ensureHRPin(unitID types.ID, class string) {
 	}
 }
 
-// resolvePinnedExecConfig pins the unit (first dispatch) and returns the pinned
-// version's execution config when it differs from the leaf's current (denormalized)
-// config — else nil (build from leaf.ExecutionConfig). Off the hot path; acquires and
-// releases admission per call (never nests acquires).
-func (c *dispatchCache) resolvePinnedExecConfig(unitID, currentVersionID types.ID) *leaf.ExecutionConfig {
-	pinned, ok := c.ensurePin(unitID, currentVersionID)
-	if !ok || pinned == currentVersionID {
+// resolvePinnedExecConfig serves the immutable snapshot. A nil result voids
+// the hand-out. Never nest admission acquires.
+func (c *dispatchCache) resolvePinnedExecConfig(unitID types.ID) *leaf.ExecutionConfig {
+	pinned, ok := c.ensurePin(unitID)
+	if !ok {
 		return nil
 	}
-	ver, err := c.getVersion(pinned)
+	if pinned.VersionID == nil {
+		return pinned.Config
+	}
+	ver, err := c.getVersion(*pinned.VersionID)
 	if err != nil || ver == nil {
 		c.logger.Warn("dispatch cache: failed to load pinned version",
-			"work_unit_id", unitID, "version_id", pinned, "error", err)
+			"work_unit_id", unitID, "version_id", *pinned.VersionID, "error", err)
 		return nil
 	}
 	cfg := ver.ExecutionConfig

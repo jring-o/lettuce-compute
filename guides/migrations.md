@@ -9,6 +9,19 @@ several replicas is safe: golang-migrate serializes appliers with an internal ad
 This guide covers the two things that are *not* automatic: recovering when a migration fails
 partway (the "dirty schema" state), and the rules for writing new migrations.
 
+## Preserving unversioned work
+
+Migration 33 adds a nullable JSONB column, `work_units.pinned_execution_config`.
+At first dispatch the head stores one configuration per unversioned unit.
+Versioned units continue to store only the artifact version ID. Allow for
+the extra database space and backup size on large unversioned runs.
+
+Older heads did not save the original configuration of an unversioned unit.
+The migration leaves old rows unchanged. Keep their configuration stable
+until those units finish and every replica runs the new head. In particular,
+wait to publish the leaf's first version. Rolling back the schema discards
+these snapshots, so drain affected work first.
+
 ## How a migration failure presents
 
 If a migration fails mid-apply, golang-migrate records the attempted version in the

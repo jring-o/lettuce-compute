@@ -18,6 +18,7 @@ import (
 
 	"github.com/lettuce-compute/infrastructure/internal/leaf"
 	"github.com/lettuce-compute/infrastructure/internal/types"
+	lettucev1 "github.com/lettuce-compute/infrastructure/proto/lettuce/v1"
 )
 
 // --- v0.9.3 Comprehensive E2E: CLI WASM + Browser Volunteering ---
@@ -401,17 +402,12 @@ func TestV093E2E_BrowserWebGPUVolunteer(t *testing.T) {
 
 // --- Scenario 4: Mixed CLI + Browser Volunteers on Same Leaf ---
 
-func TestV093E2E_MixedCLIBrowserVolunteers(t *testing.T) {
-	env, cleanup := setupHeadsLeafsServer(t)
-	defer cleanup()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
-	defer cancel()
-
+func mixedWASMLeaf(t *testing.T, env *headsLeafsEnv, ctx context.Context) leaf.Leaf {
+	t.Helper()
 	userID := createTestUser(t, env.pool, ctx, "v093-mixed")
 
 	// Create WASM leaf with redundancy=2 for cross-validation.
-	mixedLeaf := createHLLeaf(t, env, ctx, userID, hlLeafOpts{
+	return createHLLeaf(t, env, ctx, userID, hlLeafOpts{
 		Name:        "Mixed Validation Leaf",
 		TaskPattern: leaf.PatternParameterSweep,
 		ExecConfig: leaf.ExecutionConfig{
@@ -432,7 +428,14 @@ func TestV093E2E_MixedCLIBrowserVolunteers(t *testing.T) {
 		DataConfig:   defaultDataConfig(),
 		CreditConfig: leaf.CreditConfig{CreditPerValidatedWorkUnit: 1.0},
 	})
+}
 
+func TestV093E2E_MixedCLIBrowserVolunteers(t *testing.T) {
+	env, cleanup := setupHeadsLeafsServer(t)
+	defer cleanup()
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	mixedLeaf := mixedWASMLeaf(t, env, ctx)
 	generateLeafWUs(t, env, mixedLeaf.ID, 1)
 
 	output := []byte(`{"result":"cross-validated"}`)
@@ -467,6 +470,157 @@ func TestV093E2E_MixedCLIBrowserVolunteers(t *testing.T) {
 	// Verify both volunteers got credit (cross-validation worked).
 	assertCreditExists(t, env.pool, ctx, types.MustParseID(cliVolID), mixedLeaf.ID, 1)
 	assertCreditExists(t, env.pool, ctx, types.MustParseID(browserVolID), mixedLeaf.ID, 1)
+}
+
+// A second publication cannot change what a corroborating volunteer runs.
+// Both copies go through the actual request and submission handlers.
+func TestMixedVersionedWASM(t *testing.T) {
+	for _, tc := range []struct {
+		name                                                   string
+		browserFirst, differentVersions, cache, initialPublish bool
+	}{
+		{name: "CLI first"},
+		{name: "browser first", browserFirst: true},
+		{name: "cached CLI first", cache: true},
+		{name: "browser then cached CLI", browserFirst: true, cache: true},
+		{name: "first publication after CLI", initialPublish: true},
+		{name: "first publication after browser", initialPublish: true, browserFirst: true},
+		{name: "first publication after cached CLI", initialPublish: true, cache: true},
+		{name: "first publication before cached CLI", initialPublish: true, browserFirst: true, cache: true},
+		{name: "different versions cannot corroborate", differentVersions: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setup := setupHeadsLeafsServer
+			if tc.cache {
+				setup = setupHeadsLeafsServerWithCache
+			}
+			env, cleanup := setup(t)
+			defer cleanup()
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			lf := mixedWASMLeaf(t, env, ctx)
+			repo := leaf.NewPgxRepository(env.pool)
+			publish := func(label string) leaf.ArtifactVersion {
+				t.Helper()
+				ec := lf.ExecutionConfig
+				ec.Binaries = map[string]string{"wasm": "https://example.com/bin/" + label + ".wasm"}
+				ec.BinaryChecksums = map[string]string{"wasm": sha256Hex([]byte(label))}
+				v := leaf.ArtifactVersion{LeafID: lf.ID, VersionLabel: label, ExecutionConfig: ec, RuntimeType: "WASM"}
+				if err := repo.PublishVersion(ctx, &v); err != nil {
+					t.Fatal(err)
+				}
+				if err := repo.SetCurrentVersion(ctx, lf.ID, v.ID); err != nil {
+					t.Fatal(err)
+				}
+				return v
+			}
+			v1 := leaf.ArtifactVersion{VersionLabel: "unversioned", ExecutionConfig: lf.ExecutionConfig}
+			if !tc.initialPublish {
+				v1 = publish("v1")
+			}
+			generateLeafWUs(t, env, lf.ID, 1)
+			pub := genVolunteerKey(t)
+			cli := registerHLVolunteerWithRuntimes(t, env, ctx, pub, "CLI", []string{"WASM"})
+			bc := newBrowserClient(env.httpURL)
+			browser := bc.register(t, []string{"WASM"}, false, nil)
+			ids := []string{lf.ID.String()}
+			out := []byte(`{"result":"same"}`)
+			var unit string
+			assign := func(browser bool, want leaf.ArtifactVersion) {
+				t.Helper()
+				var id, url, checksum string
+				if browser {
+					w := bc.requestWork(t, ids)
+					if w == nil {
+						t.Fatal("no browser assignment")
+					}
+					id, url, checksum = w.WorkUnitID, w.ExecutionSpec.Binaries["wasm"], w.ExecutionSpec.BinaryChecksums["wasm"]
+				} else {
+					// The cache refills asynchronously. Poll until it has staged the
+					// copy, then start it explicitly even if its flush is still due.
+					var w *lettucev1.WorkUnitAssignment
+					for w == nil {
+						resp, err := env.grpc.RequestWorkUnit(signFor(t, ctx, pub), &lettucev1.RequestWorkUnitRequest{
+							VolunteerId: cli, PublicKey: pub, LeafIds: ids, MaxAssignments: 1,
+						})
+						if err != nil {
+							t.Fatal(err)
+						}
+						if len(resp.Assignments) == 0 {
+							time.Sleep(100 * time.Millisecond)
+							continue
+						}
+						w = resp.Assignments[0]
+					}
+					id, url, checksum = w.WorkUnitId, w.ExecutionSpec.Binaries["wasm"], w.ExecutionSpec.BinaryChecksums["wasm"]
+					start, err := env.grpc.StartWork(signFor(t, ctx, pub), &lettucev1.StartWorkRequest{WorkUnitId: id, VolunteerId: cli})
+					if err != nil || !start.GetOk() {
+						t.Fatalf("StartWork: %v %v", start, err)
+					}
+				}
+				if unit != "" && unit != id {
+					t.Fatalf("got a different work unit %s", id)
+				}
+				unit = id
+				if url != want.ExecutionConfig.Binaries["wasm"] || checksum != want.ExecutionConfig.BinaryChecksums["wasm"] {
+					t.Errorf("received %s with checksum %s, want the %s module", url, checksum, want.VersionLabel)
+				}
+			}
+			submit := func(browser bool) {
+				t.Helper()
+				if browser {
+					bc.submitResult(t, unit, out)
+				} else {
+					submitWUResult(t, env, ctx, cli, pub, unit, out)
+				}
+			}
+			assign(tc.browserFirst, v1)
+			v2 := publish("v2")
+			if tc.differentVersions {
+				submit(tc.browserFirst)
+				// Simulate inconsistent historical dispatch. After the first v1
+				// result, force the next assignment to use v2.
+				if _, err := env.pool.Exec(ctx, "UPDATE work_units SET pinned_artifact_version_id=$1 WHERE id=$2", v2.ID, unit); err != nil {
+					t.Fatal(err)
+				}
+				assign(!tc.browserFirst, v2)
+			} else {
+				assign(!tc.browserFirst, v1)
+				submit(tc.browserFirst)
+			}
+			submit(!tc.browserFirst)
+			var total, stamped, agreed, credits, accounts, distinct int
+			if err := env.pool.QueryRow(ctx, `SELECT count(*), count(DISTINCT artifact_version_id), count(*) FILTER (WHERE artifact_version_id=$2),
+				count(*) FILTER (WHERE validation_status='AGREED') FROM results WHERE work_unit_id=$1`,
+				unit, v1.ID).Scan(&total, &distinct, &stamped, &agreed); err != nil {
+				t.Fatal(err)
+			}
+			if err := env.pool.QueryRow(ctx, `SELECT count(*), count(DISTINCT volunteer_id) FILTER (WHERE volunteer_id IN ($2,$3) AND credit_amount > 0)
+				FROM credit_ledger WHERE leaf_id=$1`, lf.ID, cli, browser).Scan(&credits, &accounts); err != nil {
+				t.Fatal(err)
+			}
+			wantStamped, wantAgreed, wantDistinct := 2, 2, 1
+			if tc.differentVersions {
+				wantStamped, wantAgreed, wantDistinct = 1, 0, 2
+			}
+			if tc.initialPublish {
+				wantStamped, wantDistinct = 0, 0
+			}
+			if distinct != wantDistinct {
+				t.Errorf("got %d distinct versions, want %d", distinct, wantDistinct)
+			}
+			var state string
+			if err := env.pool.QueryRow(ctx, "SELECT state FROM work_units WHERE id=$1", unit).Scan(&state); err != nil {
+				t.Fatal(err)
+			}
+			if (state == "VALIDATED") != (wantAgreed == 2) {
+				t.Errorf("got work unit state %s with %d distinct versions", state, distinct)
+			}
+			if total != 2 || stamped != wantStamped || agreed != wantAgreed || credits != wantAgreed || accounts != wantAgreed {
+				t.Errorf("rows=%d v1=%d agreed=%d credits=%d accounts=%d, want 2/%d/%d/%d/%d", total, stamped, agreed, credits, accounts, wantStamped, wantAgreed, wantAgreed, wantAgreed)
+			}
+		})
+	}
 }
 
 // --- Scenario 5: Non-WASM Volunteer Excluded ---

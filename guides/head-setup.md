@@ -573,6 +573,11 @@ wget -qO profile.pb.gz --header "Authorization: Bearer $LETTUCE_ADMIN_API_KEY" "
 
 ### Update to the latest version
 
+**Before upgrading from schema 32 or earlier**, let in-flight work on
+unversioned leaves finish before changing those leaves or publishing
+their first versions. Update all head replicas together. See the
+[migration 33 notes](migrations.md#preserving-unversioned-work).
+
 **First upgrade from container-local checkpoints.** Before replacing *any*
 infrastructure container, follow [Move existing checkpoints](#move-existing-checkpoints)
 below. The old containers hold the only copies of those files. Even one
@@ -732,15 +737,17 @@ signature-verification cost — the per-IP ceiling is the only pre-auth layer.
 
 ### Dispatch cache
 
-To keep Postgres off the work-request hot path, the head serves assignments from
-an **in-process dispatch cache**: a background refiller bulk-fetches queued units
-into memory, work requests are answered from that in-memory pool (no database
-round-trip on the hot path), and the resulting reservations are written back to
-Postgres asynchronously in batches. Each hand-out lands as a **per-copy** reservation
-row, so one unit can have several copies in flight at once (see *Redundancy and the
-dispatch cache* below). Under sustained overload the head serves from the cache until
-it empties, then **sheds** — it returns a fast "back off and retry" to volunteers
-(which obey a short local backoff) instead of letting database connections pile up.
+The head selects work from an **in-process dispatch cache**. A background
+refiller fetches queued units into memory. The head writes each copy's
+reservation to Postgres asynchronously in batches. One unit can have several
+copies in flight at once (see *Redundancy and the dispatch cache* below).
+
+Before sending a copy, the head checks the unit's program in Postgres. It
+saves the version ID or execution configuration on first dispatch and reads
+it on subsequent requests. If the head cannot confirm the program, it
+withholds the copy. Under database pressure, volunteers can receive less
+work even with units in the ready pool.
+
 Run-start is an explicit step (the volunteer tells the head a buffered copy has begun
 executing), and **liveness is deadline-based**: a copy not submitted by its deadline is
 dropped and the unit redispatches a fresh copy, and a buffered copy not started before

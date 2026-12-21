@@ -141,6 +141,55 @@ func TestDeleteVersionIsLeafScoped(t *testing.T) {
 	}
 }
 
+func TestUnversionedArtifactPin(t *testing.T) {
+	pool, cleanup := setupTestDB(t)
+	defer cleanup()
+	ctx := context.Background()
+	repo := NewPgxRepository(pool)
+	userID := createTestUser(t, pool, "snapshotowner")
+	lf := newTestLeaf(&userID)
+	lf.ExecutionConfig.BinaryChecksums = map[string]string{"linux_amd64": "original"}
+	if err := repo.Create(ctx, lf); err != nil {
+		t.Fatal(err)
+	}
+	id := types.NewID()
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO work_units (id, leaf_id, state, code_artifact_ref, deadline_seconds)
+		VALUES ($1, $2, 'QUEUED', 'na', 600)`, id, lf.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// A new reader must see exactly what the first one froze, even after
+	// the editable config changes and a named version goes live.
+	check := func() string {
+		t.Helper()
+		pin, err := NewPgxRepository(pool).EnsureWorkUnitPin(ctx, id)
+		if err != nil || pin.VersionID != nil || pin.Config == nil || pin.Config.BinaryChecksums["linux_amd64"] != "original" {
+			t.Fatalf("unexpected anonymous pin: %+v err=%v", pin, err)
+		}
+		var revision string
+		if err := pool.QueryRow(ctx, "SELECT xmin::text FROM work_units WHERE id = $1", id).Scan(&revision); err != nil {
+			t.Fatal(err)
+		}
+		return revision
+	}
+	first := check()
+	lf.ExecutionConfig.BinaryChecksums["linux_amd64"] = "draft"
+	if err := repo.Update(ctx, lf); err != nil {
+		t.Fatal(err)
+	}
+	if check() != first {
+		t.Fatal("second anonymous handout rewrote the pin")
+	}
+	v := publishTestVersion(t, repo, lf.ID, "first")
+	if err := repo.SetCurrentVersion(ctx, lf.ID, v.ID); err != nil {
+		t.Fatal(err)
+	}
+	if check() != first {
+		t.Fatal("handout after first publication rewrote the pin")
+	}
+}
+
 // TestArtifactVersionPinning covers EnsureWorkUnitPin (first-writer-wins),
 // ResolveWorkUnitVersion, and the delete guard for a version pinned by a live unit.
 func TestArtifactVersionPinning(t *testing.T) {
@@ -167,11 +216,18 @@ func TestArtifactVersionPinning(t *testing.T) {
 		t.Fatalf("insert work unit: %v", err)
 	}
 
+	if got, err := repo.ResolveWorkUnitVersion(ctx, wuID); err != nil || got != nil {
+		t.Fatalf("unpinned unit must not inherit the leaf's current version: got=%v err=%v", got, err)
+	}
+
 	// First pin wins; a later pin to a different version is ignored.
-	if got, err := repo.EnsureWorkUnitPin(ctx, wuID, v1.ID); err != nil || got != v1.ID {
+	if got, err := repo.EnsureWorkUnitPin(ctx, wuID); err != nil || got.VersionID == nil || *got.VersionID != v1.ID || got.Config != nil {
 		t.Fatalf("EnsureWorkUnitPin first: got=%v err=%v", got, err)
 	}
-	if got, err := repo.EnsureWorkUnitPin(ctx, wuID, v2.ID); err != nil || got != v1.ID {
+	if err := repo.SetCurrentVersion(ctx, lf.ID, v2.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := repo.EnsureWorkUnitPin(ctx, wuID); err != nil || got.VersionID == nil || *got.VersionID != v1.ID || got.Config != nil {
 		t.Fatalf("EnsureWorkUnitPin second must stay v1: got=%v err=%v", got, err)
 	}
 
