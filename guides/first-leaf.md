@@ -764,9 +764,20 @@ string and numeric bounds, patterns, enum, const, local references, and
 `allOf`, `anyOf`, and `oneOf`. Keep the compact schema within 256 KiB
 and 32 nested levels. The head bounds evaluation depth and total checks.
 
+The head compares numbers in a schema as exact decimals. After expanding
+any exponent, keep each value within 512 significant digits, 512 digits
+before the decimal point, and 1,024 decimal places. For example, `1e-520`
+uses one significant digit and 520 decimal places.
+
 Choose `NUMERIC_TOLERANCE` with a positive tolerance and fields to compare
 for approximate agreement. Both comparison modes can use an output schema.
 To remove it, set `output_schema` to `null`.
+
+Wait for all work units to finish before changing the schema, comparison
+rules, or required number of copies. The same restriction applies when
+lowering the output size limit. The head returns HTTP 409 for these edits
+while work remains, even on a paused leaf. A queued unit may already hold
+one answer that needs a second volunteer's confirmation under the same rules.
 
 If the head permits it, use `NONE` with an output schema, one target copy,
 and a quorum of one. Set `redundancy_factor` to 1 and clear any conflicting

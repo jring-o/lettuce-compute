@@ -106,3 +106,46 @@ func TestHeadRequiresComparison(t *testing.T) {
 		t.Fatalf("resume: %d %s", rec.Code, rec.Body.String())
 	}
 }
+
+func TestSchemaDecimalBounds(t *testing.T) {
+	vc := ValidationConfig{OutputSchema: json.RawMessage(`{"type":"number"}`)}
+	for _, tc := range []struct {
+		n     string
+		valid bool
+	}{
+		{"1e-520", true},
+		{"-1e-1024", true},
+		{"-0." + strings.Repeat("0", 1023) + "1", true},
+		{"1e-1025", false},
+		{"1e511", true},
+		{"1" + strings.Repeat("0", 511), true},
+		{"1e512", false},
+		{"0." + strings.Repeat("1", 512), true},
+		{"0." + strings.Repeat("1", 513), false},
+		{"1e100000", false},
+		{"1e-100000", false},
+		{"1e9999999999999999999999", false},
+	} {
+		if err := ValidateJSONSchemaOutput(vc, []byte(tc.n)); (err == nil) != tc.valid {
+			t.Errorf("validate %.24s (length %d): %v, want valid=%t", tc.n, len(tc.n), err, tc.valid)
+		}
+	}
+	vc.OutputSchema = json.RawMessage(`{"minimum":1e-520,"const":1e-520}`)
+	if err := ValidateJSONSchemaOutput(vc, []byte("0."+strings.Repeat("0", 519)+"1")); err != nil {
+		t.Errorf("decimal expansion must equal the schema constant: %v", err)
+	}
+	if err := ValidateJSONSchemaOutput(vc, []byte("1e-521")); err == nil {
+		t.Error("distinct small decimals compared equal")
+	}
+
+	// Treat unsupported numbers as a limit on evaluation. If the
+	// number branch simply fails, oneOf can match before JSONB drops
+	// the zero's exponent and match both branches after retrieval.
+	vc.OutputSchema = json.RawMessage(`{"oneOf":[true,{"type":"number"}]}`)
+	if err := ValidateJSONSchemaOutput(vc, []byte("0e999")); err == nil {
+		t.Error("oneOf bypassed the decimal limit")
+	}
+	if err := ValidateOutputSchemaConfig(json.RawMessage(`{"enum":[{"value":1e100000}]}`)); err == nil {
+		t.Error("literal enum member bypassed the decimal limit")
+	}
+}

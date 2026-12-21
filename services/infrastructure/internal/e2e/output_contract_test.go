@@ -142,3 +142,107 @@ func TestOutputContractAndAgreement(t *testing.T) {
 		})
 	}
 }
+
+func TestOutputContractDuringSpotCheck(t *testing.T) {
+	env, cleanup := setupHeadsLeafsServer(t)
+	defer cleanup()
+	ctx := t.Context()
+	o := hlDefaultLeafOpts("Checked sample")
+	o.ValConfig.SpotCheckEnabled = true
+	o.ValConfig.SpotCheckPercentage = 20
+	o.ValConfig.OutputSchema = json.RawMessage(measurementSchema)
+	lf := createHLLeaf(t, env, ctx, createTestUser(t, env.pool, ctx, "contract"), o)
+	generateLeafWUs(t, env, lf.ID, 1)
+	// Force the same spot_check flag normally stamped by random sampling.
+	if _, err := env.pool.Exec(ctx, "UPDATE work_units SET spot_check=true WHERE leaf_id=$1", lf.ID); err != nil {
+		t.Fatal(err)
+	}
+	p, q := genVolunteerKey(t), genVolunteerKey(t)
+	a := registerHLVolunteer(t, env, ctx, p, "first")
+	b := registerHLVolunteer(t, env, ctx, q, "second")
+	w := requestWUFromLeafs(t, env, ctx, a, p, []string{lf.ID.String()})
+	ensureRunStart(t, env.pool, env.grpc, ctx, a, p, w.WorkUnitId)
+	u := requestWUFromLeafs(t, env, ctx, b, q, []string{lf.ID.String()})
+	ensureRunStart(t, env.pool, env.grpc, ctx, b, q, u.WorkUnitId)
+	submitWUResult(t, env, ctx, a, p, w.WorkUnitId, []byte(`{"value":1}`))
+	path := env.httpURL + "/api/v1/leafs/" + lf.ID.String()
+	change := map[string]any{"validation_config": map[string]any{"comparison_mode": "NONE", "spot_check_enabled": false}}
+	res := httpReq(t, "PUT", path, change)
+	res.Body.Close()
+	if res.StatusCode != http.StatusConflict {
+		t.Errorf("changed comparison between returns: HTTP %d, want 409", res.StatusCode)
+	}
+	submitWUResult(t, env, ctx, b, q, u.WorkUnitId, []byte(`{"value":1}`))
+	var state string
+	var pending, credits int
+	err := env.pool.QueryRow(ctx, `SELECT state,
+		(SELECT count(*) FROM results WHERE work_unit_id=w.id AND validation_status='PENDING'),
+		(SELECT count(*) FROM credit_ledger WHERE work_unit_id=w.id)
+		FROM work_units w WHERE id=$1`, w.WorkUnitId).Scan(&state, &pending, &credits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state != "VALIDATED" || pending != 0 || credits != 2 {
+		t.Fatalf("matching returns: state %s, pending %d, credits %d", state, pending, credits)
+	}
+	// The same update is safe once the outstanding check has finished.
+	res = httpReq(t, "PUT", path, change)
+	defer res.Body.Close()
+	requireStatus(t, res, http.StatusOK, "change after validation")
+}
+
+func TestOutputContractDecimalRoundTrip(t *testing.T) {
+	env, cleanup := setupHeadsLeafsServer(t)
+	defer cleanup()
+	ctx := t.Context()
+	o := hlDefaultLeafOpts("Measurement")
+	o.ValConfig.ComparisonMode = leaf.ComparisonNone
+	o.ValConfig.OutputSchema = json.RawMessage(`{"type":"object","required":["value"],"properties":{"value":{"type":"number"}}}`)
+	lf := createHLLeaf(t, env, ctx, createTestUser(t, env.pool, ctx, "sci"), o)
+	generateLeafWUs(t, env, lf.ID, 1)
+	p := genVolunteerKey(t)
+	v := registerHLVolunteer(t, env, ctx, p, "measurement")
+	w := requestWUFromLeafs(t, env, ctx, v, p, []string{lf.ID.String()})
+	submitWUResult(t, env, ctx, v, p, w.WorkUnitId, []byte(`{"value":1e-520}`))
+	var state, verdict string
+	var n, credits int
+	err := env.pool.QueryRow(ctx, `SELECT w.state,r.validation_status,length(r.output_data->>'value'),
+		(SELECT count(*) FROM credit_ledger WHERE work_unit_id=w.id)
+		FROM work_units w JOIN results r ON w.id=r.work_unit_id WHERE w.id=$1`, w.WorkUnitId).Scan(&state, &verdict, &n, &credits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state != "VALIDATED" || verdict != "AGREED" || n != 522 || credits != 1 {
+		t.Fatalf("stored length %d: state %s, verdict %s, credits %d", n, state, verdict, credits)
+	}
+}
+
+func TestOutputContractPausedWithQueuedWork(t *testing.T) {
+	env, cleanup := setupHeadsLeafsServer(t)
+	defer cleanup()
+	ctx := t.Context()
+	o := hlDefaultLeafOpts("Paused measurement")
+	o.ValConfig.OutputSchema = json.RawMessage(measurementSchema)
+	lf := createHLLeaf(t, env, ctx, createTestUser(t, env.pool, ctx, "paused"), o)
+	generateLeafWUs(t, env, lf.ID, 1)
+	path := env.httpURL + "/api/v1/leafs/" + lf.ID.String()
+	res := httpReq(t, "POST", path+"/pause", nil)
+	requireStatus(t, res, http.StatusOK, "pause")
+	res.Body.Close()
+	for _, tc := range []struct {
+		body map[string]any
+		code int
+	}{
+		{map[string]any{"validation_config": map[string]any{"output_schema": nil}}, http.StatusConflict},
+		{map[string]any{"validation_config": map[string]any{"redundancy_factor": 2}}, http.StatusConflict},
+		{map[string]any{"data_config": map[string]any{"max_output_size_bytes": 1}}, http.StatusConflict},
+		{map[string]any{"description": "A more detailed description of the measurement."}, http.StatusOK},
+		{map[string]any{"validation_config": map[string]any{"output_schema": json.RawMessage(measurementSchema)}}, http.StatusOK},
+	} {
+		res = httpReq(t, "PUT", path, tc.body)
+		res.Body.Close()
+		if res.StatusCode != tc.code {
+			t.Errorf("update %v: HTTP %d, want %d", tc.body, res.StatusCode, tc.code)
+		}
+	}
+}

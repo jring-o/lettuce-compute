@@ -392,6 +392,13 @@ func (r *PgxWorkUnitRepository) UpdateState(ctx context.Context, id types.ID, fr
 			last_heartbeat_at = $9,
 			reassignment_count = $10,
 			flagged_for_review = $11,
+			-- An audit can reopen a finished unit after its leaf has
+			-- changed modes. Serialize that edge with contract edits.
+			-- A fresh round under NONE cannot request a second opinion.
+			spot_check = CASE WHEN state = 'VALIDATED' AND $2::work_unit_state = 'REJECTED' AND spot_check
+				THEN (SELECT validation_config->>'comparison_mode' IS DISTINCT FROM $13
+					FROM leafs WHERE id = work_units.leaf_id FOR KEY SHARE)
+				ELSE spot_check END,
 			-- Layer 3: clear any dispatch claim on EVERY state transition (defensive /
 			-- self-healing). EXPIRED/REJECTED -> QUEUED reassignment routes through here
 			-- (Reassign -> UpdateState), so the requeue path is claim-clean: a re-QUEUED
@@ -413,6 +420,7 @@ func (r *PgxWorkUnitRepository) UpdateState(ctx context.Context, id types.ID, fr
 		wu.ReassignmentCount,
 		wu.FlaggedForReview,
 		from,
+		leaf.ComparisonNone,
 	)
 	if err != nil {
 		return nil, apierror.Internal("failed to update work unit state", err)
@@ -3044,15 +3052,18 @@ func (r *PgxWorkUnitRepository) RefundCopyBudget(ctx context.Context, id types.I
 	return tag.RowsAffected() == 1, nil
 }
 
-// MarkSpotCheck sets spot_check = true for a work unit.
+// MarkSpotCheck rechecks the current policy. A dispatch replica can
+// still have an earlier comparison mode cached when a new batch arrives.
 func (r *PgxWorkUnitRepository) MarkSpotCheck(ctx context.Context, id types.ID) error {
-	tag, err := r.db.Exec(ctx,
-		"UPDATE work_units SET spot_check = true WHERE id = $1", id)
+	tag, err := r.db.Exec(ctx, `
+		UPDATE work_units wu SET spot_check = true
+		FROM leafs l WHERE wu.id = $1 AND wu.leaf_id = l.id AND wu.state = 'QUEUED'
+			AND l.validation_config->>'comparison_mode' IS DISTINCT FROM $2`, id, leaf.ComparisonNone)
 	if err != nil {
 		return apierror.Internal("failed to mark work unit for spot-check", err)
 	}
 	if tag.RowsAffected() == 0 {
-		return apierror.NotFound("work_unit", id.String())
+		return apierror.NotFound("work unit eligible for spot checks", id.String())
 	}
 	return nil
 }
