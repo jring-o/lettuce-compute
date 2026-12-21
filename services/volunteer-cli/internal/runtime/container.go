@@ -486,8 +486,13 @@ func (c *ContainerRuntime) Prepare(ctx context.Context, wu *WorkUnit) (*PrepareR
 	}
 
 	// Write input data (inline or external download).
+	inputs, err := stageTaskInputs(inputDir, wu)
+	if err != nil {
+		return nil, err
+	}
+	defer inputs.cleanup(c.logger)
 	if len(wu.InputData) > 0 {
-		if err := os.WriteFile(filepath.Join(inputDir, "input.dat"), wu.InputData, 0o644); err != nil {
+		if err := os.WriteFile(inputs.path("input.dat"), wu.InputData, 0o644); err != nil {
 			return nil, fmt.Errorf("write input data: %w", err)
 		}
 	} else if wu.InputDataURL != "" {
@@ -499,14 +504,14 @@ func (c *ContainerRuntime) Prepare(ctx context.Context, wu *WorkUnit) (*PrepareR
 		if err != nil {
 			return nil, fmt.Errorf("download input data: %w", err)
 		}
-		if err := os.WriteFile(filepath.Join(inputDir, "input.dat"), data, 0o644); err != nil {
+		if err := os.WriteFile(inputs.path("input.dat"), data, 0o644); err != nil {
 			return nil, fmt.Errorf("write downloaded input data: %w", err)
 		}
 	}
 
 	// Write parameters JSON.
 	if wu.ParametersJSON != "" {
-		if err := os.WriteFile(filepath.Join(inputDir, "parameters.json"), []byte(wu.ParametersJSON), 0o644); err != nil {
+		if err := os.WriteFile(inputs.path("parameters.json"), []byte(wu.ParametersJSON), 0o644); err != nil {
 			return nil, fmt.Errorf("write parameters: %w", err)
 		}
 	}
@@ -583,6 +588,10 @@ func (c *ContainerRuntime) Prepare(ctx context.Context, wu *WorkUnit) (*PrepareR
 		if err != nil {
 			return nil, fmt.Errorf("prepare shared artifacts: %w", err)
 		}
+	}
+
+	if err := inputs.install(); err != nil {
+		return nil, err
 	}
 
 	// Download and extract viz bundle if present. Viz is a dashboard-only concern

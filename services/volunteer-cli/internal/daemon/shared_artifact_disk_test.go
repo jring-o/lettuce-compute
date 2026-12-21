@@ -1,13 +1,74 @@
 package daemon
 
 import (
-	"github.com/lettuce-compute/volunteer-cli/internal/runtime"
+	"crypto/sha256"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/lettuce-compute/volunteer-cli/internal/runtime"
 )
+
+func TestSharedArtifactDiskGateCountsExistingBytesOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		size, have, needMB int64
+	}{
+		{"partial", 990 << 20, 5 << 20, 1022},
+		{"warm", 8 << 20, 8 << 20, 1020},
+		{"fractional prefix exact fit", 992 << 20, (5 << 20) + 1, 1024},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := newTestDaemon(&mockClient{}, &mockRuntime{canHandle: true})
+			d.cfg.DataDir = t.TempDir()
+			d.cfg.ResourceLimits.MaxDiskGB = 1
+			d.limiter = &thresholdLimiter{availMB: 8192}
+			b := make([]byte, tc.have)
+			a := runtime.SharedArtifact{Name: "mesh", URL: "https://example.org/mesh", SHA256: fmt.Sprintf("%x", sha256.Sum256(b)), SizeBytes: tc.size}
+			spec := &CachedExecutionSpec{MaxDiskMB: 32, SharedArtifacts: []runtime.SharedArtifact{a}}
+			leaf := CachedLeafInfo{ID: "l", ExecutionSpec: spec, ResourceRequirements: &CachedResourceRequirements{MinDiskMB: tc.needMB}}
+			if ok, reason := d.leafDiskGate(leaf); !ok {
+				t.Fatal(reason)
+			}
+			dir := runtime.SharedArtifactCacheDir(d.cfg.DataDir)
+			if err := os.MkdirAll(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(dir, a.SHA256)
+			var wantCached int64
+			if tc.have == tc.size {
+				wantCached = tc.have
+			} else {
+				path += ".part"
+			}
+			if err := os.WriteFile(path, b, 0600); err != nil {
+				t.Fatal(err)
+			}
+			d.diskUsageChecked = time.Time{}
+			cached, missing := runtime.SharedArtifactSpace(d.cfg.DataDir, spec.SharedArtifacts)
+			if cached != wantCached || missing != tc.size-tc.have {
+				t.Fatalf("cached=%d missing=%d", cached, missing)
+			}
+			probe := &budgetProbe{mockRuntime: &mockRuntime{}}
+			WireArtifactBudget(probe, NewRuntimeRegistry(), d.limiter, d.cfg.DataDir, func() int { return 1 })
+			if err := probe.check(missing, 32, ""); err != nil {
+				t.Errorf("transfer gate: %v", err)
+			}
+			if got := d.LeafDiskGateStatus(leaf); got.Blocked || got.RaiseToGB != 1 {
+				t.Errorf("fetch gate: %+v", got)
+			}
+			// With a warm image, the known workspace and missing files are
+			// the only remaining costs in the combined estimate.
+			got, store := LocalDiskNeedMB(d.cfg.DataDir, tc.needMB, true, true, spec.SharedArtifacts, spec.MaxDiskMB, 1024)
+			if want := artifactSpaceMB(missing, 32, 1024) + DiskFloorMB; got != want || store != 0 {
+				t.Errorf("cached image needs %d MiB plus %d MiB in store, want %d and 0", got, store, want)
+			}
+		})
+	}
+}
 
 func TestMissingArtifactSpaceIncludesColdFilesWithCachedImage(t *testing.T) {
 	d := newTestDaemon(&mockClient{}, &mockRuntime{canHandle: true})

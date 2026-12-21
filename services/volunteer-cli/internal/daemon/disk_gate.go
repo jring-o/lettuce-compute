@@ -52,26 +52,10 @@ const DiskFloorMB = 2048
 // this, never the full allowance.
 const cachedImageWorkspaceHeadroomMB = 10 * 1024 // 10 GB
 
-// cachedArtifactWorkspaceFloorMB is the minimum per-unit workspace headroom kept
-// after deducting already-cached shared_artifacts from a leaf's declared disk
-// need. Shared artifacts live under {dataDir}/cache/artifacts/<sha256> and are
-// already counted inside DirSizeMB(dataDir), so re-counting them in incremental
-// need would double-bill large shared files on every subsequent unit.
-const cachedArtifactWorkspaceFloorMB int64 = 1024 // 1 GB
-
+// Deduct only bytes already on disk. LocalDiskNeedMB separately reserves
+// the task's booked workspace and all remaining downloads.
 func adjustNeedForCachedArtifacts(needMB, cachedArtifactMB int64) int64 {
-	if cachedArtifactMB <= 0 {
-		return needMB
-	}
-	floor := cachedArtifactWorkspaceFloorMB
-	if needMB < floor {
-		floor = needMB
-	}
-	rem := needMB - cachedArtifactMB
-	if rem < floor {
-		return floor
-	}
-	return rem
+	return max(0, needMB-max(0, cachedArtifactMB))
 }
 
 // imageCacheCheckTTL bounds how often the disk gate probes the container
@@ -261,9 +245,13 @@ func LocalDiskNeedMB(dataDir string, need int64, container, imageCached bool, fi
 	if len(files) == 0 {
 		return LeafDiskThresholds(need, container, imageCached)
 	}
-	cached, missing := runtime.SharedArtifactSpace(dataDir, files)
-	data, store = LeafDiskThresholdsWithCachedArtifacts(need, container, imageCached, cached>>20)
-	return max(data, artifactSpaceMB(missing, workspace, allowanceMB)+DiskFloorMB), store
+	cached, partial, missing := runtime.SharedArtifactStorage(dataDir, files)
+	required := artifactSpaceMB(missing, workspace, allowanceMB) + DiskFloorMB
+	if container && imageCached {
+		return required, 0
+	}
+	data, store = LeafDiskThresholdsWithCachedArtifacts(need, container, imageCached, (cached+partial)>>20)
+	return max(data, required), store
 }
 
 func artifactSpaceMB(missing int64, workspace int32, allowanceMB int64) int64 {
@@ -291,10 +279,14 @@ func WireArtifactBudget(rt runtime.Runtime, registry *RuntimeRegistry, limiter r
 		if err := limiter.CheckDiskSpace(dir, int(extra+DiskFloorMB)); err != nil {
 			return err
 		}
-		used, ok := measureStorageMB(dir, registry, image, true)
+		data, images, ok := measureStorageBytes(dir, registry, image)
 		if !ok {
 			return errors.New("cannot measure local file usage")
 		}
+		// Round the combined footprint up once. Rounding an interrupted
+		// file and its remainder separately can charge an extra MiB.
+		used := (data + images) >> 20
+		extra = artifactSpaceMB(missing+(data+images)%(1<<20), workspace, allowance)
 		if fits, reason := DiskBudgetVerdict(extra, false, false, used, allowance); !fits {
 			return errors.New(reason)
 		}
@@ -442,38 +434,31 @@ func (d *Daemon) lettuceDiskUsageMB() (int64, bool) {
 }
 
 func (d *Daemon) measureDiskUsageMB() (int64, bool) {
-	return measureStorageMB(d.cfg.DataDir, d.runtimeRegistry, "", false)
+	data, images, ok := measureStorageBytes(d.cfg.DataDir, d.runtimeRegistry, "")
+	// Keep the existing whole-MiB usage diagnostic.
+	return (data >> 20) + (images+(1<<20)-1)>>20, ok
 }
 
-func measureStorageMB(dir string, registry *RuntimeRegistry, image string, beforeDownload bool) (int64, bool) {
+func measureStorageBytes(dir string, registry *RuntimeRegistry, image string) (int64, int64, bool) {
 	wsBytes, err := uniqueStorageBytes(dir)
 	if err != nil {
-		return 0, false
-	}
-	// Keep whole-MiB reporting for the existing diagnostic. Round up
-	// before an actual transfer, where every occupied byte matters.
-	total := wsBytes >> 20
-	if beforeDownload && wsBytes%(1<<20) != 0 {
-		total++
+		return 0, 0, false
 	}
 	if registry != nil {
 		if cr, ok := registry.GetRuntime("container").(*runtime.ContainerRuntime); ok && cr != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			if bytes, ok := cr.WantedImageBytesIncluding(ctx, image); ok {
-				total += bytes >> 20
-				if bytes%(1<<20) != 0 {
-					total++
-				}
+				return wsBytes, bytes, true
 			} else if image != "" {
 				// A just-pulled image must be included in the final allowance.
-				return 0, false
+				return 0, 0, false
 			}
 			// Image bytes unknown (engine unreachable): report the workspace part
 			// alone — an underestimate fails open, matching unknown-is-not-full.
 		}
 	}
-	return total, true
+	return wsBytes, 0, true
 }
 
 // DiskUsage returns Lettuce's measured disk usage and the configured allowance,

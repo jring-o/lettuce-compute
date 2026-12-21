@@ -493,9 +493,24 @@ func (h *LeafHandler) handleUpdate(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		merged := p.ExecutionConfig
-		if err := json.Unmarshal(raw, &merged); err != nil {
+		// Overlay settings, but replace the file list as a whole. Decoding an
+		// array onto the old slice can reuse its elements, including a digest
+		// or size omitted from a new entry. Keep the last supplied list raw
+		// until it can be decoded into fresh storage.
+		update := struct {
+			*ExecutionConfig
+			Files json.RawMessage `json:"shared_artifacts"`
+		}{ExecutionConfig: &merged}
+		if err := json.Unmarshal(raw, &update); err != nil {
 			apierror.WriteError(w, apierror.ValidationError("invalid execution_config", nil))
 			return
+		}
+		if update.Files != nil {
+			merged.SharedArtifacts = nil
+			if err := json.Unmarshal(update.Files, &merged.SharedArtifacts); err != nil {
+				apierror.WriteError(w, apierror.ValidationError("invalid shared_artifacts", nil))
+				return
+			}
 		}
 		if p.State == StateActive && merged.Runtime != p.ExecutionConfig.Runtime {
 			apierror.WriteError(w, apierror.Conflict(

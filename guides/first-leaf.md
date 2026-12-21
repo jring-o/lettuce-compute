@@ -199,6 +199,12 @@ reserves up to 64 GiB for that file. Use a different name for each file,
 including when compared without regard to case. Use per-unit input for
 data that varies from task to task.
 
+Omit `shared_artifacts` from a leaf update to keep the current list.
+Send an empty array to remove all shared files from the configuration.
+A new list replaces the entire old list, so include the name, URL, and
+digest of every file you want to keep. The client treats an omitted
+size as unknown even if the previous entry had a size.
+
 For example, a simulation that needs a common mesh can set the following
 field. Replace the example URL, digest, and length together.
 

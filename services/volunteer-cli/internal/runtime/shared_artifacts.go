@@ -115,32 +115,60 @@ func sameArtifactFile(a, b os.FileInfo) bool {
 }
 
 func verifyArtifact(path string, a SharedArtifact, allowMemo bool) bool {
+	ok, _ := checkArtifact(path, a, allowMemo)
+	return ok
+}
+
+// Only missing or corrupt bytes warrant a download. A bad declaration or
+// a read error must not evict content that other computations rely on.
+func checkArtifact(path string, a SharedArtifact, allowMemo bool) (bool, error) {
 	info, err := os.Lstat(path)
-	if err != nil || !matchesArtifact(info, a) {
+	if os.IsNotExist(err) {
 		verifiedArtifacts.Delete(path)
-		return false
+		return false, nil
 	}
-	if allowMemo {
-		if prev, ok := verifiedArtifacts.Load(path); ok && sameArtifactFile(info, prev.(os.FileInfo)) {
-			return true
+	if err != nil {
+		return false, err
+	}
+	if !info.Mode().IsRegular() {
+		return false, fmt.Errorf("unexpected cache entry")
+	}
+	if info.Size() == 0 || info.Size() > DefaultMaxSharedArtifactBytes {
+		verifiedArtifacts.Delete(path)
+		return false, nil
+	}
+	prev, ok := verifiedArtifacts.Load(path)
+	if !allowMemo || !ok || !sameArtifactFile(info, prev.(os.FileInfo)) {
+		hash, err := fileChecksumSHA256(path)
+		if err != nil {
+			return false, err
 		}
+		after, err := os.Lstat(path)
+		if err != nil || !sameArtifactFile(info, after) {
+			return false, fmt.Errorf("shared artifact changed during verification")
+		}
+		if hash != a.SHA256 {
+			verifiedArtifacts.Delete(path)
+			return false, nil
+		}
+		verifiedArtifacts.Store(path, after)
 	}
-	hash, err := fileChecksumSHA256(path)
-	if err != nil || hash != a.SHA256 {
-		verifiedArtifacts.Delete(path)
-		return false
+	if !matchesArtifact(info, a) {
+		return false, fmt.Errorf("size mismatch: got %d, expected %d", info.Size(), a.SizeBytes)
 	}
-	after, err := os.Lstat(path)
-	if err != nil || !sameArtifactFile(info, after) {
-		return false
-	}
-	verifiedArtifacts.Store(path, after)
-	return true
+	return true, nil
 }
 
 // SharedArtifactSpace returns unique verified bytes and the upper bound on
 // missing bytes. A declaration without a size reserves the full file limit.
 func SharedArtifactSpace(dataDir string, files []SharedArtifact) (cached, missing int64) {
+	cached, _, missing = SharedArtifactStorage(dataDir, files)
+	return
+}
+
+// SharedArtifactStorage separates verified cache hits from partial files.
+// Both already occupy disk, but only a verified hit is ready for execution.
+func SharedArtifactStorage(dataDir string, files []SharedArtifact) (cached, partial, missing int64) {
 	seen := make(map[string]bool, len(files))
 	for _, a := range files {
 		if !artifactDigest.MatchString(a.SHA256) || seen[a.SHA256] {
@@ -157,8 +185,10 @@ func SharedArtifactSpace(dataDir string, files []SharedArtifact) (cached, missin
 		extra := a.MaxBytes()
 		// A resumed file appends the remaining bytes or truncates its partial
 		// before restarting. Count that prefix as disk in use, never as verified.
-		if part, err := os.Lstat(path + ".part"); err == nil && part.Mode().IsRegular() && part.Size() < extra {
-			extra -= part.Size()
+		if part, err := os.Lstat(path + ".part"); err == nil && part.Mode().IsRegular() {
+			reused := min(part.Size(), extra)
+			partial += reused
+			extra -= reused
 		}
 		missing += extra
 	}
@@ -260,8 +290,8 @@ func ensureArtifact(ctx context.Context, client *http.Client, p string, a Shared
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if verifyArtifact(p, a, false) {
-		return nil
+	if hit, err := checkArtifact(p, a, false); err != nil || hit {
+		return err
 	}
 	if fi, err := os.Lstat(p); err == nil {
 		if !fi.Mode().IsRegular() {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -62,6 +63,138 @@ func TestEnsureSharedArtifacts_CachesAcrossWorkUnitsAndVerifiesSHA256(t *testing
 	}
 	if gotBytes := CachedSharedArtifactBytes(dataDir, arts); gotBytes != int64(len(payload)) {
 		t.Errorf("CachedSharedArtifactBytes = %d, want %d", gotBytes, len(payload))
+	}
+}
+
+func TestConflictingSizePreservesVerifiedArtifact(t *testing.T) {
+	dir := t.TempDir()
+	data := []byte("hello")
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		_, _ = w.Write(data)
+	}))
+	defer srv.Close()
+	a := SharedArtifact{Name: "original", URL: srv.URL, SHA256: sha256HexBytes(data), SizeBytes: int64(len(data))}
+	fetch := func(a SharedArtifact) error {
+		_, err := EnsureSharedArtifacts(t.Context(), dir, srv.Client(), []SharedArtifact{a}, nil)
+		return err
+	}
+	if err := fetch(a); err != nil {
+		t.Fatal(err)
+	}
+	for _, size := range []int64{6, 4} {
+		b := a
+		b.Name = "conflicting"
+		b.SizeBytes = size
+		if err := fetch(b); err == nil {
+			t.Fatal("accepted incorrect size")
+		}
+		if _, err := ResolveCachedArtifactPaths(dir, []SharedArtifact{a}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if hits.Load() != 1 {
+		t.Errorf("downloaded %d times", hits.Load())
+	}
+}
+
+func TestRefusedArtifactPreparationPreservesOnlyPriorInputs(t *testing.T) {
+	const id = "11111111-2222-3333-4444-555555555555"
+	data := []byte("hello")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(data) }))
+	defer srv.Close()
+	for _, kind := range []string{"container", "native"} {
+		t.Run(kind, func(t *testing.T) {
+			a := SharedArtifact{Name: "mesh", URL: srv.URL, SHA256: sha256HexBytes(data), SizeBytes: int64(len(data))}
+			wu := &WorkUnit{ID: id, InputData: make([]byte, 2<<20), ParametersJSON: `{"run":2}`, ExecutionSpec: ExecutionSpec{SharedArtifacts: []SharedArtifact{a}}}
+			var rt Runtime
+			var root, work, input, params string
+			allow := false
+			refuse := func(int64, int32, string) error {
+				if allow {
+					return nil
+				}
+				return errors.New("disk refused")
+			}
+			if kind == "container" {
+				cr, dir := newTestContainerRuntime(t, &MockDockerClient{})
+				cr.httpClient = srv.Client()
+				cr.SetArtifactBudget(refuse)
+				wu.ExecutionSpec.Image = "example/runner:1"
+				root = dir
+				work = filepath.Join(root, "container-work", id)
+				input = filepath.Join(work, "input")
+				params = "parameters.json"
+				rt = cr
+			} else {
+				root = t.TempDir()
+				nr := NewNativeRuntime(root, newTestLogger())
+				nr.httpClient = srv.Client()
+				nr.SetArtifactBudget(refuse)
+				wu.ExecutionSpec.Binaries = map[string]string{platformKey(): srv.URL}
+				wu.ExecutionSpec.BinaryChecksums = map[string]string{platformKey(): a.SHA256}
+				work = filepath.Join(root, "work", id)
+				input = work
+				params = "params.json"
+				rt = nr
+			}
+			prior := []string{filepath.Join(work, "checkpoint", "state"), filepath.Join(SharedArtifactCacheDir(root), a.SHA256+".part")}
+			for _, path := range prior {
+				if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte("old"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for attempt := 0; attempt < 3; attempt++ {
+				if attempt == 2 {
+					wu.InputData = nil
+					wu.InputDataURL = srv.URL
+					for _, name := range []string{"input.dat", params} {
+						path := filepath.Join(input, name)
+						if err := os.WriteFile(path, []byte("old"), 0600); err != nil {
+							t.Fatal(err)
+						}
+						prior = append(prior, path)
+					}
+				}
+				if prep, err := rt.Prepare(t.Context(), wu); prep != nil || !errors.Is(err, ErrArtifactSpace) {
+					t.Fatalf("unexpected prep=%v, err=%v", prep, err)
+				}
+				if staged, err := filepath.Glob(filepath.Join(input, ".inputs-*")); err != nil || len(staged) != 0 {
+					t.Fatalf("staging left on disk: %v (%v)", staged, err)
+				}
+				if attempt < 2 {
+					for _, name := range []string{"input.dat", params} {
+						if st, err := os.Stat(filepath.Join(input, name)); err == nil {
+							t.Errorf("%s retained %d bytes", name, st.Size())
+						} else if !os.IsNotExist(err) {
+							t.Fatal(err)
+						}
+					}
+				}
+				for _, path := range prior {
+					if got, err := os.ReadFile(path); err != nil || string(got) != "old" {
+						t.Errorf("changed %s (%d bytes, %v)", path, len(got), err)
+					}
+				}
+			}
+			// A successful retry still publishes both files in their normal locations.
+			allow = true
+			prep, err := rt.Prepare(t.Context(), wu)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer rt.Cleanup(prep)
+			for name, want := range map[string]string{"input.dat": string(data), params: wu.ParametersJSON} {
+				got, err := os.ReadFile(filepath.Join(input, name))
+				if err != nil || string(got) != want {
+					t.Errorf("%s after retry = %q, %v", name, got, err)
+				}
+			}
+		})
 	}
 }
 

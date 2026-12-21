@@ -151,24 +151,27 @@ func (n *NativeRuntime) Prepare(ctx context.Context, wu *WorkUnit) (*PrepareResu
 	}
 
 	// Write input data.
+	inputs, err := stageTaskInputs(workDir, wu)
+	if err != nil {
+		return nil, err
+	}
+	defer inputs.cleanup(n.logger)
 	if len(wu.InputData) > 0 {
-		inputPath := filepath.Join(workDir, "input.dat")
-		if err := os.WriteFile(inputPath, wu.InputData, 0o644); err != nil {
+		if err := os.WriteFile(inputs.path("input.dat"), wu.InputData, 0o644); err != nil {
 			return nil, fmt.Errorf("write input data: %w", err)
 		}
-		result.InputPath = inputPath
+		result.InputPath = filepath.Join(workDir, "input.dat")
 		n.logger.Debug("native.Prepare: wrote input data", "work_unit_id", wu.ID, "size", len(wu.InputData))
 	} else if wu.InputDataURL != "" {
-		inputPath := filepath.Join(workDir, "input.dat")
-		if err := n.downloadFile(ctx, client, wu.InputDataURL, inputPath); err != nil {
+		if err := n.downloadFile(ctx, client, wu.InputDataURL, inputs.path("input.dat")); err != nil {
 			return nil, fmt.Errorf("download input data: %w", err)
 		}
-		result.InputPath = inputPath
+		result.InputPath = filepath.Join(workDir, "input.dat")
 	}
 
 	// Write parameters JSON.
 	if wu.ParametersJSON != "" {
-		paramsPath := filepath.Join(workDir, "params.json")
+		paramsPath := inputs.path("params.json")
 		if err := os.WriteFile(paramsPath, []byte(wu.ParametersJSON), 0o644); err != nil {
 			return nil, fmt.Errorf("write params: %w", err)
 		}
@@ -184,6 +187,10 @@ func (n *NativeRuntime) Prepare(ctx context.Context, wu *WorkUnit) (*PrepareResu
 			n.logger.Warn("native.Prepare: shared artifact download/verify failed", "work_unit_id", wu.ID, "error", err)
 			return nil, fmt.Errorf("prepare shared artifacts: %w", err)
 		}
+	}
+
+	if err := inputs.install(); err != nil {
+		return nil, err
 	}
 
 	// Download and extract viz bundle if present.
