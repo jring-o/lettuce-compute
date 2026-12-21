@@ -531,9 +531,12 @@ type RequestWorkUnitRequest struct {
 	// REFUSED (FailedPrecondition, pinned "unknown or revoked host id" prefix) — the
 	// client should re-register to acquire a valid id. Signed under the identity key
 	// via the request signature.
-	HostId        string `protobuf:"bytes,8,opt,name=host_id,json=hostId,proto3" json:"host_id,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	HostId string `protobuf:"bytes,8,opt,name=host_id,json=hostId,proto3" json:"host_id,omitempty"`
+	// This requester can fetch and verify every file in ExecutionSpec.shared_artifacts
+	// before execution. Omission limits this request to programs without those files.
+	SupportsSharedArtifacts bool `protobuf:"varint,9,opt,name=supports_shared_artifacts,json=supportsSharedArtifacts,proto3" json:"supports_shared_artifacts,omitempty"`
+	unknownFields           protoimpl.UnknownFields
+	sizeCache               protoimpl.SizeCache
 }
 
 func (x *RequestWorkUnitRequest) Reset() {
@@ -620,6 +623,13 @@ func (x *RequestWorkUnitRequest) GetHostId() string {
 		return x.HostId
 	}
 	return ""
+}
+
+func (x *RequestWorkUnitRequest) GetSupportsSharedArtifacts() bool {
+	if x != nil {
+		return x.SupportsSharedArtifacts
+	}
+	return false
 }
 
 type RequestWorkUnitResponse struct {
@@ -3085,9 +3095,11 @@ type ClaimAuditJobRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Hardware-class inputs (os / cpu_arch / cpu_vendor); the head composes the
 	// class string server-side and matches it against each job's requirement.
-	Hardware      *HardwareCapabilities `protobuf:"bytes,1,opt,name=hardware,proto3" json:"hardware,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Hardware *HardwareCapabilities `protobuf:"bytes,1,opt,name=hardware,proto3" json:"hardware,omitempty"`
+	// As in RequestWorkUnitRequest, applied to the audit's execution snapshot.
+	SupportsSharedArtifacts bool `protobuf:"varint,2,opt,name=supports_shared_artifacts,json=supportsSharedArtifacts,proto3" json:"supports_shared_artifacts,omitempty"`
+	unknownFields           protoimpl.UnknownFields
+	sizeCache               protoimpl.SizeCache
 }
 
 func (x *ClaimAuditJobRequest) Reset() {
@@ -3125,6 +3137,13 @@ func (x *ClaimAuditJobRequest) GetHardware() *HardwareCapabilities {
 		return x.Hardware
 	}
 	return nil
+}
+
+func (x *ClaimAuditJobRequest) GetSupportsSharedArtifacts() bool {
+	if x != nil {
+		return x.SupportsSharedArtifacts
+	}
+	return false
 }
 
 type ClaimAuditJobResponse struct {
@@ -3385,7 +3404,7 @@ const file_proto_lettuce_v1_volunteer_proto_rawDesc = "" +
 	"\fchallenge_id\x18\x01 \x01(\tR\vchallengeId\x12\x1c\n" +
 	"\tchallenge\x18\x02 \x01(\fR\tchallenge\x12'\n" +
 	"\x0fdifficulty_bits\x18\x03 \x01(\rR\x0edifficultyBits\x12&\n" +
-	"\x0fexpires_at_unix\x18\x04 \x01(\x03R\rexpiresAtUnix\"\xe7\x02\n" +
+	"\x0fexpires_at_unix\x18\x04 \x01(\x03R\rexpiresAtUnix\"\xa3\x03\n" +
 	"\x16RequestWorkUnitRequest\x12!\n" +
 	"\fvolunteer_id\x18\x01 \x01(\tR\vvolunteerId\x12\x1d\n" +
 	"\n" +
@@ -3395,7 +3414,8 @@ const file_proto_lettuce_v1_volunteer_proto_rawDesc = "" +
 	"\x10blocked_leaf_ids\x18\x05 \x03(\tR\x0eblockedLeafIds\x12'\n" +
 	"\x0fmax_assignments\x18\x06 \x01(\x05R\x0emaxAssignments\x12+\n" +
 	"\x12held_work_unit_ids\x18\a \x03(\tR\x0fheldWorkUnitIds\x12\x17\n" +
-	"\ahost_id\x18\b \x01(\tR\x06hostId\"\xad\x03\n" +
+	"\ahost_id\x18\b \x01(\tR\x06hostId\x12:\n" +
+	"\x19supports_shared_artifacts\x18\t \x01(\bR\x17supportsSharedArtifacts\"\xad\x03\n" +
 	"\x17RequestWorkUnitResponse\x12J\n" +
 	"\vassignments\x18\x01 \x03(\v2(.lettuce.volunteer.v1.WorkUnitAssignmentR\vassignments\x12.\n" +
 	"\x13retry_after_seconds\x18\x02 \x01(\x05R\x11retryAfterSeconds\x12H\n" +
@@ -3630,9 +3650,10 @@ const file_proto_lettuce_v1_volunteer_proto_rawDesc = "" +
 	"\x12WeeklyContribution\x12\x1d\n" +
 	"\n" +
 	"week_start\x18\x01 \x01(\tR\tweekStart\x12\x16\n" +
-	"\x06credit\x18\x02 \x01(\x01R\x06credit\"^\n" +
+	"\x06credit\x18\x02 \x01(\x01R\x06credit\"\x9a\x01\n" +
 	"\x14ClaimAuditJobRequest\x12F\n" +
-	"\bhardware\x18\x01 \x01(\v2*.lettuce.volunteer.v1.HardwareCapabilitiesR\bhardware\"I\n" +
+	"\bhardware\x18\x01 \x01(\v2*.lettuce.volunteer.v1.HardwareCapabilitiesR\bhardware\x12:\n" +
+	"\x19supports_shared_artifacts\x18\x02 \x01(\bR\x17supportsSharedArtifacts\"I\n" +
 	"\x15ClaimAuditJobResponse\x120\n" +
 	"\x03job\x18\x01 \x01(\v2\x1e.lettuce.volunteer.v1.AuditJobR\x03job\"\x9d\x01\n" +
 	"\bAuditJob\x12\x19\n" +

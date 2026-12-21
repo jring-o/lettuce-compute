@@ -10,6 +10,93 @@ import (
 	"github.com/lettuce-compute/infrastructure/internal/types"
 )
 
+func TestAssignableUsesPinnedSharedArtifacts(t *testing.T) {
+	pool, cleanup := setupTestDB(t)
+	defer cleanup()
+	ctx := t.Context()
+	owner := createTestUser(t, pool, "shared-owner")
+	id := createActiveTestLeaf(t, pool, &owner, "", `{"runtime":"NATIVE","binaries":{"linux_amd64":"https://example.org/app"},"shared_artifacts":[{"name":"mesh"}]}`, valConfigRedundancy1)
+	repo := NewPgxWorkUnitRepository(pool)
+	versions := leaf.NewPgxRepository(pool)
+	pin := func() types.ID {
+		t.Helper()
+		u := mustQueuedWU(t, ctx, repo, id)
+		if _, err := versions.EnsureWorkUnitPin(ctx, u.ID); err != nil {
+			t.Fatal(err)
+		}
+		return u.ID
+	}
+	publish := func(label string, files ...leaf.SharedArtifact) {
+		t.Helper()
+		cfg := leaf.ExecutionConfig{Runtime: "NATIVE", Binaries: map[string]string{"linux_amd64": "https://example.org/app"}, SharedArtifacts: files}
+		v := &leaf.ArtifactVersion{LeafID: id, VersionLabel: label, RuntimeType: "NATIVE", ExecutionConfig: cfg}
+		if err := versions.PublishVersion(ctx, v); err != nil {
+			t.Fatal(err)
+		}
+		if err := versions.SetCurrentVersion(ctx, id, v.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	snapshot := pin()
+	publish("v1", leaf.SharedArtifact{Name: "mesh"})
+	versioned := pin()
+	publish("v2")
+	opts := reserveOpts(createTestVolunteer(t, pool), 0)
+	if hint, err := repo.NeedsSharedArtifactUpdate(ctx, opts); err != nil || !hint {
+		t.Fatalf("both pins need files: update hint = %v, error %v", hint, err)
+	}
+	for _, visibility := range []string{"UNLISTED", "PRIVATE", "PUBLIC"} {
+		if _, err := pool.Exec(ctx, "UPDATE leafs SET visibility=$2 WHERE id=$1", id, visibility); err != nil {
+			t.Fatal(err)
+		}
+		scoped := opts
+		scoped.LeafIDs = []types.ID{id}
+		if hint, err := repo.NeedsSharedArtifactUpdate(ctx, scoped); err != nil || hint != (visibility == "PUBLIC") {
+			t.Fatalf("%s leaf: update hint = %v, error %v", visibility, hint, err)
+		}
+	}
+	blocked := opts
+	blocked.BlockedLeafIDs = []types.ID{id}
+	if hint, err := repo.NeedsSharedArtifactUpdate(ctx, blocked); err != nil || hint {
+		t.Fatalf("blocked leaf: update hint = %v, error %v", hint, err)
+	}
+	plain := pin()
+	publish("v3", leaf.SharedArtifact{Name: "mesh"})
+	if hint, err := repo.NeedsSharedArtifactUpdate(ctx, opts); err != nil || hint {
+		t.Fatalf("ordinary job is eligible: update hint = %v, error %v", hint, err)
+	}
+	rows, err := repo.FindDispatchableBatch(ctx, 10, nil, nil)
+	if err != nil || len(rows) != 3 {
+		t.Fatalf("refill: %d candidates, %v", len(rows), err)
+	}
+	for _, row := range rows {
+		cfg := row.ProgramRequirements
+		if cfg == nil || (len(cfg.SharedArtifacts) > 0) != (row.WorkUnit.ID != plain) {
+			t.Errorf("wrong file requirement for %s: %+v", row.WorkUnit.ID, cfg)
+		}
+	}
+	got, err := repo.FindNextAssignable(ctx, opts)
+	if err != nil || got == nil || got.ID != plain {
+		t.Fatalf("direct selection got %v, %v, want the ordinary pin", got, err)
+	}
+	for _, head := range []types.ID{types.NilID(), types.NewID()} {
+		batch, err := repo.FindAssignableBatch(ctx, opts, 3, nil, head, time.Minute)
+		if err != nil || len(batch) != 1 || batch[0].ID != plain {
+			t.Fatalf("fallback got %v, %v, want only the ordinary pin", batch, err)
+		}
+	}
+	var claims int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM work_units
+		WHERE id IN ($1,$2) AND dispatch_claimed_by IS NOT NULL`, snapshot, versioned).Scan(&claims); err != nil || claims != 0 {
+		t.Fatalf("file-dependent fallback claims = %d, error %v", claims, err)
+	}
+	opts.SupportsSharedArtifacts = true
+	batch, err := repo.FindAssignableBatch(ctx, opts, 3, nil, types.NilID(), time.Minute)
+	if err != nil || len(batch) != 3 {
+		t.Errorf("capable requester: %d assignments, %v", len(batch), err)
+	}
+}
+
 // A unit still needs another copy when its owner publishes a different
 // program. Eligibility must describe the program that copy will run.
 func TestAssignableUsesPinnedDevice(t *testing.T) {

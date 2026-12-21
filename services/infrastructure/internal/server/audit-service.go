@@ -161,7 +161,7 @@ func (s *auditServiceServer) ClaimJob(ctx context.Context, req *lettucev1.ClaimA
 	}
 
 	for i := 0; i < maxAuditClaimAttempts; i++ {
-		auditRow, err := s.auditsRepo.Claim(ctx, runner.ID, hrClass)
+		auditRow, err := s.auditsRepo.Claim(ctx, runner.ID, hrClass, req.GetSupportsSharedArtifacts())
 		if err != nil {
 			s.logger.Error("failed to claim audit job", "method", "ClaimJob", "runner_id", runner.ID, "error", err)
 			return nil, status.Error(codes.Internal, "internal error")

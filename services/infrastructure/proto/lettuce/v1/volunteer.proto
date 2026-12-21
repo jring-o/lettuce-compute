@@ -169,6 +169,9 @@ message RequestWorkUnitRequest {
   // client should re-register to acquire a valid id. Signed under the identity key
   // via the request signature.
   string host_id = 8;
+  // This requester can fetch and verify every file in ExecutionSpec.shared_artifacts
+  // before execution. Omission limits this request to programs without those files.
+  bool supports_shared_artifacts = 9;
 }
 
 message RequestWorkUnitResponse {
@@ -602,6 +605,8 @@ message ClaimAuditJobRequest {
   // Hardware-class inputs (os / cpu_arch / cpu_vendor); the head composes the
   // class string server-side and matches it against each job's requirement.
   HardwareCapabilities hardware = 1;
+  // As in RequestWorkUnitRequest, applied to the audit's execution snapshot.
+  bool supports_shared_artifacts = 2;
 }
 
 message ClaimAuditJobResponse {

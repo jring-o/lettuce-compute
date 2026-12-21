@@ -285,6 +285,11 @@ work files.
   and partial transfers once toward disk usage. Before using a complete
   file, the client checks the digest.
 
+  Older clients can still receive jobs without shared files. To receive
+  jobs that require them, run `lettuce-volunteer update` on each machine.
+  Restart the daemon to begin using the updated client. Desktop users can update the app
+  to get the bundled client.
+
   The daemon stays idle when no enabled leaf has enough disk space.
   It logs one warning with the numbers and an example leaf. With enough
   space for only some leaves, the daemon runs those that fit.

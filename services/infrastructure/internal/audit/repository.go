@@ -61,11 +61,11 @@ type AuditsRepository interface {
 	Enqueuer
 
 	// Claim atomically claims the oldest QUEUED job the runner is eligible for
-	// (required_hr_class NULL or equal to runnerHRClass), respecting
+	// (matching hardware class and shared file support), respecting
 	// MaxConcurrentClaims per runner. The lease is computed in-SQL as
 	// max(unit deadline_seconds, LeaseFloor) from now. Returns (nil, nil) when
 	// nothing is claimable. Attempts is incremented by the claim itself.
-	Claim(ctx context.Context, runnerID types.ID, runnerHRClass string) (*Audit, error)
+	Claim(ctx context.Context, runnerID types.ID, runnerHRClass string, supportsSharedArtifacts bool) (*Audit, error)
 
 	// GetByID loads one audit row (RunnerOutput excluded — verdict rows can be large).
 	GetByID(ctx context.Context, id types.ID) (*Audit, error)

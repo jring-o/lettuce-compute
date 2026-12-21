@@ -1048,12 +1048,20 @@ const programRequirementsSQL = `CASE WHEN wu.pinned_execution_config IS NULL AND
 	             WHERE value <> ''),
 	'gpu_required', config->'gpu_required',
 	'gpu_type', config->'gpu_type',
+	-- Keep only presence, never the files' URLs, names, or checksums.
+	'shared_artifacts', CASE WHEN config->'shared_artifacts'->0 IS NOT NULL THEN '[{}]'::jsonb END,
 	'rsc_fpops_est', config->'rsc_fpops_est')
 	FROM (SELECT ` + effectiveProgramSQL + ` AS config OFFSET 0) program) END`
 
 func assignableSelectSQLWithOrder(selectList, extraWhere, limit, shuffleParam string) string {
+	return "SELECT " + selectList + assignableFromSQL() + extraWhere + `
+		ORDER BY ` + dispatchOrderBySQL("wu", shuffleParam) + `
+		LIMIT ` + limit + `
+		FOR UPDATE OF wu SKIP LOCKED`
+}
+
+func assignableFromSQL() string {
 	return `
-		SELECT ` + selectList + `
 		FROM work_units wu
 		JOIN leafs l ON wu.leaf_id = l.id
 		` + programJoinSQL + `
@@ -1106,6 +1114,7 @@ func assignableSelectSQLWithOrder(selectList, extraWhere, limit, shuffleParam st
 		           THEN $20::int ELSE $4::int END
 		  AND COALESCE((l.resource_requirements->>'min_disk_mb')::bigint, 0) <= $5
 		  AND (program.config->>'runtime') = ANY($8::text[])
+		  AND ($22::boolean OR program.config->'shared_artifacts'->0 IS NULL)
 		  AND (program.config->>'runtime' <> 'NATIVE'
 		       OR ($21::text <> '' AND program.config->'binaries'->>$21::text <> ''))
 		  -- Zip the four dimensions by device/runtime offer. The cache
@@ -1261,13 +1270,36 @@ func assignableSelectSQLWithOrder(selectList, extraWhere, limit, shuffleParam st
 		    OR (COALESCE((program.config->>'rsc_fpops_est')::float8, 0)
 		        / NULLIF($15::float8, 0)) <= wu.deadline_seconds
 		  )
-		  ` + extraWhere + `
-		ORDER BY ` + dispatchOrderBySQL("wu", shuffleParam) + `
-		LIMIT ` + limit + `
-		FOR UPDATE OF wu SKIP LOCKED`
+		  `
 }
 
-// assignableArgs returns the $1-$21 parameters of assignableSelectSQL for one request.
+// NeedsSharedArtifactUpdate checks an empty reply without locking or claiming
+// any work. Older clients stop polling the whole head on an update error,
+// even when they asked for just one leaf. Keep them polling while any public
+// leaf has ordinary work they could take. Never diagnose a hidden leaf.
+func (r *PgxWorkUnitRepository) NeedsSharedArtifactUpdate(ctx context.Context, opts AssignmentOptions) (bool, error) {
+	if opts.SupportsSharedArtifacts {
+		return false, nil
+	}
+	probe := opts
+	probe.SupportsSharedArtifacts = true
+	var needsFiles bool
+	err := r.db.QueryRow(ctx, `SELECT NOT EXISTS (
+		    SELECT 1 FROM unnest($1::uuid[]) AS requested(id)
+		    WHERE NOT EXISTS (SELECT 1 FROM leafs WHERE id=requested.id AND visibility='PUBLIC')
+		) AND EXISTS (SELECT 1 `+assignableFromSQL()+`
+		    AND l.visibility = 'PUBLIC' AND program.config->'shared_artifacts'->0 IS NOT NULL)`,
+		r.assignableArgs(probe)...).Scan(&needsFiles)
+	if err != nil || !needsFiles {
+		return false, err
+	}
+	opts.LeafIDs = nil
+	var ordinary bool
+	err = r.db.QueryRow(ctx, "SELECT EXISTS (SELECT 1 "+assignableFromSQL()+")", r.assignableArgs(opts)...).Scan(&ordinary)
+	return !ordinary, err
+}
+
+// assignableArgs returns the $1-$22 parameters of assignableSelectSQL for one request.
 func (r *PgxWorkUnitRepository) assignableArgs(opts AssignmentOptions) []any {
 	var runtimes, vendors, capabilities []string
 	var budgets []int
@@ -1303,6 +1335,7 @@ func (r *PgxWorkUnitRepository) assignableArgs(opts AssignmentOptions) []any {
 		opts.HostMaxCPUCores,
 		opts.HostMaxMemoryMB,
 		opts.NativePlatform,
+		opts.SupportsSharedArtifacts,
 	}
 }
 
@@ -1330,10 +1363,10 @@ func (r *PgxWorkUnitRepository) FindAssignableBatch(ctx context.Context, opts As
 	if limit <= 0 {
 		return nil, nil
 	}
-	// $22 is the batch limit, $23 the ids to skip.
+	// $23 is the batch limit, $24 the ids to skip.
 	args := append(r.assignableArgs(opts), limit, excludeIDs)
-	extraWhere := `AND (array_length($23::uuid[], 1) IS NULL OR NOT (wu.id = ANY($23::uuid[])))`
-	limitSQL := `LEAST($22::int, CASE WHEN $12::int <= 0 THEN $22::int ELSE GREATEST(0, $12::int - (
+	extraWhere := `AND (array_length($24::uuid[], 1) IS NULL OR NOT (wu.id = ANY($24::uuid[])))`
+	limitSQL := `LEAST($23::int, CASE WHEN $12::int <= 0 THEN $23::int ELSE GREATEST(0, $12::int - (
 			SELECT COUNT(*) FROM work_unit_assignment_history cap_h
 			WHERE COALESCE(cap_h.host_id, cap_h.volunteer_id) = COALESCE($14::uuid, $9)
 			  AND cap_h.outcome IS NULL))::int END)`
@@ -1368,7 +1401,7 @@ func (r *PgxWorkUnitRepository) FindAssignableBatch(ctx context.Context, opts As
 	if leaseSecs <= 0 {
 		leaseSecs = float64(defaultClaimLeaseSeconds)
 	}
-	// $24 is this head, $25 the claim lease in seconds.
+	// $25 is this head, $26 the claim lease in seconds.
 	args = append(args, headID, leaseSecs)
 	shuffleParam := ""
 	if r.dispatchShuffleSeed != "" {
@@ -1380,13 +1413,13 @@ func (r *PgxWorkUnitRepository) FindAssignableBatch(ctx context.Context, opts As
 		  -- expired claim, or THIS head's own claim is claimable.
 		  AND (wu.dispatch_claimed_by IS NULL
 		       OR wu.dispatch_claim_expires_at < NOW()
-		       OR wu.dispatch_claimed_by = $24)`
+		       OR wu.dispatch_claimed_by = $25)`
 	query := `
 		WITH picked AS (` + assignableSelectSQLWithOrder("wu.id", extraWhere, limitSQL, shuffleParam) + `
 		), claimed AS (
 			UPDATE work_units wu SET
-				dispatch_claimed_by = $24,
-				dispatch_claim_expires_at = NOW() + make_interval(secs => $25)
+				dispatch_claimed_by = $25,
+				dispatch_claim_expires_at = NOW() + make_interval(secs => $26)
 			FROM picked
 			WHERE wu.id = picked.id
 			RETURNING ` + prefixedWorkUnitColumns + `

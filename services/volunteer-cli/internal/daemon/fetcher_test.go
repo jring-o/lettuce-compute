@@ -822,6 +822,9 @@ func TestFetcher_RequestsMaxAssignments(t *testing.T) {
 			if gotMax < 0 {
 				gotMax = req.MaxAssignments
 			}
+			if !req.GetSupportsSharedArtifacts() {
+				t.Error("work request omitted shared file support")
+			}
 			return &lettucev1.RequestWorkUnitResponse{Assignments: nil, RetryAfterSeconds: 600}, nil
 		},
 	}

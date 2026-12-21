@@ -12,23 +12,56 @@ import (
 
 type switchedProgram struct {
 	leaf.ArtifactVersionRepository
+	files            bool
 	cache            *dispatchCache
 	pendingDuringPin int
 }
 
 func (s *switchedProgram) PreviewWorkUnitPins(_ context.Context, ids []types.ID) (map[types.ID]leaf.WorkUnitPin, error) {
 	s.pendingDuringPin = s.cache.pendingWriteCount() + s.cache.pendingSpotCheckCount()
+	if s.files {
+		return map[types.ID]leaf.WorkUnitPin{ids[0]: {Config: &leaf.ExecutionConfig{
+			Runtime: "NATIVE", Binaries: map[string]string{"linux_amd64": "https://example.org/app"},
+			SharedArtifacts: []leaf.SharedArtifact{{Name: "mesh"}},
+		}}}, nil
+	}
 	return map[types.ID]leaf.WorkUnitPin{ids[0]: {Config: &leaf.ExecutionConfig{Runtime: "NATIVE", Binaries: map[string]string{"linux_amd64": "https://example.org/app"}, GPURequired: true, GPUType: "NVIDIA"}}}, nil
 }
 
+func TestPinnedSharedArtifactsCheckedBeforeReservation(t *testing.T) {
+	testIncompatibleProgramBeforeReservation(t, true)
+}
+
+func TestSharedArtifactRequirementFollowsStagedCopy(t *testing.T) {
+	repo, leaves := &fakeWURepo{}, &fakeLeafRepo{}
+	c := newTestCache(repo, leaves, &fakeAssignRepo{})
+	id, unit, vol := types.NewID(), types.NewID(), types.NewID()
+	c.warm(nativeLeaf(id, 2, false, 0), leaves)
+	c.stageUnit(unit, id, 2, 0)
+	c.deps.artifactVersionRepo = &switchedProgram{cache: c, files: true}
+	opts := pinnedOpts(vol, id, nil)
+	opts.SupportsSharedArtifacts = true
+	if got, _ := c.HandOut(vol, opts, 1); len(got) != 1 || len(got[0].execConfig.SharedArtifacts) != 1 {
+		t.Fatal("capable client did not get the file-dependent assignment")
+	}
+	other := types.NewID()
+	if why := candidateRefusal(c, other, pinnedOpts(other, id, nil), unit); why != rejectSharedArtifacts.String() {
+		t.Fatalf("second copy lost the pinned file requirement: %q", why)
+	}
+}
+
 func TestPinnedDeviceCheckedBeforeReservation(t *testing.T) {
+	testIncompatibleProgramBeforeReservation(t, false)
+}
+
+func testIncompatibleProgramBeforeReservation(t *testing.T, files bool) {
 	for _, mode := range []string{"staged", "grouped", "spot-check", "fallback"} {
 		t.Run(mode, func(t *testing.T) {
 			repo, leaves := &fakeWURepo{}, &fakeLeafRepo{}
 			c := newTestCache(repo, leaves, &fakeAssignRepo{})
 			id, vol := types.NewID(), types.NewID()
 			c.warm(nativeLeaf(id, 1, mode == "spot-check", 100), leaves)
-			pin := &switchedProgram{cache: c}
+			pin := &switchedProgram{cache: c, files: files}
 			c.deps.artifactVersionRepo = pin
 			opts := pinnedOpts(vol, id, nil)
 			var got []handOutResult

@@ -265,6 +265,32 @@ func strptr(s string) *string { return &s }
 
 // --- Claim ------------------------------------------------------------------------------
 
+func TestAuditClaimSharedArtifacts(t *testing.T) {
+	pool, cleanup := setupTestDB(t)
+	defer cleanup()
+	ctx := t.Context()
+	repo := NewPgxAuditsRepository(pool)
+	runner := registerTestRunner(t, pool, "audit-files")
+	files := enqueueTestAudit(t, repo, newAuditFixture(t, pool, 1200, nil), nil, nil)
+	if _, err := pool.Exec(ctx, `UPDATE result_audits SET execution_snapshot =
+		execution_snapshot || '{"shared_artifacts":[{"name":"mesh"}]}'::jsonb WHERE id=$1`, files.ID); err != nil {
+		t.Fatal(err)
+	}
+	plain := enqueueTestAudit(t, repo, newAuditFixture(t, pool, 1200, nil), nil, nil)
+	got, err := repo.Claim(ctx, runner, "class", false)
+	if err != nil || got == nil || got.ID != plain.ID {
+		t.Fatalf("without file support: got %v, %v, want only the ordinary audit", got, err)
+	}
+	left, err := repo.GetByID(ctx, files.ID)
+	if err != nil || left == nil || left.Status != StatusQueued || left.Attempts != 0 || left.ClaimedBy != nil {
+		t.Fatalf("skipped audit should have no claim or attempt: %v, %v", left, err)
+	}
+	got, err = repo.Claim(ctx, runner, "class", true)
+	if err != nil || got == nil || got.ID != files.ID || len(got.ExecutionSnapshot.SharedArtifacts) != 1 {
+		t.Fatalf("capable runner: got %v, %v, want the file-dependent audit", got, err)
+	}
+}
+
 func TestAuditClaimHappyPath(t *testing.T) {
 	pool, cleanup := setupTestDB(t)
 	defer cleanup()
@@ -275,7 +301,7 @@ func TestAuditClaimHappyPath(t *testing.T) {
 	enqueueTestAudit(t, repo, f, nil, nil)
 	runnerID := registerTestRunner(t, pool, "runner-1")
 
-	claimed, err := repo.Claim(ctx, runnerID, "GenuineIntel/linux/amd64")
+	claimed, err := repo.Claim(ctx, runnerID, "GenuineIntel/linux/amd64", false)
 	if err != nil {
 		t.Fatalf("claim: %v", err)
 	}
@@ -296,7 +322,7 @@ func TestAuditClaimHappyPath(t *testing.T) {
 	}
 
 	// A second claim finds nothing (the only job is now CLAIMED).
-	again, err := repo.Claim(ctx, runnerID, "GenuineIntel/linux/amd64")
+	again, err := repo.Claim(ctx, runnerID, "GenuineIntel/linux/amd64", false)
 	if err != nil {
 		t.Fatalf("second claim: %v", err)
 	}
@@ -315,7 +341,7 @@ func TestAuditClaimLease(t *testing.T) {
 	// deadline 1200s > floor: lease = 1200s.
 	fBig := newAuditFixture(t, pool, 1200, nil)
 	enqueueTestAudit(t, repo, fBig, nil, nil)
-	big, err := repo.Claim(ctx, runnerID, "any")
+	big, err := repo.Claim(ctx, runnerID, "any", false)
 	if err != nil || big == nil {
 		t.Fatalf("claim big: %v (nil=%v)", err, big == nil)
 	}
@@ -326,7 +352,7 @@ func TestAuditClaimLease(t *testing.T) {
 	// deadline 60s < floor: lease = LeaseFloor (600s).
 	fSmall := newAuditFixture(t, pool, 60, nil)
 	enqueueTestAudit(t, repo, fSmall, nil, nil)
-	small, err := repo.Claim(ctx, runnerID, "any")
+	small, err := repo.Claim(ctx, runnerID, "any", false)
 	if err != nil || small == nil {
 		t.Fatalf("claim small: %v (nil=%v)", err, small == nil)
 	}
@@ -347,7 +373,7 @@ func TestAuditClaimHRClassFilter(t *testing.T) {
 	runnerID := registerTestRunner(t, pool, "runner-hr")
 
 	// A runner of the wrong class cannot claim the pinned job.
-	wrong, err := repo.Claim(ctx, runnerID, "AuthenticAMD/linux/amd64")
+	wrong, err := repo.Claim(ctx, runnerID, "AuthenticAMD/linux/amd64", false)
 	if err != nil {
 		t.Fatalf("claim wrong class: %v", err)
 	}
@@ -356,7 +382,7 @@ func TestAuditClaimHRClassFilter(t *testing.T) {
 	}
 
 	// The matching class claims it.
-	right, err := repo.Claim(ctx, runnerID, pinned)
+	right, err := repo.Claim(ctx, runnerID, pinned, false)
 	if err != nil {
 		t.Fatalf("claim matching class: %v", err)
 	}
@@ -367,7 +393,7 @@ func TestAuditClaimHRClassFilter(t *testing.T) {
 	// A NULL-pin job is claimable by any class.
 	f2 := newAuditFixture(t, pool, 600, nil)
 	enqueueTestAudit(t, repo, f2, nil, nil)
-	any, err := repo.Claim(ctx, runnerID, "Whatever/plan9/sparc")
+	any, err := repo.Claim(ctx, runnerID, "Whatever/plan9/sparc", false)
 	if err != nil || any == nil {
 		t.Fatalf("claim null-pin job: %v (nil=%v)", err, any == nil)
 	}
@@ -387,7 +413,7 @@ func TestAuditClaimPerRunnerCap(t *testing.T) {
 	}
 
 	for i := 0; i < MaxConcurrentClaims; i++ {
-		got, err := repo.Claim(ctx, runnerID, "any")
+		got, err := repo.Claim(ctx, runnerID, "any", false)
 		if err != nil {
 			t.Fatalf("claim %d: %v", i, err)
 		}
@@ -396,7 +422,7 @@ func TestAuditClaimPerRunnerCap(t *testing.T) {
 		}
 	}
 	// The (cap+1)th concurrent claim is refused even though a QUEUED job remains.
-	over, err := repo.Claim(ctx, runnerID, "any")
+	over, err := repo.Claim(ctx, runnerID, "any", false)
 	if err != nil {
 		t.Fatalf("over-cap claim: %v", err)
 	}
@@ -428,7 +454,7 @@ func TestAuditClaimConcurrentDistinct(t *testing.T) {
 		go func(i int) {
 			defer wg.Done()
 			<-start
-			got[i], errs[i] = repo.Claim(ctx, runners[i], "any")
+			got[i], errs[i] = repo.Claim(ctx, runners[i], "any", false)
 		}(i)
 	}
 	close(start)
@@ -459,7 +485,7 @@ func TestAuditCompleteVerdictGuards(t *testing.T) {
 	runnerID := registerTestRunner(t, pool, "claimant")
 	other := registerTestRunner(t, pool, "impostor")
 
-	claimed, err := repo.Claim(ctx, runnerID, "any")
+	claimed, err := repo.Claim(ctx, runnerID, "any", false)
 	if err != nil || claimed == nil {
 		t.Fatalf("claim: %v (nil=%v)", err, claimed == nil)
 	}
@@ -503,7 +529,7 @@ func TestAuditReleaseFailureRequeueThenExpire(t *testing.T) {
 	// Consume the attempt budget: each claim increments attempts; a failure below the budget
 	// requeues, and the last failure (attempts == MaxAttempts) expires.
 	for i := 1; i <= MaxAttempts; i++ {
-		claimed, err := repo.Claim(ctx, runnerID, "any")
+		claimed, err := repo.Claim(ctx, runnerID, "any", false)
 		if err != nil || claimed == nil {
 			t.Fatalf("claim %d: %v (nil=%v)", i, err, claimed == nil)
 		}
@@ -555,10 +581,10 @@ func TestAuditSweepLapsedLeases(t *testing.T) {
 
 	requeueTarget := enqueueTestAudit(t, repo, newAuditFixture(t, pool, 600, nil), nil, nil)
 	expireTarget := enqueueTestAudit(t, repo, newAuditFixture(t, pool, 600, nil), nil, nil)
-	if _, err := repo.Claim(ctx, runnerID, "any"); err != nil {
+	if _, err := repo.Claim(ctx, runnerID, "any", false); err != nil {
 		t.Fatalf("claim 1: %v", err)
 	}
-	if _, err := repo.Claim(ctx, runnerID, "any"); err != nil {
+	if _, err := repo.Claim(ctx, runnerID, "any", false); err != nil {
 		t.Fatalf("claim 2: %v", err)
 	}
 
@@ -769,7 +795,7 @@ func TestAuditGCPinPruneAndDelete(t *testing.T) {
 
 	// Complete the audit â†’ no longer OPEN â†’ v-old becomes prunable.
 	runnerID := registerTestRunner(t, pool, "gc-runner")
-	if _, err := auditRepo.Claim(ctx, runnerID, "any"); err != nil {
+	if _, err := auditRepo.Claim(ctx, runnerID, "any", false); err != nil {
 		t.Fatalf("claim for GC: %v", err)
 	}
 	if err := auditRepo.CompleteVerdict(ctx, a.ID, runnerID, VerdictMatch, "", []byte("o"), "cs", false); err != nil {
@@ -818,7 +844,7 @@ func absDur(d time.Duration) time.Duration {
 func completeAudit(t *testing.T, repo *PgxAuditsRepository, a *Audit, runnerID types.ID, runnerClass string, verdict Verdict, eligible bool) *Audit {
 	t.Helper()
 	ctx := context.Background()
-	claimed, err := repo.Claim(ctx, runnerID, runnerClass)
+	claimed, err := repo.Claim(ctx, runnerID, runnerClass, false)
 	if err != nil || claimed == nil {
 		t.Fatalf("claim for completion: %v (nil=%v)", err, claimed == nil)
 	}
@@ -877,7 +903,7 @@ func TestClaimStampsHRClass(t *testing.T) {
 	runner := registerTestRunner(t, pool, "class-runner")
 
 	const class = "GenuineIntel/linux/amd64"
-	claimed, err := repo.Claim(ctx, runner, class)
+	claimed, err := repo.Claim(ctx, runner, class, false)
 	if err != nil || claimed == nil {
 		t.Fatalf("claim: %v (nil=%v)", err, claimed == nil)
 	}
@@ -945,15 +971,15 @@ func TestConfirmationClaimExclusionsUnpinned(t *testing.T) {
 	runnerOther := registerTestRunner(t, pool, "other-runner")
 
 	// (a) The root's own runner cannot claim its confirmation (class differs, isolating (a)).
-	if got, err := repo.Claim(ctx, runnerRoot, "classY"); err != nil || got != nil {
+	if got, err := repo.Claim(ctx, runnerRoot, "classY", false); err != nil || got != nil {
 		t.Fatalf("root runner claimed its own confirmation (%v, err=%v); want refused", got, err)
 	}
 	// (c) A same-class runner cannot claim an unpinned unit's confirmation.
-	if got, err := repo.Claim(ctx, runnerOther, "classX"); err != nil || got != nil {
+	if got, err := repo.Claim(ctx, runnerOther, "classX", false); err != nil || got != nil {
 		t.Fatalf("same-class runner claimed unpinned confirmation (%v, err=%v); want refused", got, err)
 	}
 	// A class-diverse, non-parent runner CAN claim it.
-	got, err := repo.Claim(ctx, runnerOther, "classY")
+	got, err := repo.Claim(ctx, runnerOther, "classY", false)
 	if err != nil || got == nil {
 		t.Fatalf("class-diverse runner claim: %v (nil=%v); want the confirmation", err, got == nil)
 	}
@@ -980,11 +1006,11 @@ func TestConfirmationClaimPinnedAllowsSameClass(t *testing.T) {
 	runnerOther := registerTestRunner(t, pool, "pinned-other")
 
 	// (a) still refuses the parent runner even at the matching class.
-	if got, err := repo.Claim(ctx, runnerRoot, pin); err != nil || got != nil {
+	if got, err := repo.Claim(ctx, runnerRoot, pin, false); err != nil || got != nil {
 		t.Fatalf("parent runner claimed pinned confirmation (%v, err=%v); want refused", got, err)
 	}
 	// A different runner of the same pinned class claims it ((c) does not apply to pinned units).
-	got, err := repo.Claim(ctx, runnerOther, pin)
+	got, err := repo.Claim(ctx, runnerOther, pin, false)
 	if err != nil || got == nil {
 		t.Fatalf("same-class different runner on a pinned unit: %v (nil=%v); want the confirmation", err, got == nil)
 	}
@@ -1008,7 +1034,7 @@ func TestConfirmationClaimExcludesPriorInconclusiveToucher(t *testing.T) {
 		t.Fatalf("enqueue conf1: %v", err)
 	}
 	runnerA := registerTestRunner(t, pool, "m2-a")
-	got, err := repo.Claim(ctx, runnerA, "classY")
+	got, err := repo.Claim(ctx, runnerA, "classY", false)
 	if err != nil || got == nil || got.ID != conf1.ID {
 		t.Fatalf("runnerA claim conf1: %v (nil=%v)", err, got == nil)
 	}
@@ -1022,11 +1048,11 @@ func TestConfirmationClaimExcludesPriorInconclusiveToucher(t *testing.T) {
 	if err != nil {
 		t.Fatalf("enqueue conf2: %v", err)
 	}
-	if refused, err := repo.Claim(ctx, runnerA, "classY"); err != nil || refused != nil {
+	if refused, err := repo.Claim(ctx, runnerA, "classY", false); err != nil || refused != nil {
 		t.Fatalf("prior-INCONCLUSIVE runnerA claimed the re-enqueue (%v, err=%v); want refused", refused, err)
 	}
 	runnerB := registerTestRunner(t, pool, "m2-b")
-	fresh, err := repo.Claim(ctx, runnerB, "classY")
+	fresh, err := repo.Claim(ctx, runnerB, "classY", false)
 	if err != nil || fresh == nil || fresh.ID != conf2.ID {
 		t.Fatalf("fresh runnerB claim conf2: %v (nil=%v)", err, fresh == nil)
 	}
@@ -1096,7 +1122,7 @@ func TestListActionableRootsPredicate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("enqueue confirmation: %v", err)
 	}
-	claimedConf, err := repo.Claim(ctx, runnerConf, "classY")
+	claimedConf, err := repo.Claim(ctx, runnerConf, "classY", false)
 	if err != nil || claimedConf == nil || claimedConf.ID != conf.ID {
 		t.Fatalf("claim confirmation: %v (nil=%v)", err, claimedConf == nil)
 	}

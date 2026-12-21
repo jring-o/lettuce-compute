@@ -22,6 +22,7 @@ func quietLogger() *slog.Logger { return slog.New(slog.DiscardHandler) }
 // per-call response/error slices (index by call count; past the end it returns a
 // benign default). It records requests and call counts for assertions.
 type fakeAuditClient struct {
+	lastClaim  *lettucev1.ClaimAuditJobRequest
 	claimResps []*lettucev1.ClaimAuditJobResponse
 	claimErrs  []error
 	claimCalls int
@@ -31,7 +32,8 @@ type fakeAuditClient struct {
 	submitCalls int
 }
 
-func (f *fakeAuditClient) ClaimAuditJob(_ context.Context, _ *lettucev1.ClaimAuditJobRequest) (*lettucev1.ClaimAuditJobResponse, error) {
+func (f *fakeAuditClient) ClaimAuditJob(_ context.Context, req *lettucev1.ClaimAuditJobRequest) (*lettucev1.ClaimAuditJobResponse, error) {
+	f.lastClaim = req
 	i := f.claimCalls
 	f.claimCalls++
 	if i < len(f.claimErrs) && f.claimErrs[i] != nil {
@@ -197,6 +199,9 @@ func TestAuditRunnerOnceEmptyQueueExits(t *testing.T) {
 	}
 	if f.claimCalls != 1 {
 		t.Errorf("claim called %d times, want 1", f.claimCalls)
+	}
+	if !f.lastClaim.GetSupportsSharedArtifacts() {
+		t.Error("audit claim omitted shared file support")
 	}
 }
 

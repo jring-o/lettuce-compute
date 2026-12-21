@@ -1294,9 +1294,13 @@ func (c *dispatchCache) handOut(ctx context.Context, volunteerID types.ID, opts 
 		r.leaf = lf
 		// A leaf can publish its first version between copies. Resolve even
 		// unversioned work from the pin, outside the cache lock.
-		if r.execConfig == nil && (c.deps.artifactVersionRepo != nil || lf.CurrentArtifactVersionID != nil) {
-			r.execConfig, r.pendingPin = c.previewProgram(ctx, r.unit.ID, previews[r.unit.ID])
-			if !pinnedProgramFits(lf, r.execConfig, opts, r.unit.DeadlineSeconds) {
+		if r.execConfig == nil {
+			program := &lf.ExecutionConfig
+			if c.deps.artifactVersionRepo != nil || lf.CurrentArtifactVersionID != nil {
+				r.execConfig, r.pendingPin = c.previewProgram(ctx, r.unit.ID, previews[r.unit.ID])
+				program = r.execConfig
+			}
+			if !pinnedProgramFits(lf, program, opts, r.unit.DeadlineSeconds) {
 				// The leaf may have changed between staging and first dispatch.
 				// This volunteer cannot run the selected program.
 				c.releaseInMem(r.unit.ID, volunteerID)
@@ -1324,6 +1328,10 @@ func (c *dispatchCache) handOut(ctx context.Context, volunteerID types.ID, opts 
 			*r.followUp = leaf.ExecutionConfig{
 				Runtime: p.Runtime, Binaries: p.Binaries, GPURequired: p.GPURequired, GPUType: p.GPUType,
 				MaxMemoryMB: p.MaxMemoryMB, RscFpopsEst: p.RscFpopsEst,
+			}
+			// Like the SQL refill, retain only the file requirement here.
+			if len(p.SharedArtifacts) != 0 {
+				r.followUp.SharedArtifacts = []leaf.SharedArtifact{{}}
 			}
 			c.mu.Unlock()
 		}
@@ -1469,7 +1477,10 @@ func (c *dispatchCache) handOut(ctx context.Context, volunteerID types.ID, opts 
 		}
 		c.logger.Warn(msg, attrs...)
 	}
-	return final, drained, handOutReply{noWorkReply: noWork, inflightCap: opts.MaxInflightPerVolunteer, inflightHeld: held}
+	return final, drained, handOutReply{
+		noWorkReply: noWork, inflightCap: opts.MaxInflightPerVolunteer, inflightHeld: held,
+		missingSharedArtifacts: noWorkScope != noWorkScopeNone && rejects[rejectSharedArtifacts] > 0,
+	}
 }
 
 // enqueueCheckedCopy publishes the write only after the program has been
@@ -1540,6 +1551,7 @@ const (
 	rejectLeafNotPublic                          // non-PUBLIC leaf, requester did not pin it by id (PB-38)
 	rejectLeafSnapshotStale                      // leaf snapshot over-TTL/invalidated; not trusted as PUBLIC for an un-pinned requester (PB-38b)
 	rejectCapabilityMismatch                     // volunteer capabilities do not fit the leaf
+	rejectSharedArtifacts                        // this request lacks shared file support
 	rejectInfeasibleDeadline                     // host too slow to finish this unit before its deadline
 	rejectTrustReserved                          // untrusted requester; unit's last slots reserved for trusted subjects
 	rejectStandingBenched                        // requester's account is BENCHED (no dispatch until the bench lapses)
@@ -1579,6 +1591,8 @@ func (r rejectReason) String() string {
 		return "leaf_snapshot_stale"
 	case rejectCapabilityMismatch:
 		return "capability_mismatch"
+	case rejectSharedArtifacts:
+		return "shared_artifacts"
 	case rejectInfeasibleDeadline:
 		return "infeasible_deadline"
 	case rejectTrustReserved:
@@ -1826,8 +1840,8 @@ func (c *dispatchCache) eligibleLocked(volunteerID, hostKey types.ID, opts worku
 	if program == nil || program.Runtime == "" {
 		program = &lf.ExecutionConfig
 	}
-	if !programMatchesCapabilities(lf.ResourceRequirements, program, opts) {
-		return false, rejectCapabilityMismatch
+	if why := programMismatch(lf.ResourceRequirements, program, opts); why != rejectNone {
+		return false, why
 	}
 	// Feasibility-at-dispatch: don't hand this host a unit its measured benchmark says
 	// it can't finish before the deadline — the head re-offers it to a faster volunteer
@@ -4107,17 +4121,27 @@ func (c *dispatchCache) pruneStarveLog() {
 // in memory, ported verbatim from FindNextAssignable's SQL predicates (cpu cores,
 // max_memory_mb budget, disk, GPU required/vram/vendor/compute-capability, runtime).
 func leafMatchesCapabilities(lf *leaf.Leaf, opts workunit.AssignmentOptions) bool {
-	return programMatchesCapabilities(lf.ResourceRequirements, &lf.ExecutionConfig, opts)
+	return programMismatch(lf.ResourceRequirements, &lf.ExecutionConfig, opts) == rejectNone
 }
 
 // The final check uses the same immutable program and leaf requirements
 // as buildWorkUnitAssignment, including the runtime supported by each GPU.
 func pinnedProgramFits(lf *leaf.Leaf, ec *leaf.ExecutionConfig, opts workunit.AssignmentOptions, deadline int) bool {
-	return ec != nil && programMatchesCapabilities(lf.ResourceRequirements, ec, opts) &&
+	return ec != nil && programMismatch(lf.ResourceRequirements, ec, opts) == rejectNone &&
 		workunit.FeasibleByDeadline(ec.RscFpopsEst, opts.BenchmarkFPOPS, deadline)
 }
 
-func programMatchesCapabilities(rr leaf.ResourceRequirements, ec *leaf.ExecutionConfig, opts workunit.AssignmentOptions) bool {
+func programMismatch(rr leaf.ResourceRequirements, ec *leaf.ExecutionConfig, opts workunit.AssignmentOptions) rejectReason {
+	if !programMatchesResources(rr, ec, opts) {
+		return rejectCapabilityMismatch
+	}
+	if len(ec.SharedArtifacts) > 0 && !opts.SupportsSharedArtifacts {
+		return rejectSharedArtifacts
+	}
+	return rejectNone
+}
+
+func programMatchesResources(rr leaf.ResourceRequirements, ec *leaf.ExecutionConfig, opts workunit.AssignmentOptions) bool {
 	runtime := ec.Runtime
 	if runtime == "" {
 		runtime = leaf.RuntimeNative

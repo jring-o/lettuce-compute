@@ -19,6 +19,7 @@ type GPUOffer struct {
 
 // AssignmentOptions configures the work unit assignment query.
 type AssignmentOptions struct {
+	SupportsSharedArtifacts bool   // reported by this requester, never inherited from another host
 	NativePlatform          string // GOOS_GOARCH key required for a native executable
 	VolunteerID             types.ID
 	LeafIDs                 []types.ID // empty = any matching leaf
