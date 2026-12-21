@@ -116,17 +116,36 @@ type LeafCPUStatus struct {
 	// RunsAtOnce is the most of the leaf's tasks that run together here
 	// (leafSlotsFor) — also how many tasks' worth of it the work buffer holds.
 	RunsAtOnce int
+	// UncappedRunsAtOnce keeps machine-wide limits but removes this leaf's
+	// own cap. RunsAtOnceLimit names the limit behind the current count.
+	UncappedRunsAtOnce int
+	RunsAtOnceLimit    string
 }
 
 // LeafCPUStatus reports the leaf's CPU arrangement on this machine.
 func (d *Daemon) LeafCPUStatus(leaf CachedLeafInfo) LeafCPUStatus {
 	o := d.leafOverride(leaf.ID)
 	minCores, maxCores := d.unitCoreRange(leafShapeUnit(leaf))
+	// maxSlots already factors in the saved leaf cap. Using that count for
+	// the picker would prevent raising it on a machine with just one leaf.
+	budget, limit := d.leafBudgetAtOnce(leaf)
+	uncapped := d.withinSlotLimits(budget)
+	runs := d.leafSlotsFor(leaf)
+	switch {
+	case runs == o.maxRunning:
+		limit = "leaf cap"
+	case runs < budget && runs == d.maxRunningTasks():
+		limit = "running task limit"
+	case runs < budget:
+		limit = "slot count"
+	}
 	return LeafCPUStatus{
 		CoresOverride:      o.cores,
 		MaxRunningOverride: o.maxRunning,
 		TaskCoresMin:       minCores,
 		TaskCoresMax:       maxCores,
-		RunsAtOnce:         d.leafSlotsFor(leaf),
+		RunsAtOnce:         runs,
+		UncappedRunsAtOnce: uncapped,
+		RunsAtOnceLimit:    limit,
 	}
 }

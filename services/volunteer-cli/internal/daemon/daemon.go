@@ -2002,30 +2002,44 @@ func (d *Daemon) runnableAtOnce() int {
 // override) and booked memory, and no more than the volunteer's max_running
 // for the leaf (at least one).
 func (d *Daemon) leafRunnableAtOnce(leaf CachedLeafInfo) int {
-	cores, memMB := d.HostCPUBudgetCores(), d.HostMemoryBudgetMB()
+	n, _ := d.leafBudgetAtOnce(leaf)
+	if limit := d.leafMaxRunning(leaf.ID); limit > 0 && limit < n {
+		return limit
+	}
+	return n
+}
+
+// leafBudgetAtOnce is the scheduler's per-leaf capacity before applying any
+// running-task caps. Keep its explanation alongside the arithmetic so clients
+// never have to reproduce the VM and memory booking rules.
+func (d *Daemon) leafBudgetAtOnce(leaf CachedLeafInfo) (int, string) {
+	hostCores, hostMem := d.HostCPUBudgetCores(), d.HostMemoryBudgetMB()
+	cores, memMB := hostCores, hostMem
 	if requiredRuntimeForLeaf(leaf) == runtime.RuntimeContainer {
 		cores, memMB = d.ContainerCPUBudgetCores(), d.ContainerMemoryBudgetMB()
 	}
 	n := math.MaxInt32
+	limit := "CPU budget"
 	if cores > 0 {
 		minCores, _ := d.effectiveCoreRange(leaf)
 		if minCores > cores {
 			minCores = cores
 		}
 		n = cores / minCores
+		if cores < hostCores {
+			limit = "container VM CPU budget"
+		}
 	}
 	if memMB > 0 && leaf.ExecutionSpec != nil {
 		if booked := runtime.BookedMemMB(int(leaf.ExecutionSpec.MaxMemoryMB), memMB); booked > 0 && memMB/booked < n {
 			n = memMB / booked
+			limit = "memory budget"
+			if memMB < hostMem {
+				limit = "container VM memory budget"
+			}
 		}
 	}
-	if limit := d.leafMaxRunning(leaf.ID); limit > 0 && limit < n {
-		n = limit
-	}
-	if n < 1 {
-		n = 1
-	}
-	return n
+	return max(1, n), limit
 }
 
 // runnableTogether is how many units of the enabled leafs the budgets run at

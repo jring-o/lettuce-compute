@@ -114,7 +114,12 @@ func TestResumedReexec_SuspendedByScheduleGate(t *testing.T) {
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	defer func() {
+		// The child can still write its counter after cancellation. Wait
+		// for Execute to reap it before t.TempDir removes the directory.
+		cancel()
+		d.slotManager.StopAll()
+	}()
 
 	// Resume via re-exec: StartSlot marks the slot active and spawns the runtime,
 	// which starts the child spinning.

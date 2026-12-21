@@ -537,6 +537,10 @@ export interface LeafCPU {
   task_cores_min: number;
   task_cores_max: number;
   runs_at_once: number;
+  /** Includes the machine's limits, excluding this leaf's own running cap. */
+  uncapped_runs_at_once?: number;
+  /** The daemon's explanation for the effective count. */
+  runs_at_once_limit?: string;
 }
 
 export interface HeadInfo {
