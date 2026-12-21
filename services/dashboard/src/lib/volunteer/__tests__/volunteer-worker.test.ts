@@ -15,7 +15,14 @@ const postedMessages: WorkerToMainMessage[] = [];
 const moduleBytes = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]);
 const moduleHash = createHash("sha256").update(moduleBytes).digest("hex");
 Object.defineProperty(global, "crypto", {
-  value: webcrypto,
+  // Node 20's Web Crypto rejects ArrayBuffers created in the jsdom realm.
+  // Wrap the original bytes in a Node Buffer and use the real digest.
+  value: {
+    subtle: {
+      digest: (algorithm: string, bytes: ArrayBuffer) =>
+        webcrypto.subtle.digest(algorithm, Buffer.from(bytes)),
+    },
+  },
   writable: true,
 });
 
