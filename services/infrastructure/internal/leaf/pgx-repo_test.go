@@ -874,3 +874,73 @@ func TestDeleteWithCreditHistory(t *testing.T) {
 		t.Errorf("HTTPStatus = %d, want 409", apiErr.HTTPStatus)
 	}
 }
+
+func TestCheckComparisonPolicy(t *testing.T) {
+	pool, cleanup := setupTestDB(t)
+	defer cleanup()
+	uid := createTestUser(t, pool, "comparison-policy")
+	repo := NewPgxRepository(pool)
+	lf := newTestLeaf(&uid)
+	lf.ValidationConfig.ComparisonMode = ComparisonNone
+	lf.ValidationConfig.RedundancyFactor = 1
+	if err := repo.Create(t.Context(), lf); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.CheckComparisonPolicy(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(t.Context(), "UPDATE leafs SET state='ACTIVE' WHERE id=$1", lf.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.CheckComparisonPolicy(t.Context()); err == nil {
+		t.Fatal("active leaf escaped policy")
+	}
+}
+
+func TestOutputContractWaitsForConcurrentGeneration(t *testing.T) {
+	pool, cleanup := setupTestDB(t)
+	defer cleanup()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	uid := createTestUser(t, pool, "generating")
+	repo := NewPgxRepository(pool)
+	lf := newTestLeaf(&uid)
+	if err := repo.Create(ctx, lf); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(context.Background())
+	// Hold the foreign-key lock until the update arrives. A check in
+	// the update's original snapshot cannot see this uncommitted unit.
+	if _, err = tx.Exec(ctx, `INSERT INTO work_units (leaf_id,state,code_artifact_ref,deadline_seconds)
+		VALUES ($1,'QUEUED','sample',60)`, lf.ID); err != nil {
+		t.Fatal(err)
+	}
+	lf.ValidationConfig.RedundancyFactor = 1
+	updated := make(chan error, 1)
+	go func() { updated <- repo.Update(ctx, lf) }()
+	for {
+		select {
+		case err := <-updated:
+			t.Fatalf("update completed during generation: %v", err)
+		case <-time.After(10 * time.Millisecond):
+		}
+		var waiting bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_locks
+			WHERE NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))`).Scan(&waiting); err != nil {
+			t.Fatal(err)
+		}
+		if waiting {
+			break
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-updated; err == nil || apierror.FromError(err).HTTPStatus != 409 {
+		t.Fatalf("update after concurrent insert: %v, want conflict", err)
+	}
+}

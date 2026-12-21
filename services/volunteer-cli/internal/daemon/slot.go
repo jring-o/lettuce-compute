@@ -168,6 +168,10 @@ func NewSlotManager(maxSlots int, logger *slog.Logger) *SlotManager {
 // The slot goroutine handles: checkpoint restore, run-start (StartWork), execution,
 // cleanup.
 func (sm *SlotManager) StartSlot(ctx context.Context, slotID int, item *PreFetchItem, d *Daemon) error {
+	releaseGPU, err := runtime.ReserveGPU(ctx, item.Runtime, item.WU, item.Prep)
+	if err != nil {
+		return err
+	}
 	slot := sm.slots[slotID]
 	slot.mu.Lock()
 	slot.active = true
@@ -199,12 +203,12 @@ func (sm *SlotManager) StartSlot(ctx context.Context, slotID int, item *PreFetch
 	slot.pausedAt = time.Time{}
 	slot.mu.Unlock()
 
-	go sm.runSlot(ctx, slot, item, d)
+	go sm.runSlot(ctx, slot, item, d, releaseGPU)
 	return nil
 }
 
 // runSlot is the slot goroutine lifecycle.
-func (sm *SlotManager) runSlot(ctx context.Context, slot *ExecutionSlot, item *PreFetchItem, d *Daemon) {
+func (sm *SlotManager) runSlot(ctx context.Context, slot *ExecutionSlot, item *PreFetchItem, d *Daemon, releaseGPU func()) {
 	wu := item.WU
 	prep := item.Prep
 	rt := item.Runtime
@@ -339,6 +343,10 @@ func (sm *SlotManager) runSlot(ctx context.Context, slot *ExecutionSlot, item *P
 		sm.available <- slot.ID
 	}()
 
+	if releaseGPU != nil {
+		defer releaseGPU()
+	}
+
 	// Restore checkpoint if applicable. The task counts as resumed only when a
 	// checkpoint was actually restored.
 	if wu.HasCheckpoint && wu.CheckpointIntervalSeconds > 0 {
@@ -377,6 +385,14 @@ func (sm *SlotManager) runSlot(ctx context.Context, slot *ExecutionSlot, item *P
 			defer close(checkpointMgr.doneCh)
 			checkpointMgr.Run(execCtx)
 		}()
+	}
+
+	// A resumed native process reserved its physical device before being
+	// unfrozen. Release on normal completion and a refused start alike.
+	if prep != nil && prep.OrphanPID > 0 && wu.ExecutionSpec.GPURequired {
+		if nr, ok := rt.(*runtime.NativeRuntime); ok {
+			defer nr.ReleaseGPU(wu.ID)
+		}
 	}
 
 	// Run-start: the slot is now actually executing a unit pulled from the work
@@ -956,6 +972,9 @@ func (sm *SlotManager) GetActivePersistableTasks() []PersistedTask {
 			}
 			if slot.processHandle != nil {
 				pt.PID = slot.processHandle.PID()
+				if nr, ok := slot.rt.(*runtime.NativeRuntime); ok && pt.PID > 0 && slot.wu.ExecutionSpec.GPURequired {
+					pt.GPUDeviceID, pt.GPUGrantMB = nr.GPUGrant(slot.wu.ID)
+				}
 				if h, ok := slot.processHandle.(*containerProcessHandle); ok {
 					pt.ContainerID = h.ContainerID()
 				}

@@ -44,8 +44,8 @@ const (
 type Comparator interface {
 	// FilterPending returns the version-homogeneous subset of pending results.
 	FilterPending([]*result.Result) []*result.Result
-	// Compare returns the largest agreeing group (no writes). An error (e.g. the CUSTOM stub,
-	// or a non-finite output) is treated by the transitioner as "cannot validate yet".
+	// Compare returns the largest agreeing group or, for NONE, the candidates
+	// for a single acceptance. No writes. An error defers validation.
 	Compare(ctx context.Context, wu *workunit.WorkUnit, lf *leaf.Leaf, pending []*result.Result) ([]*result.Result, error)
 	// ApplyAccept performs the validate effects (mark AGREED/DISAGREED, COMPLETED->VALIDATED,
 	// credit/RAC/attest). The unit must already be COMPLETED. The comparison verdict and the
@@ -316,7 +316,7 @@ func (t *Transitioner) decideAndApply(ctx context.Context, id types.ID) (Outcome
 			}
 			return OutcomeWaiting, nil
 		}
-		majority = m
+		pending, majority = DecisionResults(lf.ValidationConfig.ComparisonMode, policy, pending, m)
 		// Build the verdict in DISTINCT SUBJECTS, not raw results: copies from one principal
 		// corroborate as one, and a self-contradicting principal corroborates as none. The
 		// resolved trust floor decides which agreeing subjects count as trusted corroborators

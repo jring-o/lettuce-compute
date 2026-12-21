@@ -295,6 +295,7 @@ type HeadDispatchConfig struct {
 	MaintenanceAdmissionCap int // 0 = derive max(1, admissionCap/4)
 	FlushIntervalMs         int
 	FlushBatchSize          int
+	DispatchShuffleSeed     string
 
 	// --- Layer 3: horizontal scale-out (claim-on-refill) ---
 	// HeadInstanceID is this replica's stable instance id, stamped as the dispatch-
@@ -560,6 +561,7 @@ func (s *volunteerService) StartDispatchCache(ctx context.Context) <-chan struct
 		reliabilityQuotaEnabled: s.dispatchCfg.ReliabilityQuotaEnabled,
 		reliabilityFloor:        s.dispatchCfg.ReliabilityQuotaFloor,
 		maxInflightPerCore:      s.dispatchCfg.MaxInflightPerCore,
+		shuffleSeed:             s.dispatchCfg.DispatchShuffleSeed,
 	}
 	// artifactVersionRepo (the same *leaf.PgxRepository) lets the cache resolve the
 	// current/pinned artifact version per assignment and pin units for homogeneous
@@ -627,14 +629,22 @@ func (s *volunteerService) GetHeadInfo(ctx context.Context, _ *lettucev1.GetHead
 			COALESCE(q.cnt, 0),
 			COALESCE(a.cnt, 0),
 			COALESCE(hh.cnt, 0),
-			l.execution_config,
-			l.resource_requirements
+			COALESCE(av.execution_config, l.execution_config),
+			l.resource_requirements,
+			COALESCE(q.other_programs, false)
 		FROM leafs l
+		LEFT JOIN leaf_artifact_versions av ON av.id = l.current_artifact_version_id
 		LEFT JOIN (
-			SELECT leaf_id, COUNT(*) AS cnt
-			FROM work_units
-			WHERE state IN ('QUEUED', 'CREATED')
-			GROUP BY leaf_id
+			SELECT wu.leaf_id, COUNT(*) AS cnt,
+				BOOL_OR((wu.pinned_artifact_version_id IS NOT NULL
+				         AND wu.pinned_artifact_version_id IS DISTINCT FROM parent.current_artifact_version_id)
+				     OR (wu.pinned_execution_config IS NOT NULL
+				         AND (parent.current_artifact_version_id IS NOT NULL
+				              OR wu.pinned_execution_config IS DISTINCT FROM parent.execution_config))) AS other_programs
+			FROM work_units wu
+			JOIN leafs parent ON parent.id = wu.leaf_id
+			WHERE wu.state IN ('QUEUED', 'CREATED')
+			GROUP BY wu.leaf_id
 		) q ON q.leaf_id = l.id
 		LEFT JOIN (%s) a ON a.leaf_id = l.id
 		LEFT JOIN (%s) hh ON hh.leaf_id = l.id
@@ -654,7 +664,7 @@ func (s *volunteerService) GetHeadInfo(ctx context.Context, _ *lettucev1.GetHead
 		var resourceReqs leaf.ResourceRequirements
 		if err := rows.Scan(&li.Id, &li.Slug, &li.Name, &li.Description, &researchArea,
 			&li.TaskPattern, &li.State, &li.QueuedWorkUnits, &li.ActiveVolunteers, &li.ActiveHosts,
-			&execConfig, &resourceReqs); err != nil {
+			&execConfig, &resourceReqs, &li.HasPinnedAlternatives); err != nil {
 			s.logger.Error("scan leaf", "method", "GetHeadInfo", "error", err)
 			return nil, status.Errorf(codes.Internal, "internal error")
 		}
@@ -665,6 +675,7 @@ func (s *volunteerService) GetHeadInfo(ctx context.Context, _ *lettucev1.GetHead
 		li.ExecutionSpec = &lettucev1.ExecutionSpec{
 			Binaries:        execConfig.Binaries,
 			BinaryChecksums: execConfig.BinaryChecksums,
+			SharedArtifacts: protoSharedArtifacts(execConfig.SharedArtifacts),
 			Image:           derefString(execConfig.Image),
 			GpuRequired:     execConfig.GPURequired,
 			GpuType:         execConfig.GPUType,
@@ -1043,10 +1054,10 @@ func (s *volunteerService) resolveRegisteredHost(ctx context.Context, volunteerI
 			// Best-effort refresh: ownership already verified, so still echo the id.
 			s.logger.Warn("failed to refresh host row",
 				"volunteer_id", volunteerID, "host_id", id, "error", err)
-			s.warmHostCaches(id, volunteerID, req.AvailableRuntimes)
+			s.warmHostCaches(id, volunteerID, req.AvailableRuntimes, hw)
 			return id.String()
 		}
-		s.warmHostCaches(id, volunteerID, req.AvailableRuntimes)
+		s.warmHostCaches(id, volunteerID, req.AvailableRuntimes, hw)
 		return id.String()
 	}
 
@@ -1075,18 +1086,25 @@ func (s *volunteerService) resolveRegisteredHost(ctx context.Context, volunteerI
 		}
 		return ""
 	}
-	s.warmHostCaches(h.ID, volunteerID, req.AvailableRuntimes)
+	s.warmHostCaches(h.ID, volunteerID, req.AvailableRuntimes, hw)
 	return h.ID.String()
+}
+
+func nativePlatform(hw volunteer.HardwareCapabilities) string {
+	if hw.OS == "" || hw.CPUArch == "" {
+		return ""
+	}
+	return hw.OS + "_" + hw.CPUArch
 }
 
 // warmHostCaches warms the dispatch cache's per-host snapshots (advertised runtimes for
 // the flapping-row fix; ownership for BG-25 work-path validation) at registration, the
 // natural write point.
-func (s *volunteerService) warmHostCaches(hostID, owner types.ID, runtimes []string) {
+func (s *volunteerService) warmHostCaches(hostID, owner types.ID, runtimes []string, hw volunteer.HardwareCapabilities) {
 	if s.dispatchCache == nil {
 		return
 	}
-	s.dispatchCache.putHostRuntimes(hostID, runtimes)
+	s.dispatchCache.putHostRuntimes(hostID, runtimes, hw)
 	s.dispatchCache.putHostOwner(hostID, owner)
 }
 
@@ -1211,9 +1229,14 @@ func (s *volunteerService) RequestWorkUnit(ctx context.Context, req *lettucev1.R
 	// authoritative hosts row once under the admission semaphore and warms the cache, so
 	// the fix survives a restart without relying on re-registration. Only if that also
 	// fails (shed / unknown host) does it fall back to the account's stored runtimes.
+	platform := nativePlatform(identHW)
+	if req.GetHostId() != "" {
+		platform = "" // A different host may have registered last.
+	}
 	if hostID != nil && s.dispatchCache != nil {
-		if rts, ok := s.dispatchCache.resolveHostRuntimes(*hostID); ok {
-			identRuntime = rts
+		if offer, ok := s.dispatchCache.resolveHostRuntimes(*hostID); ok {
+			identRuntime = offer.runtimes
+			platform = offer.platform
 		}
 	}
 
@@ -1221,6 +1244,7 @@ func (s *volunteerService) RequestWorkUnit(ctx context.Context, req *lettucev1.R
 	hw := identHW
 	if req.CurrentAvailable != nil {
 		hw = volunteer.HardwareCapabilitiesFromProto(req.CurrentAvailable)
+		platform = nativePlatform(hw)
 	}
 
 	// Parse leaf preferences (empty = any matching leaf).
@@ -1233,24 +1257,10 @@ func (s *volunteerService) RequestWorkUnit(ctx context.Context, req *lettucev1.R
 		return nil, status.Errorf(codes.InvalidArgument, "invalid blocked_leaf_id: %v", err)
 	}
 
-	// Compute GPU capabilities.
-	hasGPU := len(hw.GPUs) > 0
-	maxGPUVRAM := 0
-	var gpuVendors []string
-	var gpuCapabilities []string
-	for _, gpu := range hw.GPUs {
-		effective := gpu.VRAMMB * gpu.MaxVRAMPct / 100
-		if effective > maxGPUVRAM {
-			maxGPUVRAM = effective
-		}
-		vendor := strings.ToUpper(gpu.Vendor)
-		gpuVendors = append(gpuVendors, vendor)
-		if gpu.ComputeCapability != "" {
-			gpuCapabilities = append(gpuCapabilities, gpu.ComputeCapability)
-		}
-	}
+	maxGPUVRAM, gpuVendors, gpuOffers := dispatchGPUs(hw.GPUs)
 
 	opts := workunit.AssignmentOptions{
+		NativePlatform:          platform,
 		VolunteerID:             volunteerID,
 		LeafIDs:                 leafIDs,
 		BlockedLeafIDs:          blockedIDs,
@@ -1259,11 +1269,11 @@ func (s *volunteerService) RequestWorkUnit(ctx context.Context, req *lettucev1.R
 		HostMaxCPUCores:         hw.HostMaxCPUCores,
 		HostMaxMemoryMB:         hw.HostMaxMemoryMB,
 		MaxDiskMB:               hw.MaxDiskMB,
-		HasGPU:                  hasGPU,
+		HasGPU:                  len(gpuOffers) > 0,
 		MaxGPUVRAMMB:            maxGPUVRAM,
 		AvailableRuntimes:       identRuntime,
 		GPUVendors:              gpuVendors,
-		GPUComputeCapabilities:  gpuCapabilities,
+		GPUOffers:               gpuOffers,
 		MaxInflightPerVolunteer: s.maxInflightPerVolunteer,
 		// Homogeneous Redundancy: the requester's hardware class. Always populated; it only
 		// filters units that are actually pinned (HR-enabled leaves), so non-HR leaves are
@@ -1321,18 +1331,18 @@ func (s *volunteerService) RequestWorkUnit(ctx context.Context, req *lettucev1.R
 		s.dispatchCache.NoteVolunteerHeld(volunteerID, meterID(volunteerID, hostID), held)
 	}
 
-	// Layer 2: serve from the in-process dispatch cache when it is running (the
-	// hot path touches NO Postgres). Falls back to the Layer-1 per-request
+	// Layer 2: serve from the dispatch cache, checking program pins and
+	// confirming grouped and homogeneous copies. Fall back to the per-request
 	// transaction when the cache is not started (gRPC-plumbing unit tests).
 	if s.dispatchCache != nil {
-		return s.requestWorkUnitFromCache(volunteerID, opts, n, retryAfter)
+		return s.requestWorkUnitFromCache(ctx, volunteerID, opts, n, retryAfter)
 	}
 	return s.requestWorkUnitFromDB(ctx, volunteerID, opts, n, retryAfter)
 }
 
 // requestWorkUnitFromCache selects work in memory, resolves artifact pins
 // under database admission, and sheds with ResourceExhausted under overload.
-func (s *volunteerService) requestWorkUnitFromCache(volunteerID types.ID, opts workunit.AssignmentOptions, n int, retryAfter int32) (*lettucev1.RequestWorkUnitResponse, error) {
+func (s *volunteerService) requestWorkUnitFromCache(ctx context.Context, volunteerID types.ID, opts workunit.AssignmentOptions, n int, retryAfter int32) (*lettucev1.RequestWorkUnitResponse, error) {
 	cache := s.dispatchCache
 
 	// GRACEFUL SHEDDING: if the ready pool is empty AND the cache's DB-admission
@@ -1353,7 +1363,10 @@ func (s *volunteerService) requestWorkUnitFromCache(volunteerID types.ID, opts w
 	}
 
 	assignStart := time.Now()
-	results, _, reply := cache.HandOutWithReason(volunteerID, opts, n)
+	results, _, reply := cache.handOut(ctx, volunteerID, opts, n, nil)
+	if ctx.Err() != nil {
+		return nil, status.FromContextError(ctx.Err()).Err()
+	}
 	// The near-zero in-memory hand-out duration folds into the latency signal,
 	// lowering the latency-saturation component of the load estimate.
 	s.loadEstimator.recordAssignLatency(time.Since(assignStart))
@@ -1393,7 +1406,9 @@ func (s *volunteerService) requestWorkUnitFromDB(ctx context.Context, volunteerI
 	// Carry the head trust-gate policy so ReserveNextAssignable -> FindNextAssignable applies
 	// the trusted-corroborator reservation on this Layer-1 fallback dispatch path identically
 	// to the cache path (inert when the gate is off).
-	txWURepo := workunit.NewPgxWorkUnitRepository(tx).WithTrustDispatch(trustDispatchFromPolicy(s.trustPolicy))
+	txWURepo := workunit.NewPgxWorkUnitRepository(tx).
+		WithTrustDispatch(trustDispatchFromPolicy(s.trustPolicy)).
+		WithDispatchShuffleSeed(s.dispatchCfg.DispatchShuffleSeed)
 
 	// leafCache collapses repeated GetByID lookups so N units from one leaf cost
 	// one lookup (the spot-check check and the response build share it). The leaf
@@ -1440,6 +1455,12 @@ func (s *volunteerService) requestWorkUnitFromDB(ctx context.Context, volunteerI
 			return nil, status.Errorf(codes.Internal, "internal error")
 		}
 
+		if lf.ValidationConfig.HomogeneousRedundancy {
+			if class, err := txWURepo.EnsureWorkUnitHRClass(ctx, wu.ID, opts.HRClass); err != nil || class != opts.HRClass {
+				return nil, status.Error(codes.Internal, "could not bind reservation hardware class")
+			}
+		}
+
 		// Per-copy dispatch: ReserveNextAssignable already inserted this volunteer's
 		// RESERVED copy row (a work_unit_assignment_history row held until the unit's
 		// deadline). The unit stays QUEUED so up to redundancy distinct volunteers each
@@ -1460,6 +1481,10 @@ func (s *volunteerService) requestWorkUnitFromDB(ctx context.Context, volunteerI
 		if err != nil {
 			s.logger.Error("failed to resolve assignment artifact", "work_unit_id", wu.ID, "error", err)
 			return nil, status.Error(codes.Internal, "could not resolve assignment artifact")
+		}
+		if !pinnedProgramFits(lf, exec, opts, wu.DeadlineSeconds) {
+			// Roll back the whole batch if publishing raced the selection.
+			return &lettucev1.RequestWorkUnitResponse{RetryAfterSeconds: retryAfter}, nil
 		}
 		reserved = append(reserved, reservedUnit{wu: wu, leaf: lf, exec: exec})
 	}
@@ -1503,6 +1528,36 @@ func (s *volunteerService) requestWorkUnitFromDB(ctx context.Context, volunteerI
 	}, nil
 }
 
+// dispatchGPUs keeps each device's supported runtimes and dimensions
+// together. The maxima and vendor list are only for logs and meter sizing.
+func dispatchGPUs(cards []volunteer.GpuInfo) (int, []string, []workunit.GPUOffer) {
+	maxGPUVRAM := 0
+	var gpuVendors []string
+	var gpuOffers []workunit.GPUOffer
+	for _, gpu := range cards {
+		if len(gpu.SupportedRuntimes) == 0 || gpu.VRAMMB < 0 || gpu.MaxVRAMPct <= 0 || gpu.MaxVRAMPct > 100 {
+			continue
+		}
+		effective := int(int64(gpu.VRAMMB) * int64(gpu.MaxVRAMPct) / 100)
+		if effective > maxGPUVRAM {
+			maxGPUVRAM = effective
+		}
+		vendor := strings.ToUpper(strings.TrimSpace(gpu.Vendor))
+		gpuVendors = append(gpuVendors, vendor)
+		// The same card can support multiple runtimes but contributes only
+		// once to the machine's in-flight ceiling. Older clients with no
+		// placement information can still request CPU jobs.
+		for _, rt := range gpu.SupportedRuntimes {
+			if rt != leaf.RuntimeContainer && rt != leaf.RuntimeNative {
+				continue
+			}
+			gpuOffers = append(gpuOffers, workunit.GPUOffer{Runtime: rt, Vendor: vendor, AllowedVRAMMB: effective, ComputeCapability: gpu.ComputeCapability})
+		}
+	}
+
+	return maxGPUVRAM, gpuVendors, gpuOffers
+}
+
 // buildWorkUnitAssignment renders a reserved work unit + its leaf into the proto
 // assignment, including the lease expiry (reserved_until_unix).
 func buildWorkUnitAssignment(wu *workunit.WorkUnit, lf *leaf.Leaf, exec *leaf.ExecutionConfig) *lettucev1.WorkUnitAssignment {
@@ -1535,14 +1590,17 @@ func buildWorkUnitAssignment(wu *workunit.WorkUnit, lf *leaf.Leaf, exec *leaf.Ex
 		EnvVars:         ec.EnvVars,
 		RscFpopsEst:     ec.RscFpopsEst,
 		ExecutionSpec: &lettucev1.ExecutionSpec{
-			Binaries:        ec.Binaries,
-			BinaryChecksums: ec.BinaryChecksums,
-			Image:           derefString(ec.Image),
-			GpuRequired:     ec.GPURequired,
-			GpuType:         ec.GPUType,
-			MaxMemoryMb:     int32(ec.MaxMemoryMB),
-			MaxDiskMb:       int32(ec.MaxDiskMB),
-			NetworkAccess:   ec.NetworkAccess,
+			Binaries:             ec.Binaries,
+			BinaryChecksums:      ec.BinaryChecksums,
+			SharedArtifacts:      protoSharedArtifacts(ec.SharedArtifacts),
+			Image:                derefString(ec.Image),
+			GpuRequired:          ec.GPURequired || lf.ResourceRequirements.GPURequired,
+			MinGpuVramMb:         int32(lf.ResourceRequirements.MinGPUVRAMMB),
+			GpuComputeCapability: derefString(lf.ResourceRequirements.GPUComputeCapability),
+			GpuType:              ec.GPUType,
+			MaxMemoryMb:          int32(ec.MaxMemoryMB),
+			MaxDiskMb:            int32(ec.MaxDiskMB),
+			NetworkAccess:        ec.NetworkAccess,
 		},
 	}
 	if wu.ReservedUntil != nil {
@@ -1556,6 +1614,22 @@ func buildWorkUnitAssignment(wu *workunit.WorkUnit, lf *leaf.Leaf, exec *leaf.Ex
 		a.CheckpointIntervalSeconds = int32(*lf.FaultToleranceConfig.CheckpointIntervalSeconds)
 	}
 	return a
+}
+
+func protoSharedArtifacts(arts []leaf.SharedArtifact) []*lettucev1.SharedArtifact {
+	if len(arts) == 0 {
+		return nil
+	}
+	out := make([]*lettucev1.SharedArtifact, len(arts))
+	for i, a := range arts {
+		out[i] = &lettucev1.SharedArtifact{
+			Name:      a.Name,
+			Url:       a.URL,
+			Sha256:    a.SHA256,
+			SizeBytes: a.SizeBytes,
+		}
+	}
+	return out
 }
 
 // parseIDSlice parses a slice of UUID strings into a slice of types.ID.
@@ -1811,11 +1885,12 @@ func (s *volunteerService) SubmitResult(ctx context.Context, req *lettucev1.Subm
 		// cause is a copy whose deadline lapsed and was closed by the fault monitor
 		// while the volunteer was still finishing the unit (for example across a
 		// scheduled pause). Rather than discard finished work, accept it under grace
-		// when BOTH hold:
+		// when all of the following hold:
 		//   (1) the unit is not yet finalized (not VALIDATED/FAILED) — a finalized
-		//       unit was already credited/assimilated, so a late result is useless; and
+		//       unit was already credited/assimilated, so a late result is useless,
 		//   (2) this volunteer's most recent copy was closed by timeout or
-		//       abandonment (EXPIRED/ABANDONED), not by a prior COMPLETED submission.
+		//       abandonment (EXPIRED/ABANDONED), not by a prior COMPLETED submission, and
+		//   (3) no sibling has taken the contributor's place in the group.
 		// The result then corroborates like any other; uq_results_work_unit_volunteer
 		// prevents a double count. The unit row is already locked FOR UPDATE above, so
 		// this races safely against a concurrent finalize.
@@ -1837,6 +1912,18 @@ func (s *volunteerService) SubmitResult(ctx context.Context, req *lettucev1.Subm
 			return nil, status.Errorf(codes.FailedPrecondition, "no active assignment for this volunteer and work unit")
 		}
 
+		if submitUnit.CorrelationGroup != nil {
+			permitted, err := txWURepo.ReserveLateContribution(ctx, workUnitID, volunteerID, latest.HostID, trustSubject)
+			if err != nil {
+				s.logger.Error("failed to check late contribution", "work_unit_id", workUnitID, "error", err)
+				return nil, status.Error(codes.Internal, "could not check late contribution")
+			}
+			if !permitted {
+				// The copy is already closed. Leave its outcome alone and
+				// record neither a result nor a validation penalty.
+				return nil, status.Error(codes.FailedPrecondition, "late result conflicts with a related assignment")
+			}
+		}
 		activeAssignment = latest
 		s.logger.Info("late result accepted under grace (copy deadline had lapsed)",
 			"work_unit_id", workUnitID,
@@ -2003,10 +2090,29 @@ func (s *volunteerService) SubmitResult(ctx context.Context, req *lettucev1.Subm
 
 	// Dispatch cache: a completed unit must not linger in the in-memory ledger or
 	// ready pool. Evicting on full completion clears any stale snapshot/holder; a
-	// partial (redundancy>1) submit converted its hold to a history row at run-start,
-	// so there is nothing to release here for that case (the reconcile owns it).
-	if s.dispatchCache != nil && existingCount+pendingDelta >= quorum {
-		s.dispatchCache.onUnitDone(workUnitID)
+	// partial (redundancy>1) submit promotes the copy from liveCopies into
+	// pendingContributors so a subsequent copy close can never erase a PENDING result.
+	if s.dispatchCache != nil {
+		if submitUnit.CorrelationGroup != nil && *submitUnit.CorrelationGroup != "" && pendingDelta > 0 {
+			s.dispatchCache.onCorrelationCompleted(
+				submitUnit.CorrelationKey(),
+				workUnitID,
+				volunteerID,
+				meterID(volunteerID, activeAssignment.HostID),
+				trustSubject,
+			)
+		}
+		if existingCount+pendingDelta >= quorum {
+			s.dispatchCache.onUnitDone(workUnitID)
+		} else if pendingDelta > 0 {
+			s.dispatchCache.onCopySubmitted(
+				workUnitID,
+				volunteerID,
+				trustSubject,
+				trustScore,
+				standingAtSubmit != volunteer.StandingOK,
+			)
+		}
 	}
 
 	// Best-effort updates outside the transaction.

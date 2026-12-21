@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"log/slog"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -23,7 +24,8 @@ import (
 // A background refiller bulk-fetches QUEUED, dispatch-eligible units into an
 // in-memory ready pool. RequestWorkUnit selects reservations in memory, then
 // resolves each unit's durable artifact pin outside the cache lock. A background
-// flusher writes the reservations to Postgres asynchronously in batches.
+// flusher writes ordinary reservations asynchronously in batches. Related work
+// requires a committed reservation before the reply can disclose a unit.
 //
 // It is an in-memory MIRROR of the existing Layer-1 reservation-columns model, not
 // a new ASSIGNED-at-handout model: a hand-out produces a reservation (the unit
@@ -114,7 +116,8 @@ const benchPoolExhaustedGraceSeconds = workunit.BenchPoolExhaustedGraceSeconds
 // carries everything HandOut + buildWorkUnitAssignment need so a hand-out touches
 // no DB.
 type candidate struct {
-	unit *workunit.WorkUnit
+	unit    *workunit.WorkUnit
+	program *leaf.ExecutionConfig // pinned requirements, read and updated under mu
 	// effectiveRedundancy is the leaf redundancy (2 for spot-check), the cap on the
 	// number of distinct in-memory holders of this unit.
 	effectiveRedundancy int
@@ -199,12 +202,39 @@ type candidate struct {
 	// kept separate from the frozen contributors precisely so the reservation does not
 	// re-score a refill-time pending author. Only populated when effectiveTrustK > 0.
 	runStartedSubjects map[string]struct{}
+	// Cross-unit correlation_group snapshots from refill (inert when unit.CorrelationGroup is nil/empty):
+	// corrDurableSubjects and corrDurableHosts hold durable sibling contributors/hosts
+	// (COMPLETED copies or PENDING/AGREED results on other units in the same group);
+	// corrLiveCopies holds live copies on other units in the group at staging time (removed
+	// when a copy closes without a result).
+	corrDurableSubjects map[string]struct{}
+	corrDurableHosts    map[types.ID]struct{}
+	corrLiveCopies      []workunit.CorrelationLiveCopy
+}
+
+// corrCopyKey identifies a specific (work_unit, volunteer) live copy in corrLive.
+type corrCopyKey struct {
+	unitID      types.ID
+	volunteerID types.ID
+}
+
+// corrParticipant records the principal subject and effective host key of a live copy
+// tracked in corrLive.
+type corrParticipant struct {
+	subject string
+	hostKey types.ID
+}
+
+// corrCompletedSet records subjects and effective host keys that completed a work unit
+// in a correlation_group after sibling candidates were already staged in memory.
+type corrCompletedSet struct {
+	subjects map[string]struct{}
+	hosts    map[types.ID]struct{}
 }
 
 // liveCopy is one live copy a staged candidate counts (candidate.liveCopies): the
 // holder's trust subject, and whether the copy was counted as non-countable coverage
-// (probationCoverage) when the unit was staged. A copy run-started after staging is
-// never in probationCoverage: onRunStart counts it in dbActiveCount alone.
+// (probationCoverage) when the unit was staged or when a non-OK account run-started it.
 type liveCopy struct {
 	subject      string
 	nonCountable bool
@@ -238,6 +268,7 @@ type benchEntry struct {
 // stale across a mid-process bind/revoke, which is SAFE: the SQL landing writes recompute
 // subjects fresh and refuse a same-subject copy, so staleness only costs a voided hand-out.
 type heldCopy struct {
+	confirming    bool // provisional hold under review before entering the write queue
 	reservedUntil time.Time
 	hostID        types.ID
 	subject       string
@@ -339,6 +370,9 @@ type dispatchCacheConfig struct {
 	// claimLease is how long a dispatch claim is held before it expires and the unit
 	// becomes re-claimable. Renewed every flush tick for actively-held units.
 	claimLease time.Duration
+	// shuffleSeed, when non-empty, orders staged candidates within each priority band by
+	// workunit.DispatchOrderHash(shuffleSeed, leafID, unitID), matching SQL dispatchOrderBySQL.
+	shuffleSeed string
 }
 
 // scaleOutEnabled reports whether claim-on-refill is active (a non-nil head id was
@@ -549,7 +583,7 @@ type dispatchCache struct {
 	// runtimes — self-correcting on the next register, and the per-request hardware still
 	// gates capability. Guarded by its own mutex so a read never blocks hand-outs.
 	hostRuntimeMu    sync.Mutex
-	hostRuntimeCache map[types.ID][]string
+	hostRuntimeCache map[types.ID]hostRuntimeOffer
 
 	// hostOwnerCache caches per-host OWNERSHIP facts (issued host id -> account) plus
 	// the work-path last-seen bump throttle, for BG-25's work-path validation: a
@@ -633,6 +667,15 @@ type dispatchCache struct {
 	// answer ALREADY_CONTRIBUTED stands on. Guarded by mu; pruned on the reconcile tick.
 	fallbackRuns map[fallbackKey]fallbackRun
 
+	// Cross-unit correlation_group live/completed tracking (guarded by mu):
+	// unitCorrGroup maps unit_id -> correlation_group for staged/held units;
+	// corrLive tracks post-staging buffered and running copies per correlation_group;
+	// corrCompleted tracks post-staging completed copies per correlation_group while
+	// sibling units remain staged. Pruned on reconcileOnce.
+	unitCorrGroup map[types.ID]string
+	corrLive      map[string]map[corrCopyKey]corrParticipant
+	corrCompleted map[string]*corrCompletedSet
+
 	// flusherDone is closed by runFlusher after its final best-effort flush on
 	// shutdown. Drained() exposes it so the shutdown tail can wait for the final
 	// flush to finish BEFORE closing the pool (BG-32) — closing first would fail
@@ -697,7 +740,7 @@ func newDispatchCache(cfg dispatchCacheConfig, deps dispatchDeps, logger *slog.L
 		leafCache:            make(map[types.ID]*cachedLeaf),
 		versionCache:         make(map[types.ID]*leaf.ArtifactVersion),
 		identityCache:        make(map[types.ID]*volunteerIdentity),
-		hostRuntimeCache:     make(map[types.ID][]string),
+		hostRuntimeCache:     make(map[types.ID]hostRuntimeOffer),
 		hostOwnerCache:       make(map[types.ID]*hostOwnerEntry),
 		hostScoreCache:       make(map[types.ID]float64),
 		admission:            make(chan struct{}, cfg.admissionCap),
@@ -708,6 +751,9 @@ func newDispatchCache(cfg dispatchCacheConfig, deps dispatchDeps, logger *slog.L
 		heldReports:          make(map[types.ID]heldReport),
 		lastStarveLog:        make(map[types.ID]time.Time),
 		fallbackRuns:         make(map[fallbackKey]fallbackRun),
+		unitCorrGroup:        make(map[types.ID]string),
+		corrLive:             make(map[string]map[corrCopyKey]corrParticipant),
+		corrCompleted:        make(map[string]*corrCompletedSet),
 		flusherDone:          make(chan struct{}),
 		flushDoneCh:          make(chan struct{}),
 	}
@@ -793,8 +839,12 @@ func (r *DispatchCacheRef) InvalidateLeaf(id types.ID) {
 // handOutResult is one reserved unit + its leaf, ready to build into a proto
 // assignment.
 type handOutResult struct {
-	unit *workunit.WorkUnit
-	leaf *leaf.Leaf
+	pendingPin *leaf.WorkUnitPin
+	confirm    bool                  // first, grouped, or homogeneous copy selected locally
+	enqueue    bool                  // asynchronous write awaits the program check
+	followUp   *leaf.ExecutionConfig // matching fields for a candidate retained in the pool
+	unit       *workunit.WorkUnit
+	leaf       *leaf.Leaf
 	// execConfig is the program frozen at first dispatch. Test repositories
 	// without pinning can leave it nil to use leaf.ExecutionConfig.
 	execConfig *leaf.ExecutionConfig
@@ -916,8 +966,8 @@ func (c *dispatchCache) drainLeafRefills() []types.ID {
 
 // HandOut serves up to n reservations to volunteerID from the in-memory ready pool,
 // re-checking every per-requester predicate in memory (ported verbatim from the SQL
-// FindNextAssignable). It is the zero-DB hot path. Returned units carry a
-// reserved_until window; their reservations are enqueued for the async flush.
+// FindNextAssignable). First, grouped, and homogeneous copies are confirmed
+// before delivery. Later ordinary reservations use the asynchronous flush.
 //
 // On return it also reports whether the pool is now below the low watermark (so the
 // caller can nudge the refiller).
@@ -932,6 +982,12 @@ func (c *dispatchCache) HandOut(volunteerID types.ID, opts workunit.AssignmentOp
 // dispatch_no_work_reason.go). The reason is the zero value (UNSPECIFIED) whenever anything
 // was handed out.
 func (c *dispatchCache) HandOutWithReason(volunteerID types.ID, opts workunit.AssignmentOptions, n int) (results []handOutResult, drained bool, reply handOutReply) {
+	return c.handOut(context.Background(), volunteerID, opts, n, nil)
+}
+
+// A declined synchronous reservation can expose an eligible task behind it.
+// Retry at most once, excluding refused units even if a refill restaged them.
+func (c *dispatchCache) handOut(ctx context.Context, volunteerID types.ID, opts workunit.AssignmentOptions, n int, skip map[types.ID]bool) (results []handOutResult, drained bool, reply handOutReply) {
 	if n < 1 {
 		n = 1
 	}
@@ -1021,6 +1077,10 @@ func (c *dispatchCache) HandOutWithReason(volunteerID types.ID, opts workunit.As
 		if taken >= n {
 			break
 		}
+		if skip[cand.unit.ID] {
+			kept = append(kept, cand)
+			continue
+		}
 		c.scanCount++ // TEST-ONLY: count candidates actually visited (FIX-1 early-exit probe).
 		if ok, reason := c.eligibleLocked(volunteerID, hostKey, opts, cand); !ok {
 			rejects[reason]++
@@ -1044,21 +1104,17 @@ func (c *dispatchCache) HandOutWithReason(volunteerID types.ID, opts workunit.As
 			holders = make(map[types.ID]heldCopy)
 			c.reservedInMem[uid] = holders
 		}
-		holders[volunteerID] = heldCopy{reservedUntil: reservedUntil, hostID: hostKey, subject: reqSubject}
+		cg := cand.unit.CorrelationKey()
+		holders[volunteerID] = heldCopy{reservedUntil: reservedUntil, hostID: hostKey, subject: reqSubject, confirming: true}
 		c.inflight[hostKey]++
-
-		// HR pin (in-memory, first-writer-wins): the first holder of an unpinned unit on
-		// an HR-enabled leaf pins it to that holder's class HERE, under c.mu, so the very
-		// next hand-out (which must re-acquire c.mu) is already constrained to the same
-		// class by eligibleLocked — closing the window where one ready snapshot could hand
-		// copies to two different classes before any DB pin lands. The durable pin is
-		// written off-lock in the metadata loop below; a re-stage from DB rehydrates it.
-		if cand.unit.HRClass == nil && opts.HRClass != "" {
-			if lf := c.peekLeaf(cand.unit.LeafID); lf != nil && lf.ValidationConfig.HomogeneousRedundancy {
-				cls := opts.HRClass
-				cand.unit.HRClass = &cls
-			}
+		if cg != "" {
+			c.recordCorrLiveLocked(cg, uid, volunteerID, hostKey, reqSubject)
 		}
+
+		// The database chooses the hardware class with the first landed copy.
+		// A provisional hold alone cannot exclude another hardware class.
+		lf := c.peekLeaf(cand.unit.LeafID)
+		confirm := cg != "" || (lf != nil && lf.ValidationConfig.HomogeneousRedundancy)
 
 		// Spot-check decision: evaluated in memory at the FIRST reservation of a
 		// redundancy-1, spot-check-enabled unit that is not already a spot-check.
@@ -1066,45 +1122,22 @@ func (c *dispatchCache) HandOutWithReason(volunteerID types.ID, opts workunit.As
 		// we mark the in-memory candidate spot_check + redundancy 2 and route its
 		// write to the deferred spot-check queue (MarkSpotCheck + history row).
 		isFirstHold := len(holders) == 1 && cand.dbActiveCount == 0
-		newlySpotChecked := false
 		if isFirstHold && !cand.unit.SpotCheck {
-			lf := c.peekLeaf(cand.unit.LeafID)
 			if lf != nil &&
 				lf.ValidationConfig.SpotCheckEnabled &&
 				lf.ValidationConfig.RedundancyFactor == 1 &&
 				workunit.ShouldSpotCheck(lf.ValidationConfig.SpotCheckPercentage) {
-				newlySpotChecked = true
 				cand.unit.SpotCheck = true
 				cand.effectiveRedundancy = 2
 			}
 		}
-		if newlySpotChecked || cand.unit.SpotCheck {
-			c.pendingSpotChecks = append(c.pendingSpotChecks, spotCheckWrite{
-				workUnitID:    uid,
-				volunteerID:   volunteerID,
-				hostID:        opts.HostID,
-				reservedUntil: reservedUntil,
-			})
-		} else {
-			c.pendingWrites = append(c.pendingWrites, workunit.FlushReservation{
-				WorkUnitID:  uid,
-				VolunteerID: volunteerID,
-				// Per-machine attribution (TODO #19): the copy row records which machine
-				// reserved it. Metering (inflight / send floor) is re-keyed onto the host
-				// separately; this is the durable attribution half.
-				HostID:          opts.HostID,
-				ReservedUntil:   reservedUntil,
-				DeadlineSeconds: cand.unit.DeadlineSeconds,
-			})
-		}
-
 		// Echo the reservation window on the unit copy returned to the requester.
 		ru := reservedUntil
 		unitCopy := *cand.unit
 		unitCopy.ReservedUntil = &ru
 		vid := volunteerID
 		unitCopy.ReservedVolunteerID = &vid
-		results = append(results, handOutResult{unit: &unitCopy})
+		results = append(results, handOutResult{unit: &unitCopy, confirm: confirm, enqueue: !confirm})
 		taken++
 
 		// Keep the candidate staged while it still has redundancy headroom for another
@@ -1112,8 +1145,20 @@ func (c *dispatchCache) HandOutWithReason(volunteerID types.ID, opts workunit.As
 		// to N different volunteers in parallel (property 7). Dropped once its copies
 		// are exhausted; a copy that later times out frees a slot and the refiller
 		// re-stages the unit for a fresh distinct volunteer.
-		if cand.dbActiveCount+len(holders) < cand.effectiveRedundancy &&
+		remainingCountable := cand.dbActiveCount - cand.probationCoverage + c.countableHoldersLocked(holders)
+		if remainingCountable < 0 {
+			remainingCountable = 0
+		}
+		if remainingCountable < cand.effectiveRedundancy &&
 			len(holders) < cand.inMemHolderCap() {
+			// A first dispatch can pin an already staged candidate. Retain
+			// that pin for the next copy even if the leaf changes meanwhile.
+			if cand.program == nil && c.deps.artifactVersionRepo != nil {
+				cand.program = &leaf.ExecutionConfig{}
+			}
+			if cand.program != nil && cand.program.Runtime == "" {
+				results[len(results)-1].followUp = cand.program
+			}
 			kept = append(kept, cand)
 		}
 	}
@@ -1127,8 +1172,10 @@ func (c *dispatchCache) HandOutWithReason(volunteerID types.ID, opts workunit.As
 	// Stamp the per-MACHINE send clock ONLY when work was actually handed out, so a
 	// machine that got nothing (no eligible work) may retry immediately and the interval
 	// governs only the spacing between real hand-outs.
+	var sendStamp time.Time
 	if taken > 0 && c.cfg.minSendInterval > 0 {
-		c.lastHandOut[hostKey] = c.now()
+		sendStamp = c.now()
+		c.lastHandOut[hostKey] = sendStamp
 	}
 	var noWork noWorkReply
 	var fallback fallbackPlan
@@ -1145,7 +1192,7 @@ func (c *dispatchCache) HandOutWithReason(volunteerID types.ID, opts workunit.As
 	fallbackOutcome := ""
 	switch fallback.state {
 	case fallbackDue:
-		fb, ran := c.handOutFromDB(volunteerID, hostKey, reqSubject, opts, fallback)
+		fb, ran := c.handOutFromDB(ctx, volunteerID, hostKey, reqSubject, opts, fallback)
 		switch {
 		case len(fb) > 0:
 			results, taken, noWork = fb, len(fb), noWorkReply{}
@@ -1205,6 +1252,18 @@ func (c *dispatchCache) HandOutWithReason(volunteerID types.ID, opts workunit.As
 		c.requestLeafRefill(opts.LeafIDs)
 	}
 
+	// Preview the entire locally selected batch in one read. The fallback
+	// has already checked and committed its selections.
+	var previewIDs []types.ID
+	if c.deps.artifactVersionRepo != nil {
+		for _, r := range results {
+			if r.execConfig == nil {
+				previewIDs = append(previewIDs, r.unit.ID)
+			}
+		}
+	}
+	previews := c.previewPins(ctx, previewIDs)
+
 	// Attach leaf metadata (may fetch under admission; never holds c.mu).
 	final := results[:0]
 	for _, r := range results {
@@ -1235,24 +1294,52 @@ func (c *dispatchCache) HandOutWithReason(volunteerID types.ID, opts workunit.As
 		r.leaf = lf
 		// A leaf can publish its first version between copies. Resolve even
 		// unversioned work from the pin, outside the cache lock.
-		if c.deps.artifactVersionRepo != nil || lf.CurrentArtifactVersionID != nil {
-			r.execConfig = c.resolvePinnedExecConfig(r.unit.ID)
-			if r.execConfig == nil {
-				// Never send a different program under an existing pin.
+		if r.execConfig == nil && (c.deps.artifactVersionRepo != nil || lf.CurrentArtifactVersionID != nil) {
+			r.execConfig, r.pendingPin = c.previewProgram(ctx, r.unit.ID, previews[r.unit.ID])
+			if !pinnedProgramFits(lf, r.execConfig, opts, r.unit.DeadlineSeconds) {
+				// The leaf may have changed between staging and first dispatch.
+				// This volunteer cannot run the selected program.
 				c.releaseInMem(r.unit.ID, volunteerID)
 				continue
 			}
 		}
-		// HR durable pin (first-writer-wins): persist the hardware-class pin set in memory
-		// during hand-out so it survives a re-stage / restart / cross-replica and gates the
-		// DB-fallback FindNextAssignable. Off the hot lock, under the admission semaphore.
-		if c.deps.wuRepo != nil && lf.ValidationConfig.HomogeneousRedundancy && opts.HRClass != "" {
-			c.ensureHRPin(r.unit.ID, opts.HRClass)
+		if ctx.Err() != nil {
+			c.releaseInMem(r.unit.ID, volunteerID)
+			continue
+		}
+		if r.enqueue && (r.pendingPin != nil || lf.ValidationConfig.HomogeneousRedundancy) {
+			r.confirm, r.enqueue = true, false
+		}
+		if r.enqueue && !c.enqueueCheckedCopy(r.unit, volunteerID, opts.HostID) {
+			continue
 		}
 		final = append(final, r)
 	}
-	if drained {
+	final, refused := c.confirmReservations(ctx, final, volunteerID, opts)
+	// A retained candidate follows only a committed selection. A refusal,
+	// canceled request, or concurrent edit must leave it free to change.
+	for _, r := range final {
+		if p := r.execConfig; p != nil && r.followUp != nil {
+			c.mu.Lock()
+			*r.followUp = leaf.ExecutionConfig{
+				Runtime: p.Runtime, Binaries: p.Binaries, GPURequired: p.GPURequired, GPUType: p.GPUType,
+				MaxMemoryMB: p.MaxMemoryMB, RscFpopsEst: p.RscFpopsEst,
+			}
+			c.mu.Unlock()
+		}
+	}
+	if len(final) == 0 && !sendStamp.IsZero() {
+		c.mu.Lock()
+		if c.lastHandOut[hostKey] == sendStamp {
+			delete(c.lastHandOut, hostKey)
+		}
+		c.mu.Unlock()
+	}
+	if drained || len(refused) > 0 {
 		c.signalRefill()
+	}
+	if len(final) == 0 && len(refused) > 0 && skip == nil && ctx.Err() == nil && c.readyLen() > 0 {
+		return c.handOut(ctx, volunteerID, opts, n, refused)
 	}
 	// The machine's count once this reply's units are counted (a hand-out the fallback made
 	// is in it, a voided one is not), stated on the reply beside the cap it was held to.
@@ -1385,6 +1472,30 @@ func (c *dispatchCache) HandOutWithReason(volunteerID types.ID, opts workunit.As
 	return final, drained, handOutReply{noWorkReply: noWork, inflightCap: opts.MaxInflightPerVolunteer, inflightHeld: held}
 }
 
+// enqueueCheckedCopy publishes the write only after the program has been
+// checked. Purging an earlier queued write would race the background flusher.
+func (c *dispatchCache) enqueueCheckedCopy(unit *workunit.WorkUnit, volunteer types.ID, host *types.ID) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	hold, ok := c.reservedInMem[unit.ID][volunteer]
+	if !ok || !hold.confirming || !hold.reservedUntil.Equal(*unit.ReservedUntil) {
+		return false // invalidated while loading the pin
+	}
+	hold.confirming = false
+	c.reservedInMem[unit.ID][volunteer] = hold
+	if unit.SpotCheck {
+		c.pendingSpotChecks = append(c.pendingSpotChecks, spotCheckWrite{
+			workUnitID: unit.ID, volunteerID: volunteer, hostID: host, reservedUntil: hold.reservedUntil,
+		})
+	} else {
+		c.pendingWrites = append(c.pendingWrites, workunit.FlushReservation{
+			WorkUnitID: unit.ID, VolunteerID: volunteer, HostID: host, ReservedUntil: hold.reservedUntil,
+			DeadlineSeconds: unit.DeadlineSeconds,
+		})
+	}
+	return true
+}
+
 // noteStarved reports whether the no-work WARN should be emitted for this machine now,
 // stamping the machine's clock when it returns true. One line per starveLogInterval per
 // machine. Call it only once the WARN is otherwise due, because a true answer spends the
@@ -1432,6 +1543,7 @@ const (
 	rejectInfeasibleDeadline                     // host too slow to finish this unit before its deadline
 	rejectTrustReserved                          // untrusted requester; unit's last slots reserved for trusted subjects
 	rejectStandingBenched                        // requester's account is BENCHED (no dispatch until the bench lapses)
+	rejectCorrelationGroup                       // requester subject or host already active/completed on another unit in correlation_group
 	numRejectReasons                             // sentinel: count of reasons (tally array size)
 )
 
@@ -1473,6 +1585,8 @@ func (r rejectReason) String() string {
 		return "trust_reserved"
 	case rejectStandingBenched:
 		return "standing_benched"
+	case rejectCorrelationGroup:
+		return "correlation_group"
 	default:
 		return "unknown"
 	}
@@ -1612,6 +1726,13 @@ func (c *dispatchCache) eligibleLocked(volunteerID, hostKey types.ID, opts worku
 	if _, did := cand.contributors[subject]; did {
 		return false, rejectAlreadyContributed
 	}
+	// Cross-unit correlation_group separation (TI-36 widened): never hand this requester
+	// a unit when its principal subject OR effective host holds an active or completed
+	// copy (or pending/agreed result) on any other unit sharing the same non-empty
+	// correlation_group. Mirrors correlationGroupGuardSQL across all SQL gates.
+	if c.excludedByCorrelationGroupLocked(cand, subject, hostKey) {
+		return false, rejectCorrelationGroup
+	}
 	// Post-failure cooldown: a volunteer whose recent copy of this unit timed out or was
 	// abandoned is benched for ~one deadline so a fresh volunteer gets first crack. Keyed on
 	// the ACCOUNT, not the subject, by design — the cooldown is a per-account reliability
@@ -1701,7 +1822,11 @@ func (c *dispatchCache) eligibleLocked(volunteerID, hostKey types.ID, opts worku
 			return false, rejectLeafSnapshotStale
 		}
 	}
-	if !leafMatchesCapabilities(lf, opts) {
+	program := cand.program
+	if program == nil || program.Runtime == "" {
+		program = &lf.ExecutionConfig
+	}
+	if !programMatchesCapabilities(lf.ResourceRequirements, program, opts) {
 		return false, rejectCapabilityMismatch
 	}
 	// Feasibility-at-dispatch: don't hand this host a unit its measured benchmark says
@@ -1709,7 +1834,7 @@ func (c *dispatchCache) eligibleLocked(volunteerID, hostKey types.ID, opts worku
 	// instead of this host burning the whole deadline window on a run that the runtime
 	// would kill at the timeout. Skipped (feasible) when any input is unknown. Mirrors
 	// the SQL gate in FlushReservations/ReserveCopy/FindNextAssignable.
-	if !workunit.FeasibleByDeadline(lf.ExecutionConfig.RscFpopsEst, opts.BenchmarkFPOPS, cand.unit.DeadlineSeconds) {
+	if !workunit.FeasibleByDeadline(program.RscFpopsEst, opts.BenchmarkFPOPS, cand.unit.DeadlineSeconds) {
 		return false, rejectInfeasibleDeadline
 	}
 	return true, rejectNone
@@ -1825,6 +1950,7 @@ func (c *dispatchCache) releaseInMemLocked(unitID, volunteerID types.ID) {
 			delete(c.inflight, hc.hostID)
 		}
 	}
+	c.uncountCorrLiveLocked(unitID, volunteerID, false)
 	// MINOR: when an in-memory hold is VOIDED (flush conflict, un-buildable leaf, or
 	// a buffered-abandon's ClearReservation), purge any STILL-QUEUED pending
 	// reservation / spot-check write for this (unit, volunteer) so a late flush
@@ -1935,6 +2061,9 @@ const (
 // Caller holds mu.
 func (c *dispatchCache) closeCopyLocked(unitID, volunteerID types.ID, how copyClose) {
 	c.releaseInMemLocked(unitID, volunteerID)
+	if how != copyVoided {
+		c.uncountCorrLiveLocked(unitID, volunteerID, true)
+	}
 	for i := range c.ready {
 		if c.ready[i].unit.ID != unitID {
 			continue
@@ -2081,6 +2210,7 @@ func (c *dispatchCache) flushPendingFor(ctx context.Context) bool {
 // run-starts so the cache no longer counts it. Also removes it from the ready pool.
 func (c *dispatchCache) onUnitDone(unitID types.ID) {
 	c.mu.Lock()
+	c.dropCorrelationUnitLocked(unitID)
 	defer c.mu.Unlock()
 	if holders := c.reservedInMem[unitID]; holders != nil {
 		for _, hc := range holders {
@@ -2115,6 +2245,7 @@ func (c *dispatchCache) onUnitDone(unitID types.ID) {
 // changed nothing about dispatch until the reconciler happened to catch up.
 func (c *dispatchCache) InvalidateWorkUnit(unitID types.ID) {
 	c.mu.Lock()
+	c.dropCorrelationUnitLocked(unitID)
 	if holders := c.reservedInMem[unitID]; holders != nil {
 		for acct := range holders {
 			c.releaseInMemLocked(unitID, acct)
@@ -2141,15 +2272,18 @@ func (c *dispatchCache) InvalidateWorkUnit(unitID types.ID) {
 // accounting is exact, and only evicts the unit once its redundancy is fully covered.
 // A redundancy=1 unit (or one whose copies are now all accounted) is evicted.
 func (c *dispatchCache) onRunStart(unitID, volunteerID types.ID) {
+	// Resolve the account's cached identity before taking mu (same lock discipline as
+	// HandOut): when no in-memory hold exists on this replica (e.g. recovered after a
+	// restart), the run-started contributor still records the principal's true DID
+	// subject rather than falling back to the per-row sentinel.
+	subject := trust.SubjectForVolunteerID(volunteerID)
+	if ident := c.peekIdentity(volunteerID); ident != nil && ident.trustSubject != "" {
+		subject = ident.trustSubject
+	}
+
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	holders := c.reservedInMem[unitID]
-	// Capture the run-starting holder's trust SUBJECT before dropping its hold, so the
-	// contributor recorded on the staged candidate below is the PRINCIPAL (matching the
-	// subject-keyed contributor set), not the account. Fall back to the sentinel of the
-	// account id when there is no holder entry (e.g. a reservation this replica did not
-	// hand out in memory — recovered from the DB after a restart).
-	subject := trust.SubjectForVolunteerID(volunteerID)
 	if holders != nil {
 		if hc, ok := holders[volunteerID]; ok {
 			if hc.subject != "" {
@@ -2161,6 +2295,7 @@ func (c *dispatchCache) onRunStart(unitID, volunteerID types.ID) {
 			}
 		}
 	}
+	nonCountable := c.effectiveStandingLocked(volunteerID) != volunteer.StandingOK
 	for i := range c.ready {
 		if c.ready[i].unit.ID == unitID {
 			if lc, counted := c.ready[i].liveCopies[volunteerID]; counted {
@@ -2169,10 +2304,16 @@ func (c *dispatchCache) onRunStart(unitID, volunteerID types.ID) {
 				// subject the refill resolved; counting it again would cover the unit
 				// twice for one copy.
 				subject = lc.subject
+				nonCountable = lc.nonCountable
 			} else {
 				// The run-started copy is now a live DB row: move it from the holder set
-				// into dbActiveCount so eligibleLocked still sees the correct coverage.
+				// into dbActiveCount (and probationCoverage when the holder's current
+				// effective standing is non-OK, matching countableLiveCopiesSQL) so
+				// eligibleLocked still sees exact countable coverage.
 				c.ready[i].dbActiveCount++
+				if nonCountable {
+					c.ready[i].probationCoverage++
+				}
 				// Record this principal as a contributor on the STAGED candidate. The unit
 				// stays QUEUED while a redundancy>1 copy runs, so the candidate lingers in
 				// the ready pool across this volunteer's submit (which does not meet
@@ -2189,27 +2330,113 @@ func (c *dispatchCache) onRunStart(unitID, volunteerID types.ID) {
 				if c.ready[i].liveCopies == nil {
 					c.ready[i].liveCopies = make(map[types.ID]liveCopy)
 				}
-				c.ready[i].liveCopies[volunteerID] = liveCopy{subject: subject}
+				c.ready[i].liveCopies[volunteerID] = liveCopy{
+					subject:      subject,
+					nonCountable: nonCountable,
+				}
 			}
 			// Trusted-corroborator reservation: also record this run-started subject as a
-			// post-refill live copy so trustedPresentLocked can count it (evaluated against
-			// the CURRENT score snapshot, like an in-memory hold — NOT frozen like the
+			// post-refill countable live copy so trustedPresentLocked can count it (evaluated
+			// against the CURRENT score snapshot, like an in-memory hold — NOT frozen like the
 			// refill-time contributors). Kept off the gate-off path: only tracked when the
-			// candidate carries a trusted requirement.
-			if c.ready[i].effectiveTrustK > 0 {
+			// candidate carries a trusted requirement and the holder's standing is OK.
+			if c.ready[i].effectiveTrustK > 0 && !nonCountable {
 				if c.ready[i].runStartedSubjects == nil {
 					c.ready[i].runStartedSubjects = make(map[string]struct{})
 				}
 				c.ready[i].runStartedSubjects[subject] = struct{}{}
 			}
-			remainingHolders := len(c.reservedInMem[unitID])
-			if c.ready[i].dbActiveCount+remainingHolders >= c.ready[i].effectiveRedundancy {
-				// Redundancy fully covered: drop it from ready (the refiller re-stages it
-				// if a copy later times out and frees a slot).
+			remainingHolders := c.reservedInMem[unitID]
+			countableCoverage := c.ready[i].dbActiveCount - c.ready[i].probationCoverage + c.countableHoldersLocked(remainingHolders)
+			if countableCoverage < 0 {
+				countableCoverage = 0
+			}
+			if countableCoverage >= c.ready[i].effectiveRedundancy {
+				// Countable redundancy fully covered: drop it from ready (the refiller
+				// re-stages it if a copy later times out and frees a slot).
 				c.ready = append(c.ready[:i], c.ready[i+1:]...)
 			}
 			break
 		}
+	}
+}
+
+// onCopySubmitted promotes one volunteer's copy on a still-QUEUED (partial-quorum) unit
+// from a live copy into a durable PENDING result contributor. When SubmitResult commits a
+// PENDING result that does not yet complete the unit, the unit remains staged in ready;
+// promoting the copy out of liveCopies into pendingContributors ensures a subsequent stray
+// or sibling-device copy close (uncountLiveCopy) can never un-count a submitted result.
+func (c *dispatchCache) onCopySubmitted(unitID, volunteerID types.ID, subject string, trustScoreAtSubmit int, nonCountable bool) {
+	if subject == "" {
+		subject = trust.SubjectForVolunteerID(volunteerID)
+		if ident := c.peekIdentity(volunteerID); ident != nil && ident.trustSubject != "" {
+			subject = ident.trustSubject
+		}
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	hadHold := false
+	if holders := c.reservedInMem[unitID]; holders != nil {
+		if hc, ok := holders[volunteerID]; ok {
+			hadHold = true
+			if subject == "" && hc.subject != "" {
+				subject = hc.subject
+			}
+			delete(holders, volunteerID)
+			if len(holders) == 0 {
+				delete(c.reservedInMem, unitID)
+			}
+			if c.inflight[hc.hostID] > 0 {
+				c.inflight[hc.hostID]--
+				if c.inflight[hc.hostID] == 0 {
+					delete(c.inflight, hc.hostID)
+				}
+			}
+		}
+	}
+	for i := range c.ready {
+		if c.ready[i].unit.ID != unitID {
+			continue
+		}
+		if lc, counted := c.ready[i].liveCopies[volunteerID]; counted {
+			delete(c.ready[i].liveCopies, volunteerID)
+			if nonCountable && !lc.nonCountable {
+				c.ready[i].probationCoverage++
+			} else if !nonCountable && lc.nonCountable && c.ready[i].probationCoverage > 0 {
+				c.ready[i].probationCoverage--
+			}
+			stillRunningSameSubject := false
+			for _, other := range c.ready[i].liveCopies {
+				if other.subject == lc.subject && !other.nonCountable {
+					stillRunningSameSubject = true
+					break
+				}
+			}
+			if !stillRunningSameSubject {
+				delete(c.ready[i].runStartedSubjects, lc.subject)
+			}
+		} else if hadHold {
+			c.ready[i].dbActiveCount++
+			if nonCountable {
+				c.ready[i].probationCoverage++
+			}
+		}
+		if c.ready[i].pendingContributors == nil {
+			c.ready[i].pendingContributors = make(map[string]struct{})
+		}
+		c.ready[i].pendingContributors[subject] = struct{}{}
+		if c.ready[i].contributors == nil {
+			c.ready[i].contributors = make(map[string]struct{})
+		}
+		c.ready[i].contributors[subject] = struct{}{}
+		if c.ready[i].effectiveTrustK > 0 && !nonCountable && trustScoreAtSubmit >= c.ready[i].effectiveTrustFloor {
+			if c.ready[i].trustedContributors == nil {
+				c.ready[i].trustedContributors = make(map[string]struct{})
+			}
+			c.ready[i].trustedContributors[subject] = struct{}{}
+		}
+		break
 	}
 }
 
@@ -2254,6 +2481,23 @@ func (c *dispatchCache) peekLeafFresh(id types.ID) (*leaf.Leaf, bool) {
 	return cl.leaf, c.now().Sub(cl.fetchedAt) < c.cfg.leafSnapshotTTL
 }
 
+// loadDispatchLeaf keeps editable drafts out of dispatch. Staged unpinned
+// units follow this snapshot, refreshed on publication, rollback, or TTL.
+// The caller already holds admission, so read the version on that budget.
+func (c *dispatchCache) loadDispatchLeaf(ctx context.Context, id types.ID) (*leaf.Leaf, error) {
+	lf, err := c.deps.leafRepo.GetByID(ctx, id)
+	if err != nil || lf == nil || lf.CurrentArtifactVersionID == nil || c.deps.artifactVersionRepo == nil {
+		return lf, err
+	}
+	v, err := c.deps.artifactVersionRepo.GetVersionByID(ctx, *lf.CurrentArtifactVersionID)
+	if err != nil {
+		return nil, err
+	}
+	snapshot := *lf
+	snapshot.ExecutionConfig = v.ExecutionConfig
+	return &snapshot, nil
+}
+
 // getLeaf returns the leaf for building an accepted hand-out's assignment. Off the
 // hot path. It re-reads from Postgres on a miss OR when the cached snapshot is older
 // than leafSnapshotTTL, so a new artifact version propagates to assignments within
@@ -2277,7 +2521,7 @@ func (c *dispatchCache) getLeaf(id types.ID) (*leaf.Leaf, error) {
 		return nil, ctx.Err()
 	}
 	defer release()
-	lf, err := c.deps.leafRepo.GetByID(ctx, id)
+	lf, err := c.loadDispatchLeaf(ctx, id)
 	if err != nil {
 		if cl != nil {
 			return cl.leaf, nil // serve the (stale) snapshot on a transient read error
@@ -2305,7 +2549,7 @@ func (c *dispatchCache) warmLeaf(ctx context.Context, id types.ID) {
 	if _, fresh := c.peekLeafFresh(id); fresh {
 		return
 	}
-	lf, err := c.deps.leafRepo.GetByID(ctx, id)
+	lf, err := c.loadDispatchLeaf(ctx, id)
 	if err != nil {
 		c.logger.Warn("dispatch cache: failed to warm leaf metadata", "leaf_id", id, "error", err)
 		return
@@ -2346,7 +2590,7 @@ func (c *dispatchCache) InvalidateLeaf(id types.ID) {
 // getVersion returns an immutable artifact version row, caching it for the process
 // lifetime (a published version never changes). Off the hot path. (nil, nil) when no
 // artifact repo is wired.
-func (c *dispatchCache) getVersion(id types.ID) (*leaf.ArtifactVersion, error) {
+func (c *dispatchCache) getVersion(parent context.Context, id types.ID) (*leaf.ArtifactVersion, error) {
 	if c.deps.artifactVersionRepo == nil {
 		return nil, nil
 	}
@@ -2356,7 +2600,7 @@ func (c *dispatchCache) getVersion(id types.ID) (*leaf.ArtifactVersion, error) {
 	if v != nil {
 		return v, nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), dispatchDBTimeout)
+	ctx, cancel := context.WithTimeout(parent, dispatchDBTimeout)
 	defer cancel()
 	release, ok := c.acquire(ctx)
 	if !ok {
@@ -2373,62 +2617,45 @@ func (c *dispatchCache) getVersion(id types.ID) (*leaf.ArtifactVersion, error) {
 	return ver, nil
 }
 
-// ensurePin freezes the program at first dispatch and returns the effective pin
-// (ok=false on DB pressure or error, so the caller withholds the assignment).
-func (c *dispatchCache) ensurePin(unitID types.ID) (leaf.WorkUnitPin, bool) {
-	if c.deps.artifactVersionRepo == nil {
-		return leaf.WorkUnitPin{}, false
+// Read the effective programs before matching the host. Release admission
+// before resolving immutable versions.
+func (c *dispatchCache) previewPins(parent context.Context, ids []types.ID) map[types.ID]leaf.WorkUnitPin {
+	if len(ids) == 0 || c.deps.artifactVersionRepo == nil {
+		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), dispatchDBTimeout)
+	ctx, cancel := context.WithTimeout(parent, dispatchDBTimeout)
 	defer cancel()
 	release, ok := c.acquire(ctx)
 	if !ok {
-		return leaf.WorkUnitPin{}, false
+		return nil
 	}
 	defer release()
-	pinned, err := c.deps.artifactVersionRepo.EnsureWorkUnitPin(ctx, unitID)
+	pins, err := c.deps.artifactVersionRepo.PreviewWorkUnitPins(ctx, ids)
 	if err != nil {
-		c.logger.Warn("dispatch cache: failed to pin work unit version", "work_unit_id", unitID, "error", err)
-		return leaf.WorkUnitPin{}, false
-	}
-	return pinned, true
-}
-
-// ensureHRPin durably stamps the homogeneous-redundancy hardware class on a unit
-// (first-writer-wins). Mirrors ensurePin: off the hot lock, under the admission
-// semaphore, best-effort (a failed pin just means the next hand-out retries it — the
-// in-memory pin already constrains same-process dispatch).
-func (c *dispatchCache) ensureHRPin(unitID types.ID, class string) {
-	ctx, cancel := context.WithTimeout(context.Background(), dispatchDBTimeout)
-	defer cancel()
-	release, ok := c.acquire(ctx)
-	if !ok {
-		return
-	}
-	defer release()
-	if _, err := c.deps.wuRepo.EnsureWorkUnitHRClass(ctx, unitID, class); err != nil {
-		c.logger.Warn("dispatch cache: failed to pin work unit hr_class", "work_unit_id", unitID, "error", err)
-	}
-}
-
-// resolvePinnedExecConfig serves the immutable snapshot. A nil result voids
-// the hand-out. Never nest admission acquires.
-func (c *dispatchCache) resolvePinnedExecConfig(unitID types.ID) *leaf.ExecutionConfig {
-	pinned, ok := c.ensurePin(unitID)
-	if !ok {
+		c.logger.Warn("dispatch cache: failed to read work unit versions", "error", err)
 		return nil
 	}
-	if pinned.VersionID == nil {
-		return pinned.Config
+	return pins
+}
+
+// previewProgram returns the matching program and, on first dispatch,
+// the selection the reservation must verify in its transaction.
+func (c *dispatchCache) previewProgram(ctx context.Context, unitID types.ID, pin leaf.WorkUnitPin) (*leaf.ExecutionConfig, *leaf.WorkUnitPin) {
+	var pending *leaf.WorkUnitPin
+	if pin.Provisional {
+		pending = &pin
 	}
-	ver, err := c.getVersion(*pinned.VersionID)
+	if pin.VersionID == nil {
+		return pin.Config, pending
+	}
+	ver, err := c.getVersion(ctx, *pin.VersionID)
 	if err != nil || ver == nil {
-		c.logger.Warn("dispatch cache: failed to load pinned version",
-			"work_unit_id", unitID, "version_id", *pinned.VersionID, "error", err)
-		return nil
+		c.logger.Warn("dispatch cache: failed to load selected version",
+			"work_unit_id", unitID, "version_id", *pin.VersionID, "error", err)
+		return nil, nil
 	}
 	cfg := ver.ExecutionConfig
-	return &cfg
+	return &cfg, pending
 }
 
 // --- volunteer identity cache (Blocker 1: identity off the hot path) ----------
@@ -2464,22 +2691,29 @@ func (c *dispatchCache) putIdentity(v *volunteer.Volunteer) {
 	c.identityMu.Unlock()
 }
 
+// The runtime list and native platform belong to one machine. Neither
+// may be inferred from another machine that happens to share its account.
+type hostRuntimeOffer struct {
+	runtimes []string
+	platform string
+}
+
 // putHostRuntimes warms (or refreshes) the advertised-runtimes snapshot for a machine,
 // keyed by effective host id (TODO #19). Called at RegisterVolunteer when the volunteer
 // reports a host, so the first RequestWorkUnit from that machine resolves its own
 // runtimes in memory.
-func (c *dispatchCache) putHostRuntimes(hostID types.ID, runtimes []string) {
+func (c *dispatchCache) putHostRuntimes(hostID types.ID, runtimes []string, hw volunteer.HardwareCapabilities) {
 	rts := make([]string, len(runtimes))
 	copy(rts, runtimes)
 	c.hostRuntimeMu.Lock()
-	c.hostRuntimeCache[hostID] = rts
+	c.hostRuntimeCache[hostID] = hostRuntimeOffer{runtimes: rts, platform: nativePlatform(hw)}
 	c.hostRuntimeMu.Unlock()
 }
 
-// peekHostRuntimes returns a machine's advertised runtimes without a DB fetch (nil,false
+// peekHostRuntimes returns a machine's advertised runtimes without a DB fetch (ok=false
 // on a miss). The hot path uses it to resolve the REQUESTING host's runtimes; a miss
 // falls back to resolveHostRuntimes (a bounded DB read) and then the account's runtimes.
-func (c *dispatchCache) peekHostRuntimes(hostID types.ID) ([]string, bool) {
+func (c *dispatchCache) peekHostRuntimes(hostID types.ID) (hostRuntimeOffer, bool) {
 	c.hostRuntimeMu.Lock()
 	defer c.hostRuntimeMu.Unlock()
 	rts, ok := c.hostRuntimeCache[hostID]
@@ -2497,18 +2731,18 @@ func (c *dispatchCache) peekHostRuntimes(hostID types.ID) ([]string, bool) {
 // timeout, mirroring resolveIdentity, so a reconnect storm sheds instead of collapsing the
 // pool; on shed / not-found / no host repo it returns ok=false and the caller falls back
 // to the account runtimes. The steady state (warm cache) never reaches here.
-func (c *dispatchCache) resolveHostRuntimes(hostID types.ID) ([]string, bool) {
+func (c *dispatchCache) resolveHostRuntimes(hostID types.ID) (hostRuntimeOffer, bool) {
 	if rts, ok := c.peekHostRuntimes(hostID); ok {
 		return rts, true
 	}
 	if c.deps.hostRepo == nil {
-		return nil, false
+		return hostRuntimeOffer{}, false
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), dispatchDBTimeout)
 	defer cancel()
 	release, ok := c.acquire(ctx)
 	if !ok {
-		return nil, false // admission saturated: fall back to account runtimes this request
+		return hostRuntimeOffer{}, false // admission saturated: fall back to account runtimes this request
 	}
 	defer release()
 	h, err := c.deps.hostRepo.GetByID(ctx, hostID)
@@ -2516,9 +2750,9 @@ func (c *dispatchCache) resolveHostRuntimes(hostID types.ID) ([]string, bool) {
 		if !isNotFound(err) {
 			c.logger.Warn("dispatch cache: host runtimes resolve failed", "host_id", hostID, "error", err)
 		}
-		return nil, false
+		return hostRuntimeOffer{}, false
 	}
-	c.putHostRuntimes(hostID, h.AvailableRuntimes)
+	c.putHostRuntimes(hostID, h.AvailableRuntimes, h.HardwareCapabilities)
 	return c.peekHostRuntimes(hostID)
 }
 
@@ -2845,7 +3079,7 @@ func (c *dispatchCache) refreshStaleLeafSnapshots(ctx context.Context) {
 	}
 	defer release()
 	for _, id := range stale {
-		lf, err := c.deps.leafRepo.GetByID(dbCtx, id)
+		lf, err := c.loadDispatchLeaf(dbCtx, id)
 		if err != nil && !isNotFound(err) {
 			c.logger.Warn("dispatch cache: stale leaf snapshot refresh failed; keeping prior snapshot",
 				"leaf_id", id, "error", err)
@@ -2987,6 +3221,7 @@ func (c *dispatchCache) fetchAndStage(ctx context.Context, want int, excluded, l
 		contributors, pending, live := contributorSets(dc.LiveContributors, dc.PendingContributorSubjects)
 		staged = append(staged, candidate{
 			unit:                dc.WorkUnit,
+			program:             dc.ProgramRequirements,
 			effectiveRedundancy: dc.RedundancyFactor,
 			dbActiveCount:       dc.ActiveAssignments,
 			// Non-countable portion of the raw seed (account standing, BG-24b), subtracted
@@ -3004,6 +3239,9 @@ func (c *dispatchCache) fetchAndStage(ctx context.Context, want int, excluded, l
 			effectiveTrustK:     dc.EffectiveTrustK,
 			effectiveTrustFloor: dc.EffectiveTrustFloor,
 			trustedContributors: strSet(dc.TrustedContributorSubjects),
+			corrDurableSubjects: strSet(dc.CorrelationDurableSubjects),
+			corrDurableHosts:    idSet(dc.CorrelationDurableHosts),
+			corrLiveCopies:      dc.CorrelationLiveCopies,
 		})
 	}
 
@@ -3049,8 +3287,17 @@ func (c *dispatchCache) fetchAndStage(ctx context.Context, want int, excluded, l
 		if len(c.ready) >= c.cfg.readyPoolSize {
 			break
 		}
+		if cg := cd.unit.CorrelationKey(); cg != "" {
+			if c.unitCorrGroup == nil {
+				c.unitCorrGroup = make(map[types.ID]string)
+			}
+			c.unitCorrGroup[uid] = cg
+		}
 		c.ready = append(c.ready, cd)
 		stagedCount++
+	}
+	if stagedCount > 0 && c.cfg.shuffleSeed != "" {
+		c.sortReadyLocked()
 	}
 	c.mu.Unlock()
 	// D-3: confirm a successful restock and how much of the returned batch actually
@@ -3719,6 +3966,7 @@ func (c *dispatchCache) reconcileOnce(ctx context.Context) {
 	c.reconcileHeldCopies(ctx)
 	c.pruneStarveLog()
 	c.pruneFallbackRuns()
+	c.pruneCorrelationGroups()
 	c.releaseLapsedHolds()
 
 	dbCtx, cancel := context.WithTimeout(ctx, dispatchDBTimeout)
@@ -3728,6 +3976,7 @@ func (c *dispatchCache) reconcileOnce(ctx context.Context) {
 		return
 	}
 	defer release()
+	c.reconcileCorrelationGroups(dbCtx)
 	dbCounts, err := c.deps.wuRepo.CountActiveByHost(dbCtx)
 	if err != nil {
 		c.logger.Warn("dispatch cache: inflight reconcile failed", "error", err)
@@ -3740,6 +3989,13 @@ func (c *dispatchCache) reconcileOnce(ctx context.Context) {
 	// reflected in dbCounts). The pending write carries a nullable host id; meterID folds
 	// a no-host write onto the account id, matching CountActiveByHost's COALESCE.
 	pending := make(map[types.ID]int)
+	for _, holds := range c.reservedInMem {
+		for _, h := range holds {
+			if h.confirming {
+				pending[h.hostID]++
+			}
+		}
+	}
 	for _, rec := range c.pendingWrites {
 		pending[meterID(rec.VolunteerID, rec.HostID)]++
 	}
@@ -3820,6 +4076,7 @@ func (c *dispatchCache) releaseLapsedHolds() {
 		for acct, hc := range holders {
 			if hc.reservedUntil.Before(cutoff) {
 				c.releaseInMemLocked(unitID, acct)
+				c.uncountCorrLiveLocked(unitID, acct, true)
 				released++
 			}
 		}
@@ -3850,8 +4107,17 @@ func (c *dispatchCache) pruneStarveLog() {
 // in memory, ported verbatim from FindNextAssignable's SQL predicates (cpu cores,
 // max_memory_mb budget, disk, GPU required/vram/vendor/compute-capability, runtime).
 func leafMatchesCapabilities(lf *leaf.Leaf, opts workunit.AssignmentOptions) bool {
-	rr := lf.ResourceRequirements
-	ec := lf.ExecutionConfig
+	return programMatchesCapabilities(lf.ResourceRequirements, &lf.ExecutionConfig, opts)
+}
+
+// The final check uses the same immutable program and leaf requirements
+// as buildWorkUnitAssignment, including the runtime supported by each GPU.
+func pinnedProgramFits(lf *leaf.Leaf, ec *leaf.ExecutionConfig, opts workunit.AssignmentOptions, deadline int) bool {
+	return ec != nil && programMatchesCapabilities(lf.ResourceRequirements, ec, opts) &&
+		workunit.FeasibleByDeadline(ec.RscFpopsEst, opts.BenchmarkFPOPS, deadline)
+}
+
+func programMatchesCapabilities(rr leaf.ResourceRequirements, ec *leaf.ExecutionConfig, opts workunit.AssignmentOptions) bool {
 	runtime := ec.Runtime
 	if runtime == "" {
 		runtime = leaf.RuntimeNative
@@ -3874,39 +4140,34 @@ func leafMatchesCapabilities(lf *leaf.Leaf, opts workunit.AssignmentOptions) boo
 	if int64(rr.MinDiskMB) > opts.MaxDiskMB {
 		return false
 	}
-	// GPU presence: a leaf needs a GPU if EITHER flag is set.
-	// execution_config.gpu_required is the natural place a leaf author declares it;
-	// resource_requirements.gpu_required is the parallel matching field. The two were
-	// historically unsynced, so a leaf that set only the execution_config flag (with
-	// gpu_type left at the default ANY) slipped past the presence gate and reached
-	// GPU-less volunteers, which then failed at runtime (#30). Gate presence + VRAM on
-	// either flag; min_gpu_vram_mb lives in resource_requirements.
-	if rr.GPURequired || ec.GPURequired {
-		if !opts.HasGPU || rr.MinGPUVRAMMB > opts.MaxGPUVRAMMB {
-			return false
-		}
-	}
-	// GPU compute capability (resource_requirements.gpu_compute_capability), when required.
-	if rr.GPURequired && rr.GPUComputeCapability != nil && *rr.GPUComputeCapability != "" {
-		if !containsString(opts.GPUComputeCapabilities, *rr.GPUComputeCapability) {
-			return false
-		}
-	}
-	// Runtime: leaf runtime must be one the volunteer can run.
 	if !containsString(opts.AvailableRuntimes, runtime) {
 		return false
 	}
-	// GPU vendor/type (execution_config.gpu_type): if the exec config requires a GPU and
-	// pins a specific vendor/type, the volunteer must have it.
-	if ec.GPURequired {
-		gpuType := strings.ToUpper(strings.TrimSpace(ec.GPUType))
-		if gpuType != "" && gpuType != "ANY" {
-			if !containsString(opts.GPUVendors, gpuType) {
-				return false
-			}
-		}
+	if runtime == leaf.RuntimeNative && (opts.NativePlatform == "" || ec.Binaries[opts.NativePlatform] == "") {
+		return false
 	}
-	return true
+	if !rr.GPURequired && !ec.GPURequired {
+		return true
+	}
+	// One card must satisfy every condition. Combining the VRAM of the
+	// largest device with the vendor of another would strand this job.
+	vendor := strings.ToUpper(strings.TrimSpace(ec.GPUType))
+	if vendor == leaf.GPUTypeMetal {
+		vendor = leaf.GPUTypeApple
+	}
+	for _, card := range opts.GPUOffers {
+		if card.Runtime != runtime || card.AllowedVRAMMB < rr.MinGPUVRAMMB {
+			continue
+		}
+		if vendor != "" && vendor != leaf.GPUTypeAny && card.Vendor != vendor {
+			continue
+		}
+		if cc := rr.GPUComputeCapability; cc != nil && *cc != "" && card.ComputeCapability != *cc {
+			continue
+		}
+		return true
+	}
+	return false
 }
 
 // benchSet builds a candidate's timed bench map from the refill snapshot's
@@ -3971,6 +4232,239 @@ func strSet(ss []string) map[string]struct{} {
 		s[v] = struct{}{}
 	}
 	return s
+}
+
+func idSet(ids []types.ID) map[types.ID]struct{} {
+	if len(ids) == 0 {
+		return nil
+	}
+	s := make(map[types.ID]struct{}, len(ids))
+	for _, id := range ids {
+		s[id] = struct{}{}
+	}
+	return s
+}
+
+func priorityRank(p workunit.WorkUnitPriority) int {
+	switch p {
+	case workunit.WorkUnitPriorityCritical:
+		return 3
+	case workunit.WorkUnitPriorityHigh:
+		return 2
+	default:
+		return 1
+	}
+}
+
+// sortReadyLocked orders ready candidates by priority DESC, then seeded SHA-256
+// dispatch hash ASC, then created_at ASC — matching SQL dispatchOrderBySQL when
+// shuffleSeed is configured. Caller holds mu.
+func (c *dispatchCache) sortReadyLocked() {
+	if c.cfg.shuffleSeed == "" || len(c.ready) <= 1 {
+		return
+	}
+	seed := c.cfg.shuffleSeed
+	sort.SliceStable(c.ready, func(i, j int) bool {
+		pi, pj := priorityRank(c.ready[i].unit.Priority), priorityRank(c.ready[j].unit.Priority)
+		if pi != pj {
+			return pi > pj
+		}
+		hi := workunit.DispatchOrderHash(seed, c.ready[i].unit.LeafID, c.ready[i].unit.ID)
+		hj := workunit.DispatchOrderHash(seed, c.ready[j].unit.LeafID, c.ready[j].unit.ID)
+		if hi != hj {
+			return hi < hj
+		}
+		return c.ready[i].unit.CreatedAt.Before(c.ready[j].unit.CreatedAt)
+	})
+}
+
+func (c *dispatchCache) excludedByCorrelationGroupLocked(cand candidate, subject string, hostKey types.ID) bool {
+	cg := cand.unit.CorrelationKey()
+	if cg == "" {
+		return false
+	}
+	return c.excludedByCorrelationGroupKeyLocked(cg, cand.unit.ID, cand.corrDurableSubjects, cand.corrDurableHosts, cand.corrLiveCopies, subject, hostKey)
+}
+
+func (c *dispatchCache) excludedByCorrelationGroupKeyLocked(
+	cg string,
+	selfUnitID types.ID,
+	durableSubjects map[string]struct{},
+	durableHosts map[types.ID]struct{},
+	stagedLive []workunit.CorrelationLiveCopy,
+	subject string,
+	hostKey types.ID,
+) bool {
+	if cg == "" {
+		return false
+	}
+	if _, ok := durableSubjects[subject]; ok {
+		return true
+	}
+	if _, ok := durableHosts[hostKey]; ok {
+		return true
+	}
+	for _, lc := range stagedLive {
+		if lc.WorkUnitID != selfUnitID && (lc.Subject == subject || lc.HostKey == hostKey) {
+			return true
+		}
+	}
+	if live := c.corrLive[cg]; live != nil {
+		for k, p := range live {
+			if k.unitID != selfUnitID && (p.subject == subject || p.hostKey == hostKey) {
+				return true
+			}
+		}
+	}
+	if comp := c.corrCompleted[cg]; comp != nil {
+		if _, ok := comp.subjects[subject]; ok {
+			return true
+		}
+		if _, ok := comp.hosts[hostKey]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *dispatchCache) recordCorrLiveLocked(cg string, unitID, volunteerID, hostKey types.ID, subject string) {
+	if cg == "" {
+		return
+	}
+	if c.unitCorrGroup == nil {
+		c.unitCorrGroup = make(map[types.ID]string)
+	}
+	if c.corrLive == nil {
+		c.corrLive = make(map[string]map[corrCopyKey]corrParticipant)
+	}
+	c.unitCorrGroup[unitID] = cg
+	m := c.corrLive[cg]
+	if m == nil {
+		m = make(map[corrCopyKey]corrParticipant)
+		c.corrLive[cg] = m
+	}
+	m[corrCopyKey{unitID: unitID, volunteerID: volunteerID}] = corrParticipant{
+		subject: subject,
+		hostKey: hostKey,
+	}
+}
+
+func (c *dispatchCache) uncountCorrLiveLocked(unitID, volunteerID types.ID, dropFromStagedSnapshots bool) {
+	cg := c.unitCorrGroup[unitID]
+	if cg != "" {
+		if m := c.corrLive[cg]; m != nil {
+			delete(m, corrCopyKey{unitID: unitID, volunteerID: volunteerID})
+			if len(m) == 0 {
+				delete(c.corrLive, cg)
+			}
+		}
+	} else {
+		for g, m := range c.corrLive {
+			if _, ok := m[corrCopyKey{unitID: unitID, volunteerID: volunteerID}]; ok {
+				cg = g
+				delete(m, corrCopyKey{unitID: unitID, volunteerID: volunteerID})
+				if len(m) == 0 {
+					delete(c.corrLive, g)
+				}
+				break
+			}
+		}
+	}
+	if !dropFromStagedSnapshots {
+		return
+	}
+	for i := range c.ready {
+		if cg != "" && c.ready[i].unit.CorrelationKey() != cg {
+			continue
+		}
+		live := c.ready[i].corrLiveCopies
+		if len(live) == 0 {
+			continue
+		}
+		kept := live[:0]
+		for _, lc := range live {
+			if lc.WorkUnitID == unitID && lc.VolunteerID == volunteerID {
+				continue
+			}
+			kept = append(kept, lc)
+		}
+		if len(kept) == 0 {
+			c.ready[i].corrLiveCopies = nil
+		} else {
+			c.ready[i].corrLiveCopies = kept
+		}
+	}
+}
+
+// onCorrelationCompleted moves a submitted copy on a correlated unit from live
+// correlation tracking into post-staging durable correlation exclusions so any
+// sibling/check units still staged in ready immediately exclude both the submitter's
+// principal subject and effective host.
+func (c *dispatchCache) onCorrelationCompleted(cg string, unitID, volunteerID, hostKey types.ID, subject string) {
+	if cg == "" {
+		return
+	}
+	if subject == "" {
+		subject = trust.SubjectForVolunteerID(volunteerID)
+		if ident := c.peekIdentity(volunteerID); ident != nil && ident.trustSubject != "" {
+			subject = ident.trustSubject
+		}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if m := c.corrLive[cg]; m != nil {
+		delete(m, corrCopyKey{unitID: unitID, volunteerID: volunteerID})
+		if len(m) == 0 {
+			delete(c.corrLive, cg)
+		}
+	}
+	if c.corrCompleted == nil {
+		c.corrCompleted = make(map[string]*corrCompletedSet)
+	}
+	comp := c.corrCompleted[cg]
+	if comp == nil {
+		comp = &corrCompletedSet{
+			subjects: make(map[string]struct{}),
+			hosts:    make(map[types.ID]struct{}),
+		}
+		c.corrCompleted[cg] = comp
+	}
+	comp.subjects[subject] = struct{}{}
+	comp.hosts[hostKey] = struct{}{}
+}
+
+func (c *dispatchCache) pruneCorrelationGroups() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.corrCompleted) == 0 && len(c.unitCorrGroup) == 0 {
+		return
+	}
+	stagedGroups := make(map[string]struct{}, len(c.ready))
+	activeUnits := make(map[types.ID]struct{}, len(c.ready)+len(c.reservedInMem))
+	for i := range c.ready {
+		activeUnits[c.ready[i].unit.ID] = struct{}{}
+		if cg := c.ready[i].unit.CorrelationKey(); cg != "" {
+			stagedGroups[cg] = struct{}{}
+		}
+	}
+	for uid := range c.reservedInMem {
+		activeUnits[uid] = struct{}{}
+	}
+	for _, m := range c.corrLive {
+		for k := range m {
+			activeUnits[k.unitID] = struct{}{}
+		}
+	}
+	for cg := range c.corrCompleted {
+		if _, needed := stagedGroups[cg]; !needed {
+			delete(c.corrCompleted, cg)
+		}
+	}
+	for uid := range c.unitCorrGroup {
+		if _, active := activeUnits[uid]; !active {
+			delete(c.unitCorrGroup, uid)
+		}
+	}
 }
 
 // contributorSets builds a staged candidate's contributor bookkeeping from the refill

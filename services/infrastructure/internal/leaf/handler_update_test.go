@@ -6,6 +6,8 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/lettuce-compute/infrastructure/internal/types"
@@ -62,6 +64,46 @@ func doUpdate(t *testing.T, h *LeafHandler, id types.ID, body string) *httptest.
 // TestHandleUpdate_MergesValidationConfig verifies the #41 fix: sending ONLY ignore_fields
 // in validation_config overlays that one field and PRESERVES the rest (redundancy,
 // comparison_mode, threshold) instead of zeroing them via whole-block replace.
+func TestHandleUpdateRejectsRetiredFileField(t *testing.T) {
+	lf := newUpdateTestLeaf()
+	h := &LeafHandler{repo: &mockUpdateRepo{leaf: lf}, logger: slog.Default()}
+	rec := doUpdate(t, h, lf.ID, `{"execution_config":{"model_artifacts":[]}}`)
+	if rec.Code < 400 || rec.Code >= 500 {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestHandleUpdateReplacesSharedArtifacts(t *testing.T) {
+	old := SharedArtifact{Name: "old.bin", URL: "https://example.org/old.bin", SHA256: strings.Repeat("a", 64), SizeBytes: 23}
+	next := SharedArtifact{Name: "new.bin", URL: "https://example.org/new.bin", SHA256: strings.Repeat("b", 64)}
+	keep := []SharedArtifact{old}
+	for _, tc := range []struct {
+		name, patch string
+		status      int
+		want        []SharedArtifact
+	}{
+		{"omitted", `{"max_disk_mb":2048}`, 200, keep},
+		{"clear", `{"shared_artifacts":[]}`, 200, nil},
+		{"clear null", `{"shared_artifacts":null}`, 200, nil},
+		{"omit size", `{"shared_artifacts":[{"name":"new.bin","url":"https://example.org/new.bin","sha256":"` + next.SHA256 + `"}]}`, 200, []SharedArtifact{next}},
+		{"omit digest", `{"shared_artifacts":[{"name":"new.bin","url":"https://example.org/new.bin","size_bytes":5}]}`, 400, keep},
+		{"null element", `{"shared_artifacts":[null]}`, 400, keep},
+		{"case folded key", `{"SHARED_ARTIFACTS":[{}]}`, 400, keep},
+		{"repeated key", `{"shared_artifacts":[{"name":"new.bin","url":"https://example.org/new.bin","sha256":"` + next.SHA256 + `"}],"shared_artifacts":[{}]}`, 400, keep},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lf := newUpdateTestLeaf()
+			image := "example/runner:1"
+			lf.ExecutionConfig = ExecutionConfig{Runtime: RuntimeContainer, Image: &image, SharedArtifacts: []SharedArtifact{old}}
+			h := &LeafHandler{repo: &mockUpdateRepo{leaf: lf}, logger: slog.Default()}
+			rec := doUpdate(t, h, lf.ID, `{"execution_config":`+tc.patch+`}`)
+			if rec.Code != tc.status || !slices.Equal(lf.ExecutionConfig.SharedArtifacts, tc.want) {
+				t.Fatalf("status %d, files %+v, want status %d, files %+v", rec.Code, lf.ExecutionConfig.SharedArtifacts, tc.status, tc.want)
+			}
+		})
+	}
+}
+
 func TestHandleUpdate_MergesValidationConfig(t *testing.T) {
 	lf := newUpdateTestLeaf()
 	h := &LeafHandler{repo: &mockUpdateRepo{leaf: lf}, logger: slog.Default()}

@@ -169,7 +169,7 @@ describe("leafRequirementItems", () => {
     expect(gpu.shortfall).toBe("no GPU detected or enabled");
   });
 
-  it("gates the vendor on the execution spec flag and ignores ANY", () => {
+  it("checks the vendor with either flag and ignores ANY on older daemons", () => {
     const amd = makeMachine({ gpu_vendors: ["AMD"] });
     const specFlag = makeLeaf({
       execution_spec: { gpu_required: true },
@@ -178,13 +178,13 @@ describe("leafRequirementItems", () => {
     expect(leafRequirementItems(specFlag, amd)[0].shortfall).toBe("yours is AMD");
 
     const rrFlagOnly = makeLeaf({ resource_requirements: { gpu_required: true, gpu_type: "NVIDIA" } });
-    expect(leafRequirementItems(rrFlagOnly, amd)[0].shortfall).toBeUndefined();
+    expect(leafRequirementItems(rrFlagOnly, amd)[0].shortfall).toBe("yours is AMD");
 
     const any = makeLeaf({ execution_spec: { gpu_required: true }, resource_requirements: { gpu_type: "ANY" } });
     expect(leafRequirementItems(any, amd)[0]).toEqual({ key: "gpu", label: "a GPU" });
   });
 
-  it("gates compute capability on the requirements flag", () => {
+  it("checks compute capability with either flag on older daemons", () => {
     const machine = makeMachine({ gpu_compute_capabilities: ["7.5"] });
     const leaf = makeLeaf({
       resource_requirements: { gpu_required: true, gpu_compute_capability: "8.6" },
@@ -197,7 +197,77 @@ describe("leafRequirementItems", () => {
       execution_spec: { gpu_required: true },
       resource_requirements: { gpu_compute_capability: "8.6" },
     });
-    expect(leafRequirementItems(specOnly, machine)[0].shortfall).toBeUndefined();
+    expect(leafRequirementItems(specOnly, machine)[0].shortfall).toBe("yours is 7.5");
+  });
+});
+
+describe("per-card GPU requirements", () => {
+  const leaf = makeLeaf({
+    execution_spec: { image: "example.test/model:1", gpu_type: " nViDiA " },
+    resource_requirements: { gpu_required: true, gpu_type: "ANY", min_gpu_vram_mb: 8192, gpu_compute_capability: "8.6" },
+  });
+  const card = {
+    vendor: "nvidia", vram_mb: 16384, max_vram_pct: 50,
+    compute_capability: "8.6", supported_runtimes: ["CONTAINER"],
+  };
+  const small = { ...card, vram_mb: 4096, max_vram_pct: 100 };
+  function machine(...cards: (typeof card)[]) {
+    return makeMachine({
+      max_gpu_vram_mb: 16384, gpu_card_vram_mb: 16384, gpu_vram_pct: 100,
+      gpu_vendors: ["AMD", "NVIDIA"], gpu_compute_capabilities: ["7.5", "8.6"], gpu_cards: cards,
+    });
+  }
+
+  it.each<[string, typeof card]>([
+    ["vendor", { ...card, vendor: "AMD" }],
+    ["capability", { ...card, compute_capability: "7.5" }],
+    ["runtime", { ...card, supported_runtimes: ["NATIVE"] }],
+  ])("cannot combine the %s of a small card with another card's memory", (_, other) => {
+    const [gpu] = leafRequirementItems(leaf, machine(small, other));
+    expect(gpu.label).toBe("NVIDIA GPU, 8 GiB VRAM, compute capability 8.6");
+    expect(gpu.shortfall).toContain("4 GiB card is too small");
+  });
+
+  it("compares the allowed percentage of a compatible card and accepts an exact fit", () => {
+    const limited = { ...card, max_vram_pct: 25 };
+    const wrongVendor = { ...card, vendor: "amd", max_vram_pct: 100 };
+    expect(leafRequirementItems(leaf, machine(wrongVendor, limited))[0].shortfall)
+      .toBe("your allowance is 4 GiB (25% of a 16 GiB card)");
+    expect(leafRequirementItems(leaf, machine(limited, card))[0].shortfall).toBeUndefined();
+  });
+
+  it("does not fall back to aggregate figures for empty, disabled, or unsupported cards", () => {
+    expect(leafRequirementItems(leaf, machine())[0].shortfall).toBe("no GPU detected or enabled");
+    for (const other of [
+      { max_vram_pct: 0 }, { max_vram_pct: 101 }, { supported_runtimes: [] }, { compute_capability: "" },
+    ]) {
+      expect(leafRequirementItems(leaf, machine({ ...card, ...other }))[0].shortfall).toContain("container");
+    }
+  });
+
+  it("treats fractional allowances rounded down to zero as a real limit", () => {
+    const tiny = makeLeaf({
+      execution_spec: { gpu_required: true, image: "example.test/a:1" },
+      resource_requirements: { min_gpu_vram_mb: 1 },
+    });
+    expect(leafRequirementItems(tiny, machine({ ...card, vram_mb: 1 }))[0].shortfall).toContain("0 MiB");
+    expect(leafRequirementItems(tiny, makeMachine({ max_gpu_vram_mb: 0 }))[0].shortfall).toBeUndefined();
+  });
+
+  it("checks the runtime and capability for an execution-only request and accepts Metal on Apple", () => {
+    const native = makeLeaf({
+      execution_spec: { gpu_required: true, gpu_type: " Metal ", binaries: { "darwin-arm64": "/bin" } },
+      resource_requirements: { gpu_compute_capability: "8.6" },
+    });
+    const apple = { ...card, vendor: "APPLE", supported_runtimes: ["native"] };
+    expect(leafRequirementItems(native, machine(apple))[0].shortfall).toBeUndefined();
+    expect(leafRequirementItems(native, machine({ ...apple, compute_capability: "" }))[0].shortfall).toBeDefined();
+    expect(leafRequirementItems(native, machine({ ...apple, supported_runtimes: ["CONTAINER"] }))[0].shortfall)
+      .toContain("native");
+    const wasm = makeLeaf({ execution_spec: { gpu_required: true, binaries: { wasm: "a.wasm" } } });
+    expect(leafRequirementItems(wasm, machine(apple))[0].shortfall).toContain("wasm");
+    expect(leafRequirementItems(makeLeaf({ execution_spec: { gpu_required: true, gpu_type: "any" } }), machine(apple))[0])
+      .toEqual({ key: "gpu", label: "a GPU" });
   });
 });
 

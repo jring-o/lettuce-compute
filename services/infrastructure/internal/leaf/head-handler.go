@@ -73,11 +73,12 @@ func (h *HeadHandler) HandleGetHeadInfo(w http.ResponseWriter, r *http.Request) 
 	rows, err := h.pool.Query(ctx, fmt.Sprintf(`
 		SELECT
 			l.id, l.slug, l.name, l.description, l.research_area,
-			l.task_pattern, l.state, l.execution_config,
+			l.task_pattern, l.state, COALESCE(av.execution_config, l.execution_config),
 			COALESCE(q.cnt, 0) AS queued_work_units,
 			COALESCE(a.cnt, 0) AS active_volunteers,
 			COALESCE(hh.cnt, 0) AS active_hosts
 		FROM leafs l
+		LEFT JOIN leaf_artifact_versions av ON av.id = l.current_artifact_version_id
 		LEFT JOIN (
 			SELECT leaf_id, COUNT(*) AS cnt
 			FROM work_units

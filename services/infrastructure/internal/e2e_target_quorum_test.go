@@ -60,8 +60,8 @@ func TestE2E_TargetQuorum_ValidateAtQuorumAndSupersede(t *testing.T) {
 
 	execCfg := leaf.ExecutionConfig{
 		Runtime:         "NATIVE",
-		Binaries:        map[string]string{"linux-amd64": "https://example.com/bin/linux-amd64"},
-		BinaryChecksums: map[string]string{"linux-amd64": "0000000000000000000000000000000000000000000000000000000000000000"},
+		Binaries:        map[string]string{"linux_amd64": "https://example.com/bin/linux-amd64"},
+		BinaryChecksums: map[string]string{"linux_amd64": "0000000000000000000000000000000000000000000000000000000000000000"},
 		GPUType:         "ANY", MaxMemoryMB: 4096, MaxDiskMB: 10240, MaxCPUSeconds: 86400,
 	}
 	valCfg := leaf.ValidationConfig{
@@ -107,7 +107,7 @@ func TestE2E_TargetQuorum_ValidateAtQuorumAndSupersede(t *testing.T) {
 		pub := []byte(k.pub)
 		reg, err := grpcClient.RegisterVolunteer(k.sign(ctx), &lettucev1.RegisterVolunteerRequest{
 			PublicKey: pub, DisplayName: fmt.Sprintf("TQ Vol %d", i),
-			Hardware:          &lettucev1.HardwareCapabilities{CpuCores: 8, MaxCpuCores: 4, MemoryTotalMb: 32768, MaxMemoryMb: 16384},
+			Hardware:          &lettucev1.HardwareCapabilities{Os: "linux", CpuArch: "amd64", CpuCores: 8, MaxCpuCores: 4, MemoryTotalMb: 32768, MaxMemoryMb: 16384},
 			AvailableRuntimes: []string{"NATIVE"}, SchedulingMode: "ALWAYS",
 		})
 		if err != nil {

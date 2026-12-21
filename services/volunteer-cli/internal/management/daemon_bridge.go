@@ -1348,6 +1348,9 @@ type MachineCapabilities struct {
 	GPUVRAMPct             int      `json:"gpu_vram_pct"`
 	GPUVendors             []string `json:"gpu_vendors"`
 	GPUComputeCapabilities []string `json:"gpu_compute_capabilities"`
+	// Keep each card's placement constraints together. An empty array
+	// distinguishes no enabled cards from an older daemon omitting the field.
+	GPUCards []*lettucev1.GpuInfo `json:"gpu_cards"`
 	// Where the thermal monitor's CPU temperature comes from (TB-77):
 	// CPUTempSource is "sysfs", "osx-cpu-temp" or "none"; CPUTempReadable
 	// false means the CPU thresholds have no effect on this machine, and
@@ -1385,11 +1388,15 @@ func (b *DaemonBridge) MachineRuntimes() []string {
 func (b *DaemonBridge) MachineCaps() MachineCapabilities {
 	rl := b.daemon.GetConfig().ResourceLimits
 	vramMB, cardVRAMMB, vramPct, vendors, computeCaps := b.daemon.GPUBudget()
+	cards := b.daemon.AdvertisedHardware().GetGpus()
+	if cards == nil || rl.MaxGPUVRAMPct == 0 {
+		cards = []*lettucev1.GpuInfo{}
+	}
 	thermal := b.daemon.ThermalCapability()
 	yield := b.daemon.YieldSnapshot()
 	return MachineCapabilities{
 		Runtimes:            b.MachineRuntimes(),
-		HasGPU:              b.daemon.HasGPU(),
+		HasGPU:              len(cards) > 0,
 		MaxMemoryMB:         b.daemon.ContainerMemoryBudgetMB(),
 		HostMaxMemoryMB:     b.daemon.HostMemoryBudgetMB(),
 		ContainerVMMemoryMB: b.daemon.ContainerVMMemoryMB(),
@@ -1407,6 +1414,7 @@ func (b *DaemonBridge) MachineCaps() MachineCapabilities {
 		GPUVRAMPct:             vramPct,
 		GPUVendors:             vendors,
 		GPUComputeCapabilities: computeCaps,
+		GPUCards:               cards,
 		CPUTempSource:          thermal.CPUSource,
 		CPUTempReadable:        thermal.CPUReadable,
 		CPUTempDetail:          thermal.Detail,

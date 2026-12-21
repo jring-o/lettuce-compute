@@ -147,6 +147,11 @@ type HeadConfig struct {
 	// FlushBatchSize flushes early once this many pending reservation writes
 	// accumulate. Default 200.
 	FlushBatchSize int `yaml:"flush_batch_size"`
+	// DispatchShuffleSeed, when non-empty, enables deterministic seeded SHA-256
+	// dispatch ordering per (seed, leaf_id, work_unit_id) within each priority band. Empty
+	// (default) preserves FIFO created_at order. Override via
+	// LETTUCE_HEAD_DISPATCH_SHUFFLE_SEED.
+	DispatchShuffleSeed string `yaml:"dispatch_shuffle_seed"`
 	// DefaultDeadlineSeconds is the deadline stamped on a work unit whose leaf sets
 	// no deadline_seconds of its own; a leaf's deadline_seconds overrides it. The
 	// volunteer stops a unit at its deadline and the head reassigns a copy not
@@ -397,6 +402,8 @@ type HeadConfig struct {
 	// LETTUCE_HEAD_EMISSION_ANOMALY_FACTOR.
 	EmissionAnomalyFactor float64 `yaml:"emission_anomaly_factor"`
 
+	// RequireResultComparison rejects leaves that opt out of comparison.
+	RequireResultComparison bool `yaml:"require_result_comparison"`
 	// ResultAuditEnabled arms post-hoc result audits: after a work unit VALIDATES,
 	// it is sampled (crypto/rand) for re-execution by a registered trusted runner,
 	// and the head adjudicates the returned bytes against the accepted output.
@@ -1084,6 +1091,11 @@ func (h HeadConfig) EffectiveFlushBatchSize() int {
 		return defaultFlushBatchSize
 	}
 	return h.FlushBatchSize
+}
+
+// EffectiveDispatchShuffleSeed returns the trimmed dispatch shuffle seed (empty = FIFO).
+func (h HeadConfig) EffectiveDispatchShuffleSeed() string {
+	return strings.TrimSpace(h.DispatchShuffleSeed)
 }
 
 // EffectiveDefaultDeadlineSeconds returns the head's default work-unit deadline:

@@ -8,6 +8,7 @@ import (
 
 	lettucev1 "github.com/lettuce-compute/infrastructure/proto/lettuce/v1"
 
+	"github.com/lettuce-compute/infrastructure/internal/leaf"
 	"github.com/lettuce-compute/infrastructure/internal/types"
 	"github.com/lettuce-compute/infrastructure/internal/workunit"
 )
@@ -105,7 +106,7 @@ func fallbackScopeKey(opts workunit.AssignmentOptions) string {
 // is the hand-out's per-reason refusal tally, opts the request with the effective in-flight cap
 // the hand-out applied, and noWork the reason the pool's answer produced. Caller holds mu.
 func (c *dispatchCache) planFallbackLocked(hostKey types.ID, opts workunit.AssignmentOptions, n int, rejects *[numRejectReasons]int, noWork noWorkReply) fallbackPlan {
-	if rejects[rejectAlreadyContributed]+rejects[rejectSelfHeld]+rejects[rejectBenched] == 0 {
+	if rejects[rejectAlreadyContributed]+rejects[rejectSelfHeld]+rejects[rejectBenched]+rejects[rejectCorrelationGroup] == 0 {
 		return fallbackPlan{state: fallbackNotApplicable}
 	}
 	if noWork.reason == lettucev1.NoWorkReason_NO_WORK_REASON_ACCOUNT_BENCHED || c.deps.wuRepo == nil {
@@ -148,13 +149,13 @@ func (r noWorkReply) unverified() noWorkReply {
 // in-flight count), without staging anything. ran is false when the database could not be
 // asked (the maintenance budget was full, or a query failed); the caller must then not send an
 // unverified ALREADY_CONTRIBUTED.
-func (c *dispatchCache) handOutFromDB(volunteerID, hostKey types.ID, reqSubject string, opts workunit.AssignmentOptions, plan fallbackPlan) (results []handOutResult, ran bool) {
+func (c *dispatchCache) handOutFromDB(parent context.Context, volunteerID, hostKey types.ID, reqSubject string, opts workunit.AssignmentOptions, plan fallbackPlan) (results []handOutResult, ran bool) {
 	release, ok := c.tryAcquireMaintenance()
 	if !ok {
 		return nil, false
 	}
 	defer release()
-	ctx, cancel := context.WithTimeout(context.Background(), dispatchDBTimeout)
+	ctx, cancel := context.WithTimeout(parent, dispatchDBTimeout)
 	defer cancel()
 
 	units, err := c.deps.wuRepo.FindAssignableBatch(ctx, opts, plan.limit, plan.excluded, c.cfg.headID, c.cfg.claimLease)
@@ -162,6 +163,56 @@ func (c *dispatchCache) handOutFromDB(volunteerID, hostKey types.ID, reqSubject 
 		c.logger.Warn("dispatch cache: per-requester fallback query failed",
 			"volunteer_id", volunteerID, "host_id", hostKey, "error", err)
 		return nil, false
+	}
+	if len(units) > 0 {
+		c.mu.Lock()
+		seenGroups := make(map[string]struct{})
+		filtered := units[:0]
+		for _, u := range units {
+			cg := u.CorrelationKey()
+			if cg != "" {
+				if _, dup := seenGroups[cg]; dup {
+					continue
+				}
+				if c.excludedByCorrelationGroupKeyLocked(cg, u.ID, nil, nil, nil, reqSubject, hostKey) {
+					continue
+				}
+				seenGroups[cg] = struct{}{}
+			}
+			filtered = append(filtered, u)
+		}
+		units = filtered
+		c.mu.Unlock()
+	}
+	// A first publication may race the SQL selection. Resolve the exact
+	// program before the fallback commits a copy, then reuse it in the reply.
+	var programs map[types.ID]*leaf.ExecutionConfig
+	var pending map[types.ID]*leaf.WorkUnitPin
+	if len(units) > 0 && c.deps.artifactVersionRepo != nil {
+		programs = make(map[types.ID]*leaf.ExecutionConfig, len(units))
+		pending = make(map[types.ID]*leaf.WorkUnitPin)
+		ids := make([]types.ID, len(units))
+		for i, u := range units {
+			ids[i] = u.ID
+		}
+		previews := c.previewPins(ctx, ids)
+		filtered := units[:0]
+		for _, u := range units {
+			lf, err := c.getLeaf(u.LeafID)
+			if err != nil || lf == nil {
+				return nil, false
+			}
+			exec, pin := c.previewProgram(ctx, u.ID, previews[u.ID])
+			if exec == nil {
+				return nil, false
+			}
+			if pinnedProgramFits(lf, exec, opts, u.DeadlineSeconds) {
+				programs[u.ID] = exec
+				pending[u.ID] = pin
+				filtered = append(filtered, u)
+			}
+		}
+		units = filtered
 	}
 	recs := make([]workunit.FlushReservation, len(units))
 	landed := make(map[types.ID]bool, len(units))
@@ -176,6 +227,8 @@ func (c *dispatchCache) handOutFromDB(volunteerID, hostKey types.ID, reqSubject 
 			}
 			recs[i] = workunit.FlushReservation{
 				WorkUnitID:      u.ID,
+				HRClass:         opts.HRClass,
+				Program:         pending[u.ID],
 				VolunteerID:     volunteerID,
 				HostID:          opts.HostID,
 				ReservedUntil:   until,
@@ -208,11 +261,14 @@ func (c *dispatchCache) handOutFromDB(volunteerID, hostKey types.ID, reqSubject 
 		}
 		holders[volunteerID] = heldCopy{reservedUntil: until, hostID: hostKey, subject: reqSubject}
 		c.inflight[hostKey]++
+		if cg := u.CorrelationKey(); cg != "" {
+			c.recordCorrLiveLocked(cg, u.ID, volunteerID, hostKey, reqSubject)
+		}
 		unitCopy := *u
 		unitCopy.ReservedUntil = &until
 		vid := volunteerID
 		unitCopy.ReservedVolunteerID = &vid
-		results = append(results, handOutResult{unit: &unitCopy})
+		results = append(results, handOutResult{unit: &unitCopy, execConfig: programs[u.ID]})
 	}
 	c.fallbackRuns[plan.key] = fallbackRun{at: c.now(), found: len(results) > 0}
 	if len(results) > 0 && c.cfg.minSendInterval > 0 {

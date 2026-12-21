@@ -200,8 +200,8 @@ func TestWasmE2E_GetHeadInfoExecutionSpec(t *testing.T) {
 			}
 		case "Native Leaf for HeadInfo":
 			foundNative = true
-			if es.Binaries["linux-amd64"] != "https://example.com/bin/linux-amd64" {
-				t.Errorf("NATIVE leaf binaries[linux-amd64] = %q, want %q", es.Binaries["linux-amd64"], "https://example.com/bin/linux-amd64")
+			if es.Binaries["linux_amd64"] != "https://example.com/bin/linux-amd64" {
+				t.Errorf("NATIVE leaf binaries[linux_amd64] = %q, want %q", es.Binaries["linux_amd64"], "https://example.com/bin/linux-amd64")
 			}
 		}
 	}

@@ -582,7 +582,16 @@ export interface HeadNoWork {
   at: string;
 }
 
-/** This machine's capabilities as the RUNNING daemon sees them. Arrays are normalised to `[]`. */
+/** Runtime and memory limits advertised together for one enabled device. */
+export interface GpuCard {
+  vendor: string;
+  vram_mb: number;
+  max_vram_pct: number;
+  compute_capability: string;
+  supported_runtimes: string[];
+}
+
+/** This machine's capabilities as the running daemon sees them. */
 export interface MachineCapabilities {
   /** Runtime kinds the daemon registered, lowercase (e.g. ["container","wasm"]). */
   runtimes: string[];
@@ -647,6 +656,8 @@ export interface MachineCapabilities {
   /** Uppercase, e.g. "NVIDIA". */
   gpu_vendors: string[];
   gpu_compute_capabilities: string[];
+  /** Older daemons omit the inventory. An empty list means no enabled cards. */
+  gpu_cards?: GpuCard[];
   /**
    * Where the thermal CPU thresholds get their reading: "sysfs" (Linux),
    * "osx-cpu-temp" (a macOS helper tool) or "none". When
@@ -1267,11 +1278,16 @@ type RawLeafInfo = Omit<LeafInfo, "research_area"> & {
 
 type RawHeadInfo = Omit<HeadInfo, "leafs"> & { leafs?: RawLeafInfo[] | null };
 
+type RawGpuCard = Omit<Partial<GpuCard>, "supported_runtimes"> & {
+  supported_runtimes?: string[] | null;
+};
+
 type RawMachineCapabilities = Omit<
   MachineCapabilities,
   | "runtimes"
   | "gpu_vendors"
   | "gpu_compute_capabilities"
+  | "gpu_cards"
   | "container_vm_memory_mb"
   | "memory_limited_by_vm"
   | "container_vm_cpus"
@@ -1282,6 +1298,7 @@ type RawMachineCapabilities = Omit<
   runtimes?: string[] | null;
   gpu_vendors?: string[] | null;
   gpu_compute_capabilities?: string[] | null;
+  gpu_cards?: (RawGpuCard | null)[] | null;
   // Absent from a daemon older than TB-63: no VM figure, not limited.
   container_vm_memory_mb?: number | null;
   memory_limited_by_vm?: boolean | null;
@@ -1349,6 +1366,13 @@ function normaliseMachine(
     gpu_vram_pct: m.gpu_vram_pct ?? 0,
     gpu_vendors: list(m.gpu_vendors),
     gpu_compute_capabilities: list(m.gpu_compute_capabilities),
+    gpu_cards: m.gpu_cards?.map((card) => ({
+      vendor: card?.vendor ?? "",
+      vram_mb: card?.vram_mb ?? 0,
+      max_vram_pct: card?.max_vram_pct ?? 0,
+      compute_capability: card?.compute_capability ?? "",
+      supported_runtimes: list(card?.supported_runtimes),
+    })),
   };
 }
 

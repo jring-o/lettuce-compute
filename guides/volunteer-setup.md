@@ -280,10 +280,14 @@ work files.
   volume **and** the container image-store volume (where the multi-GB image
   layers land — see ["Where container images actually
   live"](#where-container-images-actually-live-vmlxc-users-read-this) below).
-  A leaf whose image is already downloaded needs only workspace headroom. When
-  every enabled leaf is blocked this way the daemon stays idle and logs a
-  one-time WARN naming the numbers and an example leaf; with a mix, the
-  affordable leafs keep working while the too-big one is skipped.
+  With the image already downloaded, the client still reserves space for
+  the task workspace and any missing shared files. It counts verified files
+  and partial transfers once toward disk usage. Before using a complete
+  file, the client checks the digest.
+
+  The daemon stays idle when no enabled leaf has enough disk space.
+  It logs one warning with the numbers and an example leaf. With enough
+  space for only some leaves, the daemon runs those that fit.
   `lettuce-volunteer doctor` reports free space, Lettuce's own measured usage,
   and — per leaf — whether fetching is currently gated, including the
   usage-plus-need arithmetic against your allowance. While the daemon runs,
@@ -300,8 +304,8 @@ work files.
   disk budget your client advertises to each head — a head only sends you a
   leaf whose declared disk requirement fits inside it, so a leaf needing 15 GB
   is never dispatched to a volunteer allowing 10 GB, no matter how much space
-  is actually free. And the daemon keeps Lettuce's own footprint (work folders
-  plus downloaded container images) within the same number. Raising it to
+  is actually free. The same allowance covers work folders, cached shared
+  files, partial downloads, and container images. Raising it to
   qualify for a bigger leaf is safe: it does **not** raise what must be free
   (that is always the leaf's own requirement, above). `lettuce-volunteer
   doctor` prints the allowance next to your memory and CPU limits and names any

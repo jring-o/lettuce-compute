@@ -76,8 +76,8 @@ func TestE2EV03Lifecycle(t *testing.T) {
 	// Update with validation config: redundancy_factor=2, exact comparison.
 	execCfg := leaf.ExecutionConfig{
 		Runtime:         "NATIVE",
-		Binaries:        map[string]string{"linux-amd64": "https://example.com/bin/linux-amd64"},
-		BinaryChecksums: map[string]string{"linux-amd64": "0000000000000000000000000000000000000000000000000000000000000000"},
+		Binaries:        map[string]string{"linux_amd64": "https://example.com/bin/linux-amd64"},
+		BinaryChecksums: map[string]string{"linux_amd64": "0000000000000000000000000000000000000000000000000000000000000000"},
 		MaxMemoryMB:     4096,
 		MaxDiskMB:       10240,
 		MaxCPUSeconds:   86400,
@@ -145,6 +145,7 @@ func TestE2EV03Lifecycle(t *testing.T) {
 		PublicKey:   pubKeyA,
 		DisplayName: "E2E V03 Volunteer A",
 		Hardware: &lettucev1.HardwareCapabilities{
+			Os: "linux", CpuArch: "amd64",
 			CpuCores:      8,
 			CpuModel:      "AMD Ryzen 7",
 			MaxCpuCores:   4,
@@ -167,6 +168,7 @@ func TestE2EV03Lifecycle(t *testing.T) {
 		PublicKey:   pubKeyB,
 		DisplayName: "E2E V03 Volunteer B",
 		Hardware: &lettucev1.HardwareCapabilities{
+			Os: "linux", CpuArch: "amd64",
 			CpuCores:      4,
 			CpuModel:      "Intel i5",
 			MaxCpuCores:   2,
@@ -432,6 +434,7 @@ func TestE2EV03Lifecycle(t *testing.T) {
 			PublicKey:   pubKeyC,
 			DisplayName: "E2E V03 Volunteer C",
 			Hardware: &lettucev1.HardwareCapabilities{
+				Os: "linux", CpuArch: "amd64",
 				CpuCores: 8, CpuModel: "AMD Ryzen 9", MaxCpuCores: 4,
 				MemoryTotalMb: 32768, MaxMemoryMb: 16384,
 			},
@@ -449,6 +452,7 @@ func TestE2EV03Lifecycle(t *testing.T) {
 			PublicKey:   pubKeyD,
 			DisplayName: "E2E V03 Volunteer D",
 			Hardware: &lettucev1.HardwareCapabilities{
+				Os: "linux", CpuArch: "amd64",
 				CpuCores: 4, CpuModel: "Intel i7", MaxCpuCores: 2,
 				MemoryTotalMb: 16384, MaxMemoryMb: 8192,
 			},

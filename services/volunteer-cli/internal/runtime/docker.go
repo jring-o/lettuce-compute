@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"time"
 
@@ -136,6 +137,9 @@ type ImageSummary struct {
 	RepoTags    []string
 	RepoDigests []string
 	Size        int64 // bytes
+	// SharedSize is the bytes shared with other images in the store as reported by
+	// Docker/Podman (`ImageList` with `SharedSize: true`), or <= 0 when not reported.
+	SharedSize int64
 }
 
 // ContainerSummary is a backend-agnostic view of a container, used by the
@@ -163,6 +167,7 @@ type ContainerConfig struct {
 	NetworkMode string            // "none", "bridge", "host"
 	Labels      map[string]string // for identification/cleanup
 	Backend     ContainerBackend  // which container backend is in use
+	Engine      string            // underlying daemon engine ("docker", "podman", or "")
 
 	// BG-13 hardening posture. Empty/zero values leave the corresponding Docker
 	// default in place (so an un-hardened caller is unaffected), but the container
@@ -424,7 +429,7 @@ func (d *dockerClientWrapper) ImageDeclaredVolumes(ctx context.Context, ref stri
 }
 
 func (d *dockerClientWrapper) ImageList(ctx context.Context) ([]ImageSummary, error) {
-	summaries, err := d.cli.ImageList(ctx, image.ListOptions{})
+	summaries, err := d.cli.ImageList(ctx, image.ListOptions{SharedSize: true})
 	if err != nil {
 		return nil, fmt.Errorf("image list: %w", err)
 	}
@@ -435,6 +440,7 @@ func (d *dockerClientWrapper) ImageList(ctx context.Context) ([]ImageSummary, er
 			RepoTags:    s.RepoTags,
 			RepoDigests: s.RepoDigests,
 			Size:        s.Size,
+			SharedSize:  s.SharedSize,
 		})
 	}
 	return out, nil
@@ -481,7 +487,7 @@ func buildGPUDeviceRequests(cfg *ContainerConfig, cdiAvailable bool) []container
 		return nil
 	}
 
-	useCDI := cfg.Backend == BackendPodman || cdiAvailable
+	useCDI := cfg.Backend == BackendPodman || strings.EqualFold(cfg.Engine, "podman") || cdiAvailable
 	if useCDI {
 		var cdiDevices []string
 		if len(cfg.GPUDeviceIDs) > 0 {
@@ -563,8 +569,8 @@ func (d *dockerClientWrapper) ContainerCreate(ctx context.Context, cfg *Containe
 		hostCfg.StorageOpt = cfg.StorageOpt
 	}
 
-	// NVIDIA GPU passthrough.
-	if reqs := buildGPUDeviceRequests(cfg, nvidiaCDIAvailable()); reqs != nil {
+	// NVIDIA GPU passthrough (Linux CDI or Docker Engine `--gpus` Driver "nvidia" on Linux/Windows WSL2).
+	if reqs := buildGPUDeviceRequests(cfg, nvidiaCDIAvailableForOS(goruntime.GOOS)); reqs != nil {
 		hostCfg.DeviceRequests = reqs
 	}
 

@@ -145,6 +145,9 @@ func (f *fakeWURepo) FlushReservations(_ context.Context, recs []workunit.FlushR
 	// Default: every copy lands (one FlushedCopy per input rec).
 	out := make([]workunit.FlushedCopy, len(recs))
 	for i, r := range recs {
+		if r.HRClass != "" {
+			_, _ = f.EnsureWorkUnitHRClass(context.Background(), r.WorkUnitID, r.HRClass)
+		}
 		out[i] = workunit.FlushedCopy{WorkUnitID: r.WorkUnitID, VolunteerID: r.VolunteerID}
 	}
 	return out, nil
@@ -306,6 +309,7 @@ func nativeLeaf(id types.ID, redundancy int, spotEnabled bool, spotPct float64) 
 		State: leaf.StateActive,
 		ExecutionConfig: leaf.ExecutionConfig{
 			Runtime:     leaf.RuntimeNative,
+			Binaries:    map[string]string{"linux_amd64": "https://example.org/app"},
 			MaxMemoryMB: 512,
 		},
 		ValidationConfig: leaf.ValidationConfig{
@@ -340,6 +344,7 @@ func capableOpts(vol types.ID, maxInflight int) workunit.AssignmentOptions {
 		MaxMemoryMB:             4096,
 		MaxDiskMB:               100000,
 		AvailableRuntimes:       []string{leaf.RuntimeNative},
+		NativePlatform:          "linux_amd64",
 		MaxInflightPerVolunteer: maxInflight,
 	}
 }
@@ -530,12 +535,12 @@ type failedVersionStore struct {
 	pinFails bool
 }
 
-func (s failedVersionStore) EnsureWorkUnitPin(context.Context, types.ID) (leaf.WorkUnitPin, error) {
+func (s failedVersionStore) PreviewWorkUnitPins(_ context.Context, ids []types.ID) (map[types.ID]leaf.WorkUnitPin, error) {
 	if s.pinFails {
-		return leaf.WorkUnitPin{}, errors.New("cannot pin")
+		return nil, errors.New("cannot load program")
 	}
 	id := types.NewID()
-	return leaf.WorkUnitPin{VersionID: &id}, nil
+	return map[types.ID]leaf.WorkUnitPin{ids[0]: {VersionID: &id}}, nil
 }
 
 func (failedVersionStore) GetVersionByID(context.Context, types.ID) (*leaf.ArtifactVersion, error) {
@@ -2325,7 +2330,7 @@ func TestResolveHostRuntimes_ColdMissReadsHostRowThenWarm(t *testing.T) {
 
 	// Cold miss: reads the host row and warms the cache.
 	rts, ok := c.resolveHostRuntimes(hostID)
-	if !ok || len(rts) != 1 || rts[0] != leaf.RuntimeNative {
+	if !ok || len(rts.runtimes) != 1 || rts.runtimes[0] != leaf.RuntimeNative {
 		t.Fatalf("cold-miss resolve = %v,%v; want [NATIVE],true", rts, ok)
 	}
 	if hr.calls() != 1 {
@@ -2333,7 +2338,7 @@ func TestResolveHostRuntimes_ColdMissReadsHostRowThenWarm(t *testing.T) {
 	}
 
 	// Warm: a second resolve is served from memory with NO further DB read.
-	if rts2, ok := c.resolveHostRuntimes(hostID); !ok || len(rts2) != 1 {
+	if rts2, ok := c.resolveHostRuntimes(hostID); !ok || len(rts2.runtimes) != 1 {
 		t.Fatalf("warm resolve = %v,%v; want [NATIVE],true", rts2, ok)
 	}
 	if hr.calls() != 1 {

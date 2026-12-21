@@ -419,16 +419,29 @@ func TestBetaE2E_ContainerGPU(t *testing.T) {
 		t.Errorf("CPU-only volunteer should NOT receive GPU work unit, got %d assignments", len(cpuResp.Assignments))
 	}
 
+	// Older clients advertise a GPU and a runtime separately. Without a
+	// device-specific runtime offer the head cannot place this job safely.
+	oldKey := genVolunteerKey(t)
+	oldID := registerBetaVolunteer(t, env, ctx, oldKey, "Legacy GPU", []*lettucev1.GpuInfo{
+		{Model: "RTX 3080", Vendor: "nvidia", VramMb: 10240, MaxVramPct: 100, ComputeCapability: "8.6"},
+	})
+	oldReply, err := env.grpc.RequestWorkUnit(signFor(t, ctx, oldKey), &lettucev1.RequestWorkUnitRequest{
+		VolunteerId: oldID, PublicKey: oldKey,
+	})
+	if err != nil || len(oldReply.Assignments) != 0 {
+		t.Fatalf("expected no GPU assignments without device runtime support, got %v, %v", oldReply, err)
+	}
+
 	// Register GPU volunteer A.
 	gpuAPubKey := genVolunteerKey(t)
 	gpuAVolID := registerBetaVolunteer(t, env, ctx, gpuAPubKey, "GPU Vol A", []*lettucev1.GpuInfo{
-		{Model: "RTX 3080", Vendor: "nvidia", VramMb: 10240, MaxVramPct: 100, ComputeCapability: "8.6"},
+		{Model: "RTX 3080", Vendor: "nvidia", VramMb: 10240, MaxVramPct: 100, ComputeCapability: "8.6", SupportedRuntimes: []string{"CONTAINER"}},
 	})
 
 	// Register GPU volunteer B.
 	gpuBPubKey := genVolunteerKey(t)
 	gpuBVolID := registerBetaVolunteer(t, env, ctx, gpuBPubKey, "GPU Vol B", []*lettucev1.GpuInfo{
-		{Model: "RTX 3090", Vendor: "nvidia", VramMb: 24576, MaxVramPct: 100, ComputeCapability: "8.6"},
+		{Model: "RTX 3090", Vendor: "nvidia", VramMb: 24576, MaxVramPct: 100, ComputeCapability: "8.6", SupportedRuntimes: []string{"CONTAINER"}},
 	})
 	gpuBIDParsed := types.MustParseID(gpuBVolID)
 

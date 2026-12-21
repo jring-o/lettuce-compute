@@ -42,6 +42,7 @@ tls:
 
 head:
   # Head identity — required. This is the name of this Lettuce server (head).
+  require_result_comparison: false  # env: LETTUCE_HEAD_REQUIRE_RESULT_COMPARISON
   name: "My Lettuce Server"  # env: LETTUCE_HEAD_NAME
 
   # Optional description and URL.
@@ -86,6 +87,9 @@ head:
   default_leaf_weights: {}
 
   # --- Work dispatch (server-directed retry delay, work batching, buffer lease) ---
+  # Leave empty for creation order. A seed shuffles candidates within each
+  # priority band deterministically. Configure every replica identically.
+  dispatch_shuffle_seed: ""         # env: LETTUCE_HEAD_DISPATCH_SHUFFLE_SEED
   # These govern how the head paces volunteers and hands out work in batches so a
   # large fleet creates far less request noise. Defaults are sane for a small head;
   # tune target_request_rate_per_sec with the swarm-sim load test (see CONTRIBUTING.md).

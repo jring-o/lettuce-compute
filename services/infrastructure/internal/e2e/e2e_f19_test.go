@@ -193,8 +193,8 @@ func TestF19_MapReduceE2E(t *testing.T) {
 	resp.Body.Close()
 
 	execCfg := leaf.ExecutionConfig{
-		Runtime: "NATIVE", Binaries: map[string]string{"linux-amd64": "https://example.com/bin/linux-amd64"},
-		BinaryChecksums: map[string]string{"linux-amd64": "0000000000000000000000000000000000000000000000000000000000000000"},
+		Runtime: "NATIVE", Binaries: map[string]string{"linux_amd64": "https://example.com/bin/linux-amd64"},
+		BinaryChecksums: map[string]string{"linux_amd64": "0000000000000000000000000000000000000000000000000000000000000000"},
 		MaxMemoryMB: 4096, MaxDiskMB: 10240, MaxCPUSeconds: 3600,
 	}
 	valCfg := leaf.ValidationConfig{
@@ -323,8 +323,8 @@ func TestF19_MonteCarloE2E(t *testing.T) {
 	resp.Body.Close()
 
 	execCfg := leaf.ExecutionConfig{
-		Runtime: "NATIVE", Binaries: map[string]string{"linux-amd64": "https://example.com/bin/linux-amd64"},
-		BinaryChecksums: map[string]string{"linux-amd64": "0000000000000000000000000000000000000000000000000000000000000000"},
+		Runtime: "NATIVE", Binaries: map[string]string{"linux_amd64": "https://example.com/bin/linux-amd64"},
+		BinaryChecksums: map[string]string{"linux_amd64": "0000000000000000000000000000000000000000000000000000000000000000"},
 		MaxMemoryMB: 4096, MaxDiskMB: 10240, MaxCPUSeconds: 3600,
 	}
 	valCfg := leaf.ValidationConfig{
@@ -510,8 +510,8 @@ func TestF19_CustomE2E(t *testing.T) {
 	resp.Body.Close()
 
 	execCfg := leaf.ExecutionConfig{
-		Runtime: "NATIVE", Binaries: map[string]string{"linux-amd64": "https://example.com/bin/linux-amd64"},
-		BinaryChecksums: map[string]string{"linux-amd64": "0000000000000000000000000000000000000000000000000000000000000000"},
+		Runtime: "NATIVE", Binaries: map[string]string{"linux_amd64": "https://example.com/bin/linux-amd64"},
+		BinaryChecksums: map[string]string{"linux_amd64": "0000000000000000000000000000000000000000000000000000000000000000"},
 		MaxMemoryMB: 4096, MaxDiskMB: 10240, MaxCPUSeconds: 3600,
 	}
 	valCfg := leaf.ValidationConfig{

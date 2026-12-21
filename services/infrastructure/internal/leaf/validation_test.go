@@ -243,8 +243,7 @@ func TestValidateExecutionConfig(t *testing.T) {
 				c.GPURequired = true
 				c.GPUType = "NVIDIA"
 			},
-			wantErr: true,
-			errMsg:  "GPU tasks require container or WASM runtime",
+			wantErr: false,
 		},
 		{
 			name: "GPU with container runtime valid",
@@ -416,9 +415,9 @@ func TestValidateExecutionConfig(t *testing.T) {
 		},
 		{
 			name:    "invalid gpu_type with native",
-			modify:  func(c *ExecutionConfig) { c.GPURequired = true; c.GPUType = "NVIDIA" },
+			modify:  func(c *ExecutionConfig) { c.GPURequired = true; c.GPUType = "WEBGPU" },
 			wantErr: true,
-			errMsg:  "GPU tasks require container or WASM runtime",
+			errMsg:  "native gpu_type",
 		},
 		{
 			name:    "max_memory_mb zero",
@@ -2181,4 +2180,110 @@ func TestApplyResourceRequirementsDefaults(t *testing.T) {
 			t.Errorf("expected min_disk_mb 4096, got %d", r.MinDiskMB)
 		}
 	})
+}
+
+func TestValidateExecutionConfig_NativeMetalGPUWithSharedArtifacts(t *testing.T) {
+	digest := strings.Repeat("c", 64)
+	validNativeGPU := &ExecutionConfig{
+		Runtime:         RuntimeNative,
+		Binaries:        map[string]string{"darwin_arm64": "https://cdn.example.org/bin/renderer-darwin-arm64"},
+		BinaryChecksums: map[string]string{"darwin_arm64": digest},
+		GPURequired:     true,
+		GPUType:         GPUTypeMetal,
+		MaxMemoryMB:     16384,
+		MaxDiskMB:       12288,
+		MaxCPUSeconds:   3600,
+		SharedArtifacts: []SharedArtifact{{
+			Name:      "reference.bin",
+			URL:       "https://cdn.example.org/artifacts/reference.bin",
+			SHA256:    strings.Repeat("d", 64),
+			SizeBytes: 8 * 1024 * 1024 * 1024, // 8 GiB (> 2 GiB binary cap)
+		}},
+	}
+	if err := ValidateExecutionConfig(validNativeGPU); err != nil {
+		t.Fatalf("expected signed native Metal leaf with shared_artifacts to be accepted, got %v", err)
+	}
+
+	// Native device support is independent of auxiliary files.
+	noModels := *validNativeGPU
+	noModels.SharedArtifacts = nil
+	if err := ValidateExecutionConfig(&noModels); err != nil {
+		t.Fatalf("native GPU calculation should not require files: %v", err)
+	}
+
+	// Path traversal in shared artifact name must be rejected.
+	badName := *validNativeGPU
+	badName.SharedArtifacts = []SharedArtifact{{
+		Name:   "../escape.gguf",
+		URL:    "https://cdn.example.org/artifacts/m.gguf",
+		SHA256: strings.Repeat("d", 64),
+	}}
+	if err := ValidateExecutionConfig(&badName); err == nil {
+		t.Fatal("expected invalid shared_artifacts.name to be rejected")
+	}
+}
+
+func TestValidateValidationConfig_JSONSchema(t *testing.T) {
+	validSchema := json.RawMessage(`{
+		"type": "object",
+		"required": ["job_id", "measurements"],
+		"properties": {
+			"job_id": {"type": "string", "pattern": "^job-[0-9]{1,8}$"},
+			"measurements": {
+				"type": "array",
+				"minItems": 1,
+				"items": {
+					"type": "object",
+					"required": ["sensor", "value"],
+					"properties": {
+						"sensor": {"type": "string", "minLength": 1},
+						"value": {"type": "number", "minimum": -273.15}
+					},
+					"additionalProperties": false
+				}
+			}
+		}
+	}`)
+	valid := &ValidationConfig{
+		RedundancyFactor:   1,
+		TargetCopies:       1,
+		MinQuorum:          1,
+		AgreementThreshold: 1.0,
+		ComparisonMode:     ComparisonNone,
+		MaxRetries:         3,
+		OutputSchema:       validSchema,
+	}
+	if err := ValidateValidationConfig(valid); err != nil {
+		t.Fatalf("expected valid NONE config to pass, got %v", err)
+	}
+
+	// Missing output_schema must be rejected.
+	missingSchema := *valid
+	missingSchema.OutputSchema = nil
+	if err := ValidateValidationConfig(&missingSchema); err == nil {
+		t.Fatal("expected NONE without output_schema to be rejected")
+	}
+
+	// target_copies > 1 must be rejected for NONE.
+	multiCopy := *valid
+	multiCopy.RedundancyFactor = 2
+	multiCopy.TargetCopies = 2
+	if err := ValidateValidationConfig(&multiCopy); err == nil {
+		t.Fatal("expected NONE with target_copies=2 to be rejected")
+	}
+
+	// spot_check_enabled must be rejected for NONE.
+	spot := *valid
+	spot.SpotCheckEnabled = true
+	spot.SpotCheckPercentage = 5.0
+	if err := ValidateValidationConfig(&spot); err == nil {
+		t.Fatal("expected NONE with spot_check_enabled to be rejected")
+	}
+
+	// Invalid pattern regex inside nested schema must be rejected at leaf configuration time.
+	badRegex := *valid
+	badRegex.OutputSchema = json.RawMessage(`{"type":"object","properties":{"code":{"type":"string","pattern":"[unclosed"}}}`)
+	if err := ValidateValidationConfig(&badRegex); err == nil {
+		t.Fatal("expected invalid pattern regex in output_schema to be rejected")
+	}
 }

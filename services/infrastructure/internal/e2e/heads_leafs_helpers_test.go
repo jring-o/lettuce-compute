@@ -509,6 +509,7 @@ func defaultHLValConfig() leaf.ValidationConfig {
 func registerHLVolunteer(t *testing.T, env *headsLeafsEnv, ctx context.Context, pubKey []byte, name string) string {
 	t.Helper()
 	hw := &lettucev1.HardwareCapabilities{
+		Os: "linux", CpuArch: "amd64",
 		CpuCores:        8,
 		CpuModel:        "Test CPU",
 		MaxCpuCores:     4,

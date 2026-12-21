@@ -131,7 +131,11 @@ func runAuditRunner(cmd *cobra.Command, once bool, pollInterval time.Duration) e
 	// daemon's resource-limiter + process-group hookup so a re-executed leaf binary
 	// runs under the same OS-level limits and child-process containment a normal work
 	// unit would (NewDaemon does this internally; the audit-runner is not a daemon).
-	registry, containerFactory := buildRuntimeRegistry(cfg, logger)
+	// Only the selected head's grants may enable audit execution. Other
+	// configured heads can have a different trust policy.
+	auditConfig := *cfg
+	auditConfig.Servers = cfg.Servers[:1]
+	registry, containerFactory := buildRuntimeRegistry(&auditConfig, logger)
 	logger.Info("runtimes available", "advertised", advertisedRuntimes(registry))
 	pg := wireRuntimeResourceLimits(registry, cfg, logger)
 	if pg != nil {
@@ -170,7 +174,10 @@ func runAuditRunner(cmd *cobra.Command, once bool, pollInterval time.Duration) e
 
 	// Detect hardware once (os/cpu_arch/cpu_vendor are what the head keys the audit
 	// hardware-class match on) — the same detection RequestWorkUnit uses.
-	hardware := client.DetectHardware(cfg)
+	hardware, detected := client.DetectHardwareWithGPUs(&auditConfig)
+	hardware.Gpus = configureAuditGPUs(registry, &auditConfig, detected)
+	containerFactory.ClampAdvertisedMemory(hardware)
+	containerFactory.ClampAdvertisedCPU(hardware)
 
 	// Cancel the loop on SIGINT/SIGTERM so an in-flight job finishes and the runner
 	// exits cleanly rather than being killed mid-execution.
@@ -187,6 +194,7 @@ func runAuditRunner(cmd *cobra.Command, once bool, pollInterval time.Duration) e
 
 	runner := &auditRunner{
 		client:       grpcClient,
+		server:       srv,
 		registry:     registry,
 		hardware:     hardware,
 		logger:       logger,
@@ -212,6 +220,9 @@ func runAuditRunner(cmd *cobra.Command, once bool, pollInterval time.Duration) e
 // the process group (nil if unavailable) for the caller to Close on shutdown.
 func wireRuntimeResourceLimits(registry *daemon.RuntimeRegistry, cfg *config.Config, logger *slog.Logger) daemon.ProcessGroup {
 	limiter := resource.NewLimiter(logger)
+	for _, kind := range []string{"container", "native"} {
+		daemon.WireArtifactBudget(registry.GetRuntime(kind), registry, limiter, cfg.DataDir, func() int { return cfg.ResourceLimits.MaxDiskGB })
+	}
 	limits := &cfg.ResourceLimits
 
 	pg, pgErr := daemon.NewProcessGroup(logger)
@@ -251,9 +262,30 @@ func wireRuntimeResourceLimits(registry *daemon.RuntimeRegistry, cfg *config.Con
 	return pg
 }
 
+// configureAuditGPUs shares one physical-device inventory between audit
+// runtimes, just like the daemon. The runner never starts a daemon.
+func configureAuditGPUs(registry *daemon.RuntimeRegistry, cfg *config.Config, detected []*runtime.GpuDetectionResult) []*lettucev1.GpuInfo {
+	pool := &runtime.GPUReservations{}
+	trusted := daemon.NewRuntimeRegistry()
+	for _, kind := range []string{runtime.RuntimeNative, runtime.RuntimeContainer} {
+		if !cfg.Servers[0].TrustsRuntime(kind) {
+			continue
+		}
+		rt := registry.GetRuntime(kind)
+		if gpu, ok := rt.(interface {
+			UseGPUReservations(*runtime.GPUReservations)
+		}); ok {
+			gpu.UseGPUReservations(pool)
+			trusted.Register(rt)
+		}
+	}
+	return daemon.ConfigureGPUs(trusted, cfg, detected)
+}
+
 // auditRunner drives the claim/execute/submit loop for one head.
 type auditRunner struct {
 	client       auditClient
+	server       config.ServerConfig
 	registry     *daemon.RuntimeRegistry
 	hardware     *lettucev1.HardwareCapabilities
 	logger       *slog.Logger
@@ -341,7 +373,7 @@ func (r *auditRunner) processJob(ctx context.Context, job *lettucev1.AuditJob) {
 	defer cancel()
 
 	var req *lettucev1.SubmitAuditResultRequest
-	result, execErr := runAuditExecution(execCtx, r.registry, wu, r.logger)
+	result, execErr := runAuditExecution(execCtx, r.registry, r.server, wu, r.logger)
 	if execErr != nil {
 		r.logger.Warn("audit execution failed", append(logFields, "error", execErr)...)
 		req = &lettucev1.SubmitAuditResultRequest{
@@ -374,7 +406,7 @@ func (r *auditRunner) logOutcome(baseFields []any, outcome string, dur time.Dura
 // returning the execution result. Cleanup always runs. It mirrors the slot's
 // execution sequence minus the daemon-only concerns (checkpoints, run-start,
 // suspend/resume) an audit does not use.
-func runAuditExecution(ctx context.Context, registry *daemon.RuntimeRegistry, wu *runtime.WorkUnit, logger *slog.Logger) (*runtime.ExecutionResult, error) {
+func runAuditExecution(ctx context.Context, registry *daemon.RuntimeRegistry, server config.ServerConfig, wu *runtime.WorkUnit, logger *slog.Logger) (*runtime.ExecutionResult, error) {
 	if wu == nil {
 		return nil, fmt.Errorf("audit job carried no work unit assignment")
 	}
@@ -384,6 +416,10 @@ func runAuditExecution(ctx context.Context, registry *daemon.RuntimeRegistry, wu
 		return nil, fmt.Errorf("select runtime: %w", err)
 	}
 
+	if !server.TrustsRuntime(rt.Name()) {
+		return nil, fmt.Errorf("audit head is not trusted for %s execution", rt.Name())
+	}
+	wu.SourceHead = server.DisplayName()
 	prep, err := rt.Prepare(ctx, wu)
 	if err != nil {
 		if prep != nil {

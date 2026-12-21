@@ -220,10 +220,10 @@ func (s *seeder) configureLeaf(ctx context.Context, leafID string) error {
 		"execution_config": map[string]any{
 			"runtime": "NATIVE",
 			"binaries": map[string]string{
-				"linux-amd64": "https://example.com/bin/linux-amd64",
+				"linux_amd64": "https://example.com/bin/linux-amd64",
 			},
 			"binary_checksums": map[string]string{
-				"linux-amd64": strings.Repeat("0", 64),
+				"linux_amd64": strings.Repeat("0", 64),
 			},
 			"max_memory_mb":   4096,
 			"max_disk_mb":     10240,

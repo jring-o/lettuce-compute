@@ -200,6 +200,8 @@ services:
       # If you override this, set it to the CIDR your reverse proxy connects from.
       LETTUCE_TRUSTED_PROXIES: ${LETTUCE_TRUSTED_PROXIES:-172.16.0.0/12,10.0.0.0/8,192.168.0.0/16}
       # --- Layer 1 dispatch tuning (v0.2.0) ---
+      # Optional deterministic ordering within a priority band. Use the same seed on all replicas.
+      LETTUCE_HEAD_DISPATCH_SHUFFLE_SEED: ${LETTUCE_HEAD_DISPATCH_SHUFFLE_SEED:-}
       # All OPTIONAL: leave the matching variable unset in .env and the head uses
       # its built-in default (the loader ignores empty values). Forwarded here so
       # they are settable from .env without editing this file. Full table +
@@ -243,6 +245,7 @@ services:
       # keep the built-in defaults). Bounds NEW volunteer-account registrations per network
       # (IPv4 address / IPv6 /64) per UTC day; existing volunteers re-registering are never
       # affected. Full description + defaults: guides/head-setup.md (Registration creation cap).
+      LETTUCE_HEAD_REQUIRE_RESULT_COMPARISON: ${LETTUCE_HEAD_REQUIRE_RESULT_COMPARISON:-}
       LETTUCE_HEAD_REGISTRATION_CAP_ENABLED: ${LETTUCE_HEAD_REGISTRATION_CAP_ENABLED:-}
       LETTUCE_HEAD_REGISTRATION_CAP_PER_IP_PER_DAY: ${LETTUCE_HEAD_REGISTRATION_CAP_PER_IP_PER_DAY:-}
       # --- Registration proof-of-work --- OFF by default; all OPTIONAL (leave unset to keep

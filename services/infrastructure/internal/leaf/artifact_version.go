@@ -46,8 +46,11 @@ func (v *ArtifactVersion) IsCurrent() bool { return v != nil && v.SupersededAt =
 // WorkUnitPin is the artifact selected on first dispatch. Exactly one field is
 // populated. An anonymous snapshot stays anonymous across a first publication.
 type WorkUnitPin struct {
-	VersionID *types.ID
-	Config    *ExecutionConfig
+	// Provisional means the program came from the leaf. A reservation
+	// must verify the selection and freeze it before delivery.
+	Provisional bool
+	VersionID   *types.ID
+	Config      *ExecutionConfig
 }
 
 // ArtifactVersionRepository is the persistence surface for the per-leaf artifact
@@ -90,6 +93,9 @@ type ArtifactVersionRepository interface {
 	// nor any version pinned by an in-flight work unit. keep <= 0 means "keep all"
 	// (no-op). Returns the number deleted.
 	PruneVersions(ctx context.Context, leafID types.ID, keep int) (int, error)
+
+	// PreviewWorkUnitPins reads effective programs without freezing them.
+	PreviewWorkUnitPins(ctx context.Context, ids []types.ID) (map[types.ID]WorkUnitPin, error)
 
 	// EnsureWorkUnitPin freezes the current program only at first dispatch.
 	// Every subsequent assignment receives the original pin.

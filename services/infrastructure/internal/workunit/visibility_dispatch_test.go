@@ -24,6 +24,7 @@ func visibilityAnyLeafOpts(requester types.ID) AssignmentOptions {
 		MaxMemoryMB:       4096,
 		MaxDiskMB:         1 << 40,
 		AvailableRuntimes: []string{"NATIVE"},
+		NativePlatform:    "linux_amd64",
 		HRClass:           "unknown/unknown/unknown",
 	}
 }

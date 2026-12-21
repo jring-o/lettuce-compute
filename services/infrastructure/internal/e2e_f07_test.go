@@ -66,8 +66,8 @@ func TestE2EF07VolunteerProtocol(t *testing.T) {
 
 	execCfg := leaf.ExecutionConfig{
 		Runtime:         "NATIVE",
-		Binaries:        map[string]string{"linux-amd64": "https://example.com/bin/linux-amd64"},
-		BinaryChecksums: map[string]string{"linux-amd64": "0000000000000000000000000000000000000000000000000000000000000000"},
+		Binaries:        map[string]string{"linux_amd64": "https://example.com/bin/linux-amd64"},
+		BinaryChecksums: map[string]string{"linux_amd64": "0000000000000000000000000000000000000000000000000000000000000000"},
 		GPUType:         "ANY",
 		MaxMemoryMB:     4096,
 		MaxDiskMB:       10240,
@@ -131,6 +131,7 @@ func TestE2EF07VolunteerProtocol(t *testing.T) {
 		PublicKey:   pubKey,
 		DisplayName: "E2E F07 Volunteer",
 		Hardware: &lettucev1.HardwareCapabilities{
+			Os: "linux", CpuArch: "amd64",
 			CpuCores:      8,
 			CpuModel:      "Test CPU",
 			MaxCpuCores:   4,
@@ -255,6 +256,7 @@ func TestE2EF07VolunteerProtocol(t *testing.T) {
 		PublicKey:   pubKey,
 		DisplayName: "E2E F07 Volunteer Updated",
 		Hardware: &lettucev1.HardwareCapabilities{
+			Os: "linux", CpuArch: "amd64",
 			CpuCores:      16,
 			CpuModel:      "Upgraded CPU",
 			MaxCpuCores:   8,

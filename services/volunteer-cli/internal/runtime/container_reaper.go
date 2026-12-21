@@ -1,6 +1,9 @@
 package runtime
 
-import "context"
+import (
+	"context"
+	"strconv"
+)
 
 // WorkUnitIDLabel is the container label the volunteer stamps on every work-unit
 // container at creation. It identifies a container as a Lettuce work-unit
@@ -135,21 +138,49 @@ func (c *ContainerRuntime) RemoveWorkUnitContainers(ctx context.Context, workUni
 // stop this daemon issued, and collecting its output as a result would submit
 // a partial run (TB-74).
 func (c *ContainerRuntime) ResumeWorkUnitContainer(ctx context.Context, workUnitID, containerID string) bool {
-	return c.resumeContainer(ctx, workUnitID, containerID, ExecutionSpec{})
+	adopted, _ := c.resumeContainer(ctx, workUnitID, containerID, ExecutionSpec{})
+	return adopted
 }
 
 // ResumeContainer checks the persisted GPU specification before unpausing.
 // Re-execute older GPU containers without a device label rather than guessing.
 func (c *ContainerRuntime) ResumeContainer(ctx context.Context, wu *WorkUnit, containerID string) bool {
-	return c.resumeContainer(ctx, wu.ID, containerID, wu.ExecutionSpec)
+	adopted, err := c.RestoreContainer(ctx, wu, containerID)
+	if err != nil {
+		c.logger.Warn("cannot retire old artifact mounts", "work_unit_id", wu.ID, "error", err)
+	}
+	return adopted
 }
 
-func (c *ContainerRuntime) resumeContainer(ctx context.Context, workUnitID, containerID string, spec ExecutionSpec) bool {
+// RestoreContainer distinguishes a unit that can safely restart from one
+// whose previous container could not be stopped. A bind mount can still
+// refer to a replaced inode even after the cache path has been repaired.
+// Recreate such containers from checkpoint before taking a new GPU grant.
+func (c *ContainerRuntime) RestoreContainer(ctx context.Context, wu *WorkUnit, containerID string) (bool, error) {
+	if len(wu.ExecutionSpec.SharedArtifacts) == 0 {
+		return c.resumeContainer(ctx, wu.ID, containerID, wu.ExecutionSpec)
+	}
+	containers, err := c.workUnitContainers(ctx, wu.ID)
+	if err != nil {
+		return false, err
+	}
+	for _, ct := range containers {
+		if ct.ID == containerID {
+			return false, c.dockerClient.ContainerRemove(ctx, ct.ID)
+		}
+	}
+	return false, nil
+}
+
+func (c *ContainerRuntime) resumeContainer(ctx context.Context, workUnitID, containerID string, spec ExecutionSpec) (bool, error) {
 	containers, err := c.workUnitContainers(ctx, workUnitID)
 	if err != nil {
+		if spec.GPURequired {
+			return false, err
+		}
 		c.logger.Warn("cannot look up the unit's persisted container; re-executing the unit",
 			"work_unit_id", workUnitID, "container", shortImageID(containerID), "error", err)
-		return false
+		return false, nil
 	}
 	for _, ct := range containers {
 		if ct.ID != containerID {
@@ -161,14 +192,25 @@ func (c *ContainerRuntime) resumeContainer(ctx context.Context, workUnitID, cont
 			// leftovers. Retire this exact owned container before returning.
 			if spec.GPURequired && id == "" {
 				c.logger.Warn("cannot adopt GPU container without a device label", "work_unit_id", workUnitID)
-				c.removeContainer(ct.ID)
-				return false
+				return false, c.dockerClient.ContainerRemove(ctx, ct.ID)
 			}
 			if id != "" {
-				if _, err := c.gpuPool.acquire(ctx, workUnitID, spec.GPUType, id); err != nil {
+				device, err := c.gpuPool.acquire(ctx, workUnitID, RuntimeContainer, spec, id)
+				if err != nil {
 					c.logger.Warn("cannot reclaim GPU for persisted container", "work_unit_id", workUnitID, "error", err)
-					c.removeContainer(ct.ID)
-					return false
+					return false, c.dockerClient.ContainerRemove(ctx, ct.ID)
+				}
+				// A device ID alone cannot establish the original allowance.
+				// An older container carries its previous environment even after
+				// the volunteer lowers the limit. Recreate it if the grant is unknown.
+				raw := ct.Labels[gpuGrantLabel]
+				if grant, err := strconv.ParseInt(raw, 10, 64); err != nil || grant <= 0 || grant < int64(spec.MinGPUVRAMMB) || grant > device.card.allowedVRAMMB() {
+					c.logger.Warn("cannot resume GPU container under the new memory allowance", "work_unit_id", workUnitID)
+					if err := c.dockerClient.ContainerRemove(ctx, ct.ID); err != nil {
+						return false, err
+					}
+					c.gpuPool.release(workUnitID)
+					return false, nil
 				}
 			}
 		}
@@ -176,29 +218,31 @@ func (c *ContainerRuntime) resumeContainer(ctx context.Context, workUnitID, cont
 		case "running":
 			c.logger.Info("persisted container is still running; adopting it",
 				"work_unit_id", workUnitID, "container", shortImageID(containerID))
-			return true
+			return true, nil
 		case "paused":
 			if err := c.dockerClient.ContainerUnpause(ctx, containerID); err != nil {
 				if ct.Labels[gpuDeviceLabel] != "" {
-					c.removeContainer(ct.ID)
+					if err := c.dockerClient.ContainerRemove(ctx, ct.ID); err != nil {
+						return false, err
+					}
 					c.gpuPool.release(workUnitID)
 				}
 				c.logger.Warn("failed to unpause the unit's persisted container; re-executing the unit",
 					"work_unit_id", workUnitID, "container", shortImageID(containerID), "error", err)
-				return false
+				return false, nil
 			}
 			c.logger.Info("unpaused the unit's persisted container; adopting it",
 				"work_unit_id", workUnitID, "container", shortImageID(containerID))
-			return true
+			return true, nil
 		default:
 			c.logger.Info("persisted container is not resumable; re-executing the unit",
 				"work_unit_id", workUnitID, "container", shortImageID(containerID), "state", ct.State)
-			return false
+			return false, nil
 		}
 	}
 	c.logger.Info("persisted container no longer exists; re-executing the unit",
 		"work_unit_id", workUnitID, "container", shortImageID(containerID))
-	return false
+	return false, nil
 }
 
 // DiscardResumedUnit undoes a successful resume if admission failed before

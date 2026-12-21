@@ -152,7 +152,7 @@ func createCPTestProject(t *testing.T, pool *pgxpool.Pool, creatorID *types.ID, 
 			is_ongoing, visibility, creator_id
 		) VALUES (
 			$1, $2, $3, $4, 'ACTIVE', 'PARAMETER_SWEEP',
-			'{"runtime":"NATIVE","gpu_required":false,"gpu_type":"","max_memory_mb":4096,"max_disk_mb":10240,"max_cpu_seconds":86400,"network_access":false,"min_vram_gb":0}',
+			'{"runtime":"NATIVE","binaries":{"linux_amd64":"https://example.org/app"},"gpu_required":false,"gpu_type":"","max_memory_mb":4096,"max_disk_mb":10240,"max_cpu_seconds":86400,"network_access":false,"min_vram_gb":0}',
 			'{"redundancy_factor":2,"agreement_threshold":1.0,"comparison_mode":"EXACT","max_retries":3}',
 			$5,
 			'{"transfer_strategy":"INLINE","aggregation_format":"JSON","max_input_size_bytes":1048576,"max_output_size_bytes":104857600}',
@@ -635,6 +635,7 @@ func TestRequestWorkUnit_IncludesCheckpointInfo(t *testing.T) {
 		PublicKey:         key.pub,
 		AvailableRuntimes: []string{"NATIVE"},
 		Hardware: &lettucev1.HardwareCapabilities{
+			Os: "linux", CpuArch: "amd64",
 			CpuCores: 4, MaxCpuCores: 4,
 			MemoryTotalMb: 8192, MaxMemoryMb: 8192,
 			DiskAvailableMb: 10240, MaxDiskMb: 10240,

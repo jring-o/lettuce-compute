@@ -232,8 +232,8 @@ func TestF20_PlatformManagedRejected(t *testing.T) {
 	bucket := "my-bucket"
 	execCfg := leaf.ExecutionConfig{
 		Runtime:         "NATIVE",
-		Binaries:        map[string]string{"linux-amd64": "https://example.com/bin/linux-amd64"},
-		BinaryChecksums: map[string]string{"linux-amd64": "0000000000000000000000000000000000000000000000000000000000000000"},
+		Binaries:        map[string]string{"linux_amd64": "https://example.com/bin/linux-amd64"},
+		BinaryChecksums: map[string]string{"linux_amd64": "0000000000000000000000000000000000000000000000000000000000000000"},
 		MaxMemoryMB:     4096,
 		MaxDiskMB:       10240,
 		MaxCPUSeconds:   3600,

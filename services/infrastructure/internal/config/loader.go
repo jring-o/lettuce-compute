@@ -331,6 +331,9 @@ func applyEnvOverrides(cfg *Config) error {
 		}
 		cfg.Head.FlushBatchSize = n
 	}
+	if v := os.Getenv("LETTUCE_HEAD_DISPATCH_SHUFFLE_SEED"); v != "" {
+		cfg.Head.DispatchShuffleSeed = v
+	}
 	if v := os.Getenv("LETTUCE_HEAD_DEFAULT_DEADLINE_SECONDS"); v != "" {
 		n, err := strconv.Atoi(v)
 		if err != nil {
@@ -538,6 +541,13 @@ func applyEnvOverrides(cfg *Config) error {
 			return fmt.Errorf("LETTUCE_HEAD_EMISSION_ANOMALY_FACTOR must be a number: %w", err)
 		}
 		cfg.Head.EmissionAnomalyFactor = f
+	}
+	if v := os.Getenv("LETTUCE_HEAD_REQUIRE_RESULT_COMPARISON"); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return fmt.Errorf("LETTUCE_HEAD_REQUIRE_RESULT_COMPARISON must be a boolean: %w", err)
+		}
+		cfg.Head.RequireResultComparison = b
 	}
 	if v := os.Getenv("LETTUCE_HEAD_RESULT_AUDIT_ENABLED"); v != "" {
 		b, err := strconv.ParseBool(v)

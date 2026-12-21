@@ -22,6 +22,53 @@ until those units finish and every replica runs the new head. In particular,
 wait to publish the leaf's first version. Rolling back the schema discards
 these snapshots, so drain affected work first.
 
+## Upgrading a database with correlation groups
+
+An early development build also used version 33 for correlation groups
+and the `JSON_SCHEMA` comparison mode. The version number alone cannot
+distinguish the two layouts. On a clean version 33 database, migration 34
+adds whichever columns are missing and preserves existing group assignments
+and execution snapshots. Migration 35 builds the partial group index
+concurrently or reuses the one already present.
+
+Use the normal upgrade path with a backup. Leave the recorded version
+unchanged. After upgrading, verify that `work_units` has both
+`pinned_execution_config` and `correlation_group`. Rolling back below 34
+discards group assignments and leaves the PostgreSQL enum value in place.
+
+## Upgrading scoped assignments and shared files
+
+Migration 36 scopes a group to the leaf owner and campaign. Existing
+groups receive the empty campaign. Use the same campaign and label on
+sibling leaves belonging to that owner. See [head setup](head-setup.md).
+
+Migration 37 renames `model_artifacts` to `shared_artifacts` in leaf
+configuration, published versions, work unit pins, and audit snapshots.
+The migration preserves file names, URLs, sizes, and digests. It stops
+if a snapshot already has both keys with different values. Resolve that
+conflict from the original publication before retrying. Plan a maintenance
+window for large tables and allow space for updated rows and backups.
+
+Before upgrading a development installation, drain outstanding tasks and
+coordinate the head, clients, and leaf executables. The binary wire field
+keeps number 9. The HTTP field and the runner interface change. Update
+programs to use [named files](first-leaf.md#reuse-a-file-across-work-units)
+and allow for a cold cache. Reverting the database key cannot change the
+interface a compiled program expects.
+
+## Upgrading result checks
+
+Migration 38 changes the old `JSON_SCHEMA` comparison mode to `NONE` and
+keeps the tighter of the former limits, including the previous 10 MiB
+schema ceiling. New requests use `data_config.max_output_size_bytes`.
+Review existing schemas for unsupported assertions before upgrading.
+The old enum label stays in PostgreSQL for historical data.
+
+Before downgrading, remove schemas from replicated comparisons and reduce
+the submitted-byte limit on single-result schemas to at most 10 MiB.
+The down migration refuses incompatible settings. It preserves the
+effective limit but cannot reconstruct two independent values.
+
 ## How a migration failure presents
 
 If a migration fails mid-apply, golang-migrate records the attempted version in the

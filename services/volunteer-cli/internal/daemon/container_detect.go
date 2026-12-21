@@ -869,8 +869,10 @@ func (d *Daemon) RedetectContainerRuntime(ctx context.Context, forceMachineSetup
 // runtime present at start (#58, #60); then every head is flagged for
 // re-registration and the no-runnable-leaf verdict is re-evaluated (TB-60).
 func (d *Daemon) registerContainerRuntime(ctx context.Context, rt runtime.Runtime, backend runtime.BackendInfo) {
-	d.wireContainerGPUs(rt)
+	d.wireArtifactBudget(rt)
+	d.wireGPUReservations(rt)
 	d.runtimeRegistry.Register(rt)
+	d.refreshGPUInventory()
 	// The runtime was built with the start-up memory ceiling; give it the
 	// daemon's live memory budget (TB-79). Its CPU comes with each unit's
 	// grant.
@@ -1100,6 +1102,7 @@ func (d *Daemon) retireContainerRuntime(backend runtime.BackendInfo, errText str
 	d.containerOutage = &containerOutage{since: time.Now(), backend: backend, err: errText}
 	d.containerOutageMu.Unlock()
 
+	d.refreshGPUInventory()
 	d.markRuntimesChanged()
 	d.refreshRuntimeBlocked()
 

@@ -7,6 +7,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/lettuce-compute/infrastructure/internal/apierror"
+	"github.com/lettuce-compute/infrastructure/internal/leaf"
 	"github.com/lettuce-compute/infrastructure/internal/types"
 )
 
@@ -80,8 +81,16 @@ func (r *PgxWorkUnitRepository) ReviveDeadLettered(ctx context.Context, id types
 
 	// The hard serializer first, then every read on the post-lock snapshot — the
 	// DeadLetterIfExhausted discipline, so a revive racing a submit/sweep sees the truth.
+	// A failed unit could predate a change to single-result validation.
+	// Serialize its return to the queue with edits to the leaf's contract.
 	var state string
-	if err := tx.QueryRow(ctx, `SELECT state FROM work_units WHERE id = $1 FOR UPDATE`, id).Scan(&state); err != nil {
+	var incompatible bool
+	if err := tx.QueryRow(ctx, `
+		SELECT wu.state, l.validation_config->>'comparison_mode' IS NOT DISTINCT FROM $2
+			AND `+effTargetWuL+` <> 1
+		FROM work_units wu JOIN leafs l ON l.id = wu.leaf_id
+		WHERE wu.id = $1 FOR UPDATE OF wu FOR KEY SHARE OF l`,
+		id, leaf.ComparisonNone).Scan(&state, &incompatible); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, apierror.NotFound("work_unit", id.String())
 		}
@@ -92,6 +101,11 @@ func (r *PgxWorkUnitRepository) ReviveDeadLettered(ctx context.Context, id types
 			"only a dead-lettered (FAILED) work unit can be revived",
 			map[string]string{"code": "INVALID_REVIVE_STATE", "current_state": state},
 		)
+	}
+
+	if incompatible {
+		return nil, apierror.Conflict("restore a comparison method before reviving a multi-copy work unit",
+			map[string]string{"code": "INCOMPATIBLE_COMPARISON"})
 	}
 
 	out := &ReviveOutcome{}

@@ -149,6 +149,11 @@ func TestUnversionedArtifactPin(t *testing.T) {
 	userID := createTestUser(t, pool, "snapshotowner")
 	lf := newTestLeaf(&userID)
 	lf.ExecutionConfig.BinaryChecksums = map[string]string{"linux_amd64": "original"}
+	file := SharedArtifact{
+		Name: "weights", URL: "https://example.com/original.bin", SizeBytes: 4096,
+		SHA256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+	}
+	lf.ExecutionConfig.SharedArtifacts = []SharedArtifact{file}
 	if err := repo.Create(ctx, lf); err != nil {
 		t.Fatal(err)
 	}
@@ -167,6 +172,9 @@ func TestUnversionedArtifactPin(t *testing.T) {
 		if err != nil || pin.VersionID != nil || pin.Config == nil || pin.Config.BinaryChecksums["linux_amd64"] != "original" {
 			t.Fatalf("unexpected anonymous pin: %+v err=%v", pin, err)
 		}
+		if got := pin.Config.SharedArtifacts; len(got) != 1 || got[0] != file {
+			t.Fatalf("assignment lost its original shared file: %+v", got)
+		}
 		var revision string
 		if err := pool.QueryRow(ctx, "SELECT xmin::text FROM work_units WHERE id = $1", id).Scan(&revision); err != nil {
 			t.Fatal(err)
@@ -175,6 +183,7 @@ func TestUnversionedArtifactPin(t *testing.T) {
 	}
 	first := check()
 	lf.ExecutionConfig.BinaryChecksums["linux_amd64"] = "draft"
+	lf.ExecutionConfig.SharedArtifacts[0].URL = "https://example.com/draft.bin"
 	if err := repo.Update(ctx, lf); err != nil {
 		t.Fatal(err)
 	}
