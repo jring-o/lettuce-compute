@@ -192,9 +192,10 @@ func (r ResourceLimits) CPUTimePct() int {
 
 // GPUOverride allows per-GPU configuration.
 type GPUOverride struct {
-	Index      int  `yaml:"index"`        // GPU index (0-based)
-	MaxVRAMPct int  `yaml:"max_vram_pct"` // override global default for this GPU
-	Disabled   bool `yaml:"disabled"`     // skip this GPU entirely
+	DeviceID   string `yaml:"device_id,omitempty"` // device identity takes precedence over a legacy index
+	Index      int    `yaml:"index"`               // GPU index (0-based)
+	MaxVRAMPct int    `yaml:"max_vram_pct"`        // override global default for this GPU
+	Disabled   bool   `yaml:"disabled"`            // skip this GPU entirely
 }
 
 // ScheduleRange represents an active time window for scheduled mode.

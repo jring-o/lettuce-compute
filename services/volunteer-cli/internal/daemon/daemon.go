@@ -149,7 +149,8 @@ type Daemon struct {
 	// detectedGPUs is the raw GPU detection the advertisement's GPU list is
 	// derived from (DaemonConfig.DetectedGPUs); nil when unknown. Read under
 	// hwMu beside cachedHW.
-	detectedGPUs []*runtime.GpuDetectionResult
+	detectedGPUs  []*runtime.GpuDetectionResult
+	containerGPUs runtime.ContainerGPUs
 
 	// Podman machine lifecycle (Windows/macOS). Whether this process started the
 	// machine (and so may stop it at shutdown, PB-27) is tracked by the manager
@@ -573,6 +574,7 @@ func NewDaemon(cfg DaemonConfig) *Daemon {
 	// the live memory ceiling into the registered runtimes (BG-16, TB-75,
 	// TB-79).
 	d.wireRuntimeLimits(pg, limiter)
+	d.wireContainerGPUs(registry.GetRuntime(runtime.RuntimeContainer))
 	scheduler.OnIdleDetectionChange(d.noteIdleDetection)
 	yieldMonitor.SetSampler(runtime.NewCPULoadSampler(runtime.NewMachineCPUSampler(), d.ownCPUSeconds, goruntime.NumCPU(), nil))
 	return d
@@ -1526,6 +1528,11 @@ func (d *Daemon) canAccommodateWU(wu *runtime.WorkUnit) (bool, string) {
 
 	// 3. GPU exclusivity: one GPU work unit per physical GPU.
 	if wu.ExecutionSpec.GPURequired {
+		if isContainerUnit(wu) && d.runtimeRegistry != nil {
+			if cr, ok := d.runtimeRegistry.GetRuntime(runtime.RuntimeContainer).(*runtime.ContainerRuntime); ok && cr != nil && !cr.CanPassGPU(wu.ExecutionSpec.GPUType, true) {
+				return false, "no matching container GPU is free"
+			}
+		}
 		gpuCount := len(d.advertisedHardware().GetGpus())
 		if gpuCount > 0 && sm.ActiveGPUCount() >= gpuCount {
 			return false, fmt.Sprintf("all GPUs busy: %d of %d running GPU work units",
@@ -1779,15 +1786,25 @@ func leafRequiresGPU(leaf CachedLeafInfo) bool {
 	return leaf.ResourceRequirements != nil && leaf.ResourceRequirements.GPURequired
 }
 
-// leafNeedsAbsentGPU reports whether this leaf requires a GPU on a machine that
-// advertises none. Presence-only deliberately: VRAM, vendor and compute
-// capability shortfalls stay the head's call, so this can never skip a leaf
-// the head would actually dispatch.
+// A GPU may still be advertised for other runtimes even when this host
+// cannot pass it through to a container. Avoid fetching those units.
 func (d *Daemon) leafNeedsAbsentGPU(leaf CachedLeafInfo) bool {
-	if d.HasGPU() {
+	if !leafRequiresGPU(leaf) {
 		return false
 	}
-	return leafRequiresGPU(leaf)
+	if !d.HasGPU() {
+		return true
+	}
+	if es := leaf.ExecutionSpec; es != nil && es.Image != "" && d.runtimeRegistry != nil {
+		if cr, ok := d.runtimeRegistry.GetRuntime(runtime.RuntimeContainer).(*runtime.ContainerRuntime); ok && cr != nil {
+			vendor := es.GPUType
+			if rr := leaf.ResourceRequirements; rr != nil && (vendor == "" || strings.EqualFold(vendor, "any")) {
+				vendor = rr.GPUType
+			}
+			return !cr.CanPassGPU(vendor, false)
+		}
+	}
+	return false
 }
 
 // leafRuntimeVerdict classifies a leaf against what this machine advertised to
@@ -4544,6 +4561,15 @@ func (d *Daemon) setAdvertisedMemoryMB(mb int) {
 	d.updateAdvertisedHardware(func(hw *lettucev1.HardwareCapabilities) { hw.MaxMemoryMb = int32(mb) })
 }
 
+// All engine connections use the startup detection and the same outstanding
+// reservations. A second probe could disagree with the advertised inventory.
+func (d *Daemon) wireContainerGPUs(rt runtime.Runtime) {
+	if cr, ok := rt.(*runtime.ContainerRuntime); ok && cr != nil {
+		cr.UseContainerGPUs(&d.containerGPUs)
+		cr.SetGPUs(client.ConfiguredGPUs(d.GetConfig(), d.detectedGPUs))
+	}
+}
+
 // setAdvertisedResourceLimits rebuilds the resource_limits half of the
 // advertisement from the live configuration (TB-79): the memory and CPU
 // budgets — max_memory_mb / max_cpu_cores the container budgets (the
@@ -4562,6 +4588,11 @@ func (d *Daemon) setAdvertisedResourceLimits() {
 	d.hwMu.RLock()
 	detected := d.detectedGPUs
 	d.hwMu.RUnlock()
+	if d.runtimeRegistry != nil && detected != nil {
+		if cr, ok := d.runtimeRegistry.GetRuntime(runtime.RuntimeContainer).(*runtime.ContainerRuntime); ok && cr != nil {
+			cr.SetGPUs(client.ConfiguredGPUs(d.cfg, detected))
+		}
+	}
 	d.updateAdvertisedHardware(func(hw *lettucev1.HardwareCapabilities) {
 		hw.MaxMemoryMb = int32(memMB)
 		hw.MaxCpuCores = int32(cores)
@@ -5714,7 +5745,7 @@ func (d *Daemon) resumePersistedTasks(ctx context.Context) {
 		// removes the leftover before creating a new one.
 		var adoptedBy *runtime.ContainerRuntime
 		if pt.ContainerID != "" {
-			if cr, ok := rt.(*runtime.ContainerRuntime); ok && cr != nil && cr.ResumeWorkUnitContainer(ctx, pt.WorkUnitID, pt.ContainerID) {
+			if cr, ok := rt.(*runtime.ContainerRuntime); ok && cr != nil && cr.ResumeContainer(ctx, wu, pt.ContainerID) {
 				prep.OrphanContainerID = pt.ContainerID
 				adoptedBy = cr
 			}
@@ -5745,7 +5776,7 @@ func (d *Daemon) resumePersistedTasks(ctx context.Context) {
 			d.slotManager.ReturnSlotID(slotID)
 			if adoptedBy != nil {
 				// Unpaused above and now supervised by nothing.
-				adoptedBy.RemoveWorkUnitContainers(ctx, pt.WorkUnitID, "")
+				adoptedBy.DiscardResumedUnit(ctx, pt.WorkUnitID)
 			}
 			continue
 		}

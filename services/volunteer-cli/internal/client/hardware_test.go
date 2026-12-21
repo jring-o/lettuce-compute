@@ -525,3 +525,46 @@ func TestDetectHardwareCPUSlowDegrades(t *testing.T) {
 		t.Errorf("DiskAvailableMb = %d, want 500000 (fast detector should have completed)", hw.DiskAvailableMb)
 	}
 }
+
+func TestConfiguredGPUsPreserveExclusionWhenUUIDProbeFails(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.ResourceLimits.MaxGPUVRAMPct = 50
+	cfg.GPUOverrides = []config.GPUOverride{{DeviceID: "nvidia:GPU-A", Disabled: true}}
+	// A registry fallback can still see the card, without the UUID.
+	cards := []*gpudetect.GpuDetectionResult{
+		{Vendor: "nvidia", Model: "unidentified"},
+		{Vendor: "nvidia", Model: "B", DeviceID: "nvidia:GPU-B", VendorIndex: 1},
+		{Vendor: "amd", Model: "other vendor"},
+	}
+	local := ConfiguredGPUs(cfg, cards)
+	hw := ApplyGPUConfig(cfg, cards)
+	if len(local) != 2 || len(hw) != 2 || local[0].Model != "B" || hw[1].Model != "other vendor" {
+		t.Fatalf("unidentified device must stay disabled: local %v, advertised %v", local, hw)
+	}
+}
+
+func TestConfiguredGPUsMatchRegistration(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.ResourceLimits.MaxGPUVRAMPct = 50
+	cards := []*gpudetect.GpuDetectionResult{
+		{Vendor: "nvidia", DeviceID: "nvidia:GPU-A", VendorIndex: 0, Model: "A"},
+		{Vendor: "nvidia", DeviceID: "nvidia:GPU-B", VendorIndex: 1, Model: "B"},
+	}
+	cfg.GPUOverrides = []config.GPUOverride{{Index: 0, Disabled: true}, {Index: 1, MaxVRAMPct: 30}}
+	check := func() {
+		t.Helper()
+		local := ConfiguredGPUs(cfg, cards)
+		hw := ApplyGPUConfig(cfg, cards)
+		if len(local) != 1 || len(hw) != 1 || local[0].VendorIndex != 1 || local[0].Model != "B" || hw[0].Model != "B" || local[0].MaxVRAMPct != 30 || hw[0].MaxVramPct != 30 {
+			t.Fatalf("local %v, advertised %v", local, hw)
+		}
+	}
+	check()
+	cfg.GPUOverrides = []config.GPUOverride{{DeviceID: "nvidia:GPU-A", Disabled: true}, {DeviceID: "nvidia:GPU-B", MaxVRAMPct: 30}}
+	cards[0], cards[1] = cards[1], cards[0]
+	check()
+	cfg.ResourceLimits.MaxGPUVRAMPct = 0
+	if len(ConfiguredGPUs(cfg, cards)) != 0 || len(ApplyGPUConfig(cfg, cards)) != 0 {
+		t.Fatal("GPU work is disabled")
+	}
+}

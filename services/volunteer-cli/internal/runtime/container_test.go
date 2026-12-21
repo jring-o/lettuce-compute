@@ -194,6 +194,8 @@ func newTestContainerRuntime(t *testing.T, mock *MockDockerClient) (*ContainerRu
 	dataDir := t.TempDir()
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	cr := NewContainerRuntimeWithClient(dataDir, logger, mock)
+	cr.gpuOS = "linux"
+	cr.gpuReadlink = func(string) (string, error) { return "../renderD128", nil }
 	return cr, dataDir
 }
 
@@ -2073,7 +2075,7 @@ func TestContainerRuntime_ExecuteGPUAMD(t *testing.T) {
 	mock := &MockDockerClient{}
 	cr, _ := newTestContainerRuntime(t, mock)
 	cr.SetGPUs([]*GpuDetectionResult{
-		{Model: "AMD RX 7900", Vendor: "amd", VRAMMB: 24576},
+		{Model: "AMD RX 7900", Vendor: "amd", VRAMMB: 24576, PCIBus: "0000:01:00.0"},
 	})
 
 	wu := &WorkUnit{
@@ -2199,6 +2201,11 @@ func TestContainerRuntime_ExecuteGPUTypeFiltering(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			mock := &MockDockerClient{}
 			cr, _ := newTestContainerRuntime(t, mock)
+			for _, g := range tt.gpus {
+				if g.Vendor == "amd" {
+					g.PCIBus = "0000:01:00.0"
+				}
+			}
 			cr.SetGPUs(tt.gpus)
 
 			wu := &WorkUnit{
@@ -2302,6 +2309,8 @@ func TestContainerRuntime_VRAMLimitEnv(t *testing.T) {
 	mock := &MockDockerClient{}
 	dataDir := t.TempDir()
 	cr := NewContainerRuntimeWithClient(dataDir, logger, mock)
+	cr.SetBackend(BackendDocker)
+	cr.SetGPUPlatformForTest("linux")
 	cr.SetGPUs([]*GpuDetectionResult{
 		{Model: "NVIDIA RTX 3080", Vendor: "nvidia", VRAMMB: 10240},
 	})

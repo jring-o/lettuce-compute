@@ -36,7 +36,10 @@ type ContainerRuntime struct {
 	// is zero): the whole fixed budget set by SetCPUBudget — the audit
 	// runner's case, where one task runs at a time. Nil means no CPU limit.
 	cpuGrant      func() CPUGrant
-	gpus          []*GpuDetectionResult
+	gpuPool       *ContainerGPUs
+	engine        string
+	gpuOS         string // optional platform override in tests
+	gpuReadlink   func(string) (string, error)
 	maxGPUVRAMPct int
 	memCeilingMB  int // the memory budget container work is given (0 = unset); clamps per-unit BookedMemMB
 	// memCeiling, when set, answers the same question live: the daemon wires
@@ -76,6 +79,7 @@ func NewContainerRuntime(dataDir string, logger *slog.Logger) (*ContainerRuntime
 		logger:       logger,
 		dockerClient: dc,
 		backend:      BackendDocker,
+		gpuPool:      &ContainerGPUs{},
 		httpClient:   NewGuardedHTTPClient(),
 	}, nil
 }
@@ -86,6 +90,7 @@ func NewContainerRuntimeWithClient(dataDir string, logger *slog.Logger, dc Docke
 		dataDir:      dataDir,
 		logger:       logger,
 		dockerClient: dc,
+		gpuPool:      &ContainerGPUs{},
 		httpClient:   NewGuardedHTTPClient(),
 	}
 }
@@ -133,6 +138,8 @@ func NewContainerRuntimeForBackend(dataDir string, logger *slog.Logger, backend 
 		logger:       logger,
 		dockerClient: dc,
 		backend:      backend.Backend,
+		engine:       backend.Engine,
+		gpuPool:      &ContainerGPUs{},
 		engineSocket: socket,
 		httpClient:   NewGuardedHTTPClient(),
 	}, nil
@@ -153,6 +160,12 @@ func (c *ContainerRuntime) SetBackend(b ContainerBackend) {
 	c.backend = b
 }
 
+// SetGPUPlatformForTest lets a mock engine model a different host OS.
+// Call before SetGPUs, which filters out unsupported devices.
+func (c *ContainerRuntime) SetGPUPlatformForTest(goos string) {
+	c.gpuOS = goos
+}
+
 // Backend reports which engine this runtime is connected to.
 func (c *ContainerRuntime) Backend() ContainerBackend {
 	return c.backend
@@ -164,11 +177,6 @@ func (c *ContainerRuntime) Backend() ContainerBackend {
 // grants every unit it starts.
 func (c *ContainerRuntime) SetCPUBudget(cores int) {
 	c.cpuGrant = staticCPUGrant(cores)
-}
-
-// SetGPUs sets the detected GPUs available for container execution.
-func (c *ContainerRuntime) SetGPUs(gpus []*GpuDetectionResult) {
-	c.gpus = gpus
 }
 
 // SetMaxGPUVRAMPct sets the maximum GPU VRAM percentage from config.
@@ -662,13 +670,16 @@ func (c *ContainerRuntime) Execute(ctx context.Context, wu *WorkUnit, prep *Prep
 	env = append(env, cpu.Env()...)
 
 	// GPU passthrough.
-	var selectedGPU *GpuDetectionResult
-	var gpuDeviceIdx int
+	var device containerGPU
 	if wu.ExecutionSpec.GPURequired {
-		selectedGPU, gpuDeviceIdx = c.selectGPU(wu.ExecutionSpec.GPUType)
-		if selectedGPU == nil {
-			return nil, fmt.Errorf("work unit requires GPU but no matching GPU found")
+		var err error
+		device, err = c.gpuPool.acquire(ctx, wu.ID, wu.ExecutionSpec.GPUType, "")
+		if err != nil {
+			c.logger.Warn("cannot assign container GPU", "work_unit_id", wu.ID, "error", err)
+			return nil, err
 		}
+		defer c.gpuPool.release(wu.ID)
+		selectedGPU := device.card
 
 		// Tell the workload its VRAM budget. There used to be a "safety net" check
 		// here comparing it against wu.ExecutionSpec.MinVRAMMB — but no wire field
@@ -678,8 +689,12 @@ func (c *ContainerRuntime) Execute(ctx context.Context, wu *WorkUnit, prep *Prep
 		// a per-unit re-check would add wire surface to warn about something that
 		// cannot reach this point. A comparison that is structurally always false is
 		// worse than none — it reads as a check that ran.
-		if c.maxGPUVRAMPct > 0 && selectedGPU.VRAMMB > 0 {
-			allowedVRAMMB := int64(c.maxGPUVRAMPct) * int64(selectedGPU.VRAMMB) / 100
+		pct := selectedGPU.MaxVRAMPct
+		if pct == 0 {
+			pct = c.maxGPUVRAMPct
+		}
+		if pct > 0 && selectedGPU.VRAMMB > 0 {
+			allowedVRAMMB := int64(pct) * int64(selectedGPU.VRAMMB) / 100
 			env = append(env,
 				fmt.Sprintf("LETTUCE_GPU_VRAM_LIMIT_MB=%d", allowedVRAMMB),
 			)
@@ -742,7 +757,9 @@ func (c *ContainerRuntime) Execute(ctx context.Context, wu *WorkUnit, prep *Prep
 	c.neutralizeImageVolumes(ctx, cfg, bookedMemMB)
 
 	// Configure GPU device passthrough on the container.
-	if selectedGPU != nil {
+	if selectedGPU := device.card; selectedGPU != nil {
+		cfg.Labels[gpuDeviceLabel] = selectedGPU.DeviceID
+		gpuDeviceIdx := selectedGPU.VendorIndex
 		switch selectedGPU.Vendor {
 		case "nvidia":
 			cfg.GPUDeviceIDs = []string{strconv.Itoa(gpuDeviceIdx)}
@@ -751,7 +768,7 @@ func (c *ContainerRuntime) Execute(ctx context.Context, wu *WorkUnit, prep *Prep
 				"NVIDIA_VISIBLE_DEVICES="+strconv.Itoa(gpuDeviceIdx),
 			)
 		case "amd":
-			renderDev := fmt.Sprintf("/dev/dri/renderD%d", 128+gpuDeviceIdx)
+			renderDev := device.renderNode
 			cfg.DeviceMappings = []DeviceMapping{
 				{PathOnHost: renderDev, PathInContainer: renderDev, Permissions: "rwm"},
 				{PathOnHost: "/dev/kfd", PathInContainer: "/dev/kfd", Permissions: "rwm"},
@@ -789,7 +806,7 @@ func (c *ContainerRuntime) Execute(ctx context.Context, wu *WorkUnit, prep *Prep
 		return nil, c.classifyEngineError(fmt.Errorf("start container: %w", err))
 	}
 
-	result, err := c.runContainer(ctx, wu, prep, containerID, selectedGPU, gpuDeviceIdx, false)
+	result, err := c.runContainer(ctx, wu, prep, containerID, device.card, false)
 	if result != nil {
 		// The limit this container was created with: a kill is explained by
 		// it, even if the budget changed while the container ran.
@@ -824,16 +841,15 @@ func (c *ContainerRuntime) adoptContainer(ctx context.Context, wu *WorkUnit, pre
 	if n := c.RemoveWorkUnitContainers(ctx, wu.ID, containerID); n > 0 {
 		c.logger.Info("removed leftover twins of the adopted container", "work_unit_id", wu.ID, "removed", n)
 	}
-	defer c.removeContainer(containerID)
-
-	// The container already holds its GPU device; the selection here only
-	// serves the metrics collector, and finding none is not a failure.
-	var selectedGPU *GpuDetectionResult
-	var gpuDeviceIdx int
-	if wu.ExecutionSpec.GPURequired {
-		selectedGPU, gpuDeviceIdx = c.selectGPU(wu.ExecutionSpec.GPUType)
+	device := c.gpuPool.assigned(wu.ID)
+	if device.card != nil {
+		defer c.gpuPool.release(wu.ID)
 	}
-	return c.runContainer(ctx, wu, prep, containerID, selectedGPU, gpuDeviceIdx, true)
+	defer c.removeContainer(containerID)
+	if wu.ExecutionSpec.GPURequired && device.card == nil {
+		return nil, fmt.Errorf("could not recover the container's GPU reservation")
+	}
+	return c.runContainer(ctx, wu, prep, containerID, device.card, true)
 }
 
 // runContainer supervises a started container of the unit to completion —
@@ -841,7 +857,7 @@ func (c *ContainerRuntime) adoptContainer(ctx context.Context, wu *WorkUnit, pre
 // graceful stop on cancellation, log capture and the output read — and is
 // shared by Execute (a container it just created) and adoptContainer (one a
 // previous session left running, adopted true). selectedGPU may be nil.
-func (c *ContainerRuntime) runContainer(ctx context.Context, wu *WorkUnit, prep *PrepareResult, containerID string, selectedGPU *GpuDetectionResult, gpuDeviceIdx int, adopted bool) (*ExecutionResult, error) {
+func (c *ContainerRuntime) runContainer(ctx context.Context, wu *WorkUnit, prep *PrepareResult, containerID string, selectedGPU *GpuDetectionResult, adopted bool) (*ExecutionResult, error) {
 	outputDir := filepath.Join(prep.WorkDir, "output")
 	checkpointDir := filepath.Join(prep.WorkDir, "checkpoint")
 
@@ -855,7 +871,7 @@ func (c *ContainerRuntime) runContainer(ctx context.Context, wu *WorkUnit, prep 
 	var gpuMetricsCancel context.CancelFunc
 	var gpuMetricsDone chan struct{}
 	if selectedGPU != nil {
-		gpuCollector := NewGPUMetricsCollector(selectedGPU.Vendor, gpuDeviceIdx, c.logger)
+		gpuCollector := NewGPUMetricsCollector(selectedGPU.Vendor, selectedGPU.VendorIndex, c.logger)
 		var gpuMetricsCtx context.Context
 		gpuMetricsCtx, gpuMetricsCancel = context.WithCancel(ctx)
 		gpuMetricsDone = make(chan struct{})
@@ -1090,27 +1106,6 @@ func (c *ContainerRuntime) readOutput(outputDir string) ([]byte, error) {
 	}
 
 	return nil, nil
-}
-
-// selectGPU finds a GPU matching the requested type from detected GPUs.
-// Returns the GPU and its index, or nil/-1 if no match found.
-func (c *ContainerRuntime) selectGPU(gpuType string) (*GpuDetectionResult, int) {
-	gpuType = strings.ToLower(gpuType)
-	for i, gpu := range c.gpus {
-		switch gpuType {
-		case "nvidia":
-			if gpu.Vendor == "nvidia" {
-				return gpu, i
-			}
-		case "amd":
-			if gpu.Vendor == "amd" {
-				return gpu, i
-			}
-		default: // "any" or empty
-			return gpu, i
-		}
-	}
-	return nil, -1
 }
 
 // buildMetrics maps a run's container usage readings to ExecutionMetrics. A
