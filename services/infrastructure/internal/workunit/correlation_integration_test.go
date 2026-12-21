@@ -21,27 +21,42 @@ func TestDispatchShuffleAcrossSelectionPaths(t *testing.T) {
 	owner := createTestUser(t, pool, "head-order")
 	id := createActiveTestLeaf(t, pool, &owner, "", "", valConfigRedundancy1)
 	v := createTestVolunteer(t, pool)
-	const seed = "run-order"
-	r := NewPgxWorkUnitRepository(pool).WithDispatchShuffleSeed(seed)
-	var ids []types.ID
-	for i := 0; i < 5; i++ {
-		ids = append(ids, mustQueuedWU(t, ctx, r, id).ID)
-	}
-	slices.SortFunc(ids, func(a, b types.ID) int {
-		return strings.Compare(DispatchOrderHash(seed, id, a), DispatchOrderHash(seed, id, b))
-	})
-	if _, err := pool.Exec(ctx, "UPDATE work_units SET priority='HIGH' WHERE id=$1", ids[4]); err != nil {
-		t.Fatal(err)
-	}
-	first, err := r.FindNextAssignable(ctx, reserveOpts(v, 0))
-	if err != nil || first == nil || first.ID != ids[4] {
-		t.Fatalf("direct assignment = %+v, err %v, want high priority first", first, err)
-	}
-	for _, head := range []types.ID{types.NilID(), types.NewID()} {
-		batch, err := r.FindAssignableBatch(ctx, reserveOpts(v, 0), 3, nil, head, time.Minute)
-		if err != nil || len(batch) != 3 || batch[0].ID != ids[4] || batch[1].ID != ids[0] || batch[2].ID != ids[1] {
-			t.Fatalf("unexpected priority or hash order for head %s: %v, err %v", head, batch, err)
-		}
+	for _, seed := range []string{"run-order", "study-\u03bb", `study\winter`, `study\123`} {
+		t.Run(seed, func(t *testing.T) {
+			if _, err := pool.Exec(ctx, "DELETE FROM work_units WHERE leaf_id=$1", id); err != nil {
+				t.Fatal(err)
+			}
+			r := NewPgxWorkUnitRepository(pool).WithDispatchShuffleSeed(seed)
+			var ids []types.ID
+			for i := 0; i < 12; i++ {
+				ids = append(ids, mustQueuedWU(t, ctx, r, id).ID)
+			}
+			slices.SortFunc(ids, func(a, b types.ID) int {
+				return strings.Compare(DispatchOrderHash(seed, id, a), DispatchOrderHash(seed, id, b))
+			})
+			if _, err := pool.Exec(ctx, "UPDATE work_units SET priority='HIGH' WHERE id=$1", ids[len(ids)-1]); err != nil {
+				t.Fatal(err)
+			}
+			first, err := r.FindNextAssignable(ctx, reserveOpts(v, 0))
+			if err != nil || first == nil || first.ID != ids[len(ids)-1] {
+				t.Fatalf("direct assignment = %+v, err %v, want high priority first", first, err)
+			}
+			refill, err := r.FindDispatchableBatch(ctx, len(ids), nil, nil)
+			if err != nil || len(refill) != len(ids) {
+				t.Fatalf("refill: %v, %d candidates", err, len(refill))
+			}
+			for i, row := range refill[1:] {
+				if row.WorkUnit.ID != ids[i] {
+					t.Fatalf("refill order differs from Go at position %d", i+1)
+				}
+			}
+			for _, head := range []types.ID{types.NilID(), types.NewID()} {
+				batch, err := r.FindAssignableBatch(ctx, reserveOpts(v, 0), 3, nil, head, time.Minute)
+				if err != nil || len(batch) != 3 || batch[0].ID != ids[len(ids)-1] || batch[1].ID != ids[0] || batch[2].ID != ids[1] {
+					t.Fatalf("unexpected priority or hash order for head %s: %v, err %v", head, batch, err)
+				}
+			}
+		})
 	}
 }
 
@@ -137,6 +152,87 @@ func TestCorrelationTransactions(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+func TestHardwareClassBoundOnlyOnAcceptedCopy(t *testing.T) {
+	pool, cleanup := setupTestDB(t)
+	defer cleanup()
+	ctx := t.Context()
+	owner := createTestUser(t, pool, "hardware-class")
+	lf := createActiveTestLeaf(t, pool, &owner, "", "", valConfigRedundancy1)
+	if _, err := pool.Exec(ctx, `
+        UPDATE leafs SET validation_config = validation_config || '{"homogeneous_redundancy":true,"redundancy_factor":2}'::jsonb
+        WHERE id = $1`, lf); err != nil {
+		t.Fatal(err)
+	}
+	repo := NewPgxWorkUnitRepository(pool)
+	wu := mustQueuedWU(t, ctx, repo, lf)
+	a, b := createTestVolunteer(t, pool), createTestVolunteer(t, pool)
+	flush := func(vol types.ID, class string, want int) {
+		t.Helper()
+		rec := FlushReservation{WorkUnitID: wu.ID, VolunteerID: vol, HRClass: class, ReservedUntil: time.Now().Add(time.Hour), DeadlineSeconds: 3600}
+		got, err := repo.FlushReservations(ctx, []FlushReservation{rec}, types.NilID(), time.Minute)
+		if err != nil || len(got) != want {
+			t.Fatalf("class %q assigned %v, err %v, want %d", class, got, err, want)
+		}
+	}
+	flush(a, "first", 1)
+	// Another replica staged its copy before the first reservation pinned
+	// the unit. Its incompatible offer must fail at the database boundary.
+	flush(b, "other", 0)
+	flush(b, "first", 1)
+}
+
+// The late submitter and a second dispatcher can both see an empty group
+// until one commits. Exercise both orders with two open transactions.
+func TestLateResultSharesReservationLocks(t *testing.T) {
+	pool, cleanup := setupTestDB(t)
+	defer cleanup()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	owner := createTestUser(t, pool, "late-contribution")
+	lf := createActiveTestLeaf(t, pool, &owner, "", "", valConfigRedundancy1)
+	repo := NewPgxWorkUnitRepository(pool)
+	a, b := mustQueuedWU(t, ctx, repo, lf), mustQueuedWU(t, ctx, repo, lf)
+	if _, err := pool.Exec(ctx, "UPDATE work_units SET correlation_group='pair' WHERE leaf_id=$1", lf); err != nil {
+		t.Fatal(err)
+	}
+	vol := createTestVolunteer(t, pool)
+	for _, lateFirst := range []bool{true, false} {
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback(ctx)
+		first, second := NewPgxWorkUnitRepository(tx), repo
+		if !lateFirst {
+			first, second = second, first
+		}
+		late := func() {
+			t.Helper()
+			ok, err := first.ReserveLateContribution(ctx, a.ID, vol, nil, "vol:"+vol.String())
+			if err != nil || ok != lateFirst {
+				t.Fatalf("late first %t, allowed %t, err %v", lateFirst, ok, err)
+			}
+		}
+		assign := func() {
+			t.Helper()
+			got, err := second.FlushReservations(ctx, []FlushReservation{{WorkUnitID: b.ID, VolunteerID: vol, ReservedUntil: time.Now().Add(time.Hour), DeadlineSeconds: 3600}}, types.NilID(), time.Minute)
+			if err != nil || (len(got) > 0) == lateFirst {
+				t.Fatalf("late first %t, assigned %v, err %v", lateFirst, got, err)
+			}
+		}
+		if lateFirst {
+			late()
+			assign()
+		} else {
+			assign()
+			late()
+		}
+		if err := tx.Rollback(ctx); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 

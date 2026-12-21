@@ -629,9 +629,10 @@ func (s *volunteerService) GetHeadInfo(ctx context.Context, _ *lettucev1.GetHead
 			COALESCE(q.cnt, 0),
 			COALESCE(a.cnt, 0),
 			COALESCE(hh.cnt, 0),
-			l.execution_config,
+			COALESCE(av.execution_config, l.execution_config),
 			l.resource_requirements
 		FROM leafs l
+		LEFT JOIN leaf_artifact_versions av ON av.id = l.current_artifact_version_id
 		LEFT JOIN (
 			SELECT leaf_id, COUNT(*) AS cnt
 			FROM work_units
@@ -1309,18 +1310,18 @@ func (s *volunteerService) RequestWorkUnit(ctx context.Context, req *lettucev1.R
 		s.dispatchCache.NoteVolunteerHeld(volunteerID, meterID(volunteerID, hostID), held)
 	}
 
-	// Layer 2: serve from the in-process dispatch cache when it is running (the
-	// hot path touches NO Postgres). Falls back to the Layer-1 per-request
+	// Layer 2: serve from the dispatch cache, checking program pins and
+	// confirming grouped and homogeneous copies. Fall back to the per-request
 	// transaction when the cache is not started (gRPC-plumbing unit tests).
 	if s.dispatchCache != nil {
-		return s.requestWorkUnitFromCache(volunteerID, opts, n, retryAfter)
+		return s.requestWorkUnitFromCache(ctx, volunteerID, opts, n, retryAfter)
 	}
 	return s.requestWorkUnitFromDB(ctx, volunteerID, opts, n, retryAfter)
 }
 
 // requestWorkUnitFromCache selects work in memory, resolves artifact pins
 // under database admission, and sheds with ResourceExhausted under overload.
-func (s *volunteerService) requestWorkUnitFromCache(volunteerID types.ID, opts workunit.AssignmentOptions, n int, retryAfter int32) (*lettucev1.RequestWorkUnitResponse, error) {
+func (s *volunteerService) requestWorkUnitFromCache(ctx context.Context, volunteerID types.ID, opts workunit.AssignmentOptions, n int, retryAfter int32) (*lettucev1.RequestWorkUnitResponse, error) {
 	cache := s.dispatchCache
 
 	// GRACEFUL SHEDDING: if the ready pool is empty AND the cache's DB-admission
@@ -1341,7 +1342,10 @@ func (s *volunteerService) requestWorkUnitFromCache(volunteerID types.ID, opts w
 	}
 
 	assignStart := time.Now()
-	results, _, reply := cache.HandOutWithReason(volunteerID, opts, n)
+	results, _, reply := cache.handOut(ctx, volunteerID, opts, n, nil)
+	if ctx.Err() != nil {
+		return nil, status.FromContextError(ctx.Err()).Err()
+	}
 	// The near-zero in-memory hand-out duration folds into the latency signal,
 	// lowering the latency-saturation component of the load estimate.
 	s.loadEstimator.recordAssignLatency(time.Since(assignStart))
@@ -1428,6 +1432,12 @@ func (s *volunteerService) requestWorkUnitFromDB(ctx context.Context, volunteerI
 		if lerr != nil {
 			s.logger.Error("failed to get leaf for assignment", "method", "RequestWorkUnit", "leaf_id", wu.LeafID, "error", lerr)
 			return nil, status.Errorf(codes.Internal, "internal error")
+		}
+
+		if lf.ValidationConfig.HomogeneousRedundancy {
+			if class, err := txWURepo.EnsureWorkUnitHRClass(ctx, wu.ID, opts.HRClass); err != nil || class != opts.HRClass {
+				return nil, status.Error(codes.Internal, "could not bind reservation hardware class")
+			}
 		}
 
 		// Per-copy dispatch: ReserveNextAssignable already inserted this volunteer's
@@ -1854,11 +1864,12 @@ func (s *volunteerService) SubmitResult(ctx context.Context, req *lettucev1.Subm
 		// cause is a copy whose deadline lapsed and was closed by the fault monitor
 		// while the volunteer was still finishing the unit (for example across a
 		// scheduled pause). Rather than discard finished work, accept it under grace
-		// when BOTH hold:
+		// when all of the following hold:
 		//   (1) the unit is not yet finalized (not VALIDATED/FAILED) — a finalized
-		//       unit was already credited/assimilated, so a late result is useless; and
+		//       unit was already credited/assimilated, so a late result is useless,
 		//   (2) this volunteer's most recent copy was closed by timeout or
-		//       abandonment (EXPIRED/ABANDONED), not by a prior COMPLETED submission.
+		//       abandonment (EXPIRED/ABANDONED), not by a prior COMPLETED submission, and
+		//   (3) no sibling has taken the contributor's place in the group.
 		// The result then corroborates like any other; uq_results_work_unit_volunteer
 		// prevents a double count. The unit row is already locked FOR UPDATE above, so
 		// this races safely against a concurrent finalize.
@@ -1880,6 +1891,18 @@ func (s *volunteerService) SubmitResult(ctx context.Context, req *lettucev1.Subm
 			return nil, status.Errorf(codes.FailedPrecondition, "no active assignment for this volunteer and work unit")
 		}
 
+		if submitUnit.CorrelationGroup != nil {
+			permitted, err := txWURepo.ReserveLateContribution(ctx, workUnitID, volunteerID, latest.HostID, trustSubject)
+			if err != nil {
+				s.logger.Error("failed to check late contribution", "work_unit_id", workUnitID, "error", err)
+				return nil, status.Error(codes.Internal, "could not check late contribution")
+			}
+			if !permitted {
+				// The copy is already closed. Leave its outcome alone and
+				// record neither a result nor a validation penalty.
+				return nil, status.Error(codes.FailedPrecondition, "late result conflicts with a related assignment")
+			}
+		}
 		activeAssignment = latest
 		s.logger.Info("late result accepted under grace (copy deadline had lapsed)",
 			"work_unit_id", workUnitID,

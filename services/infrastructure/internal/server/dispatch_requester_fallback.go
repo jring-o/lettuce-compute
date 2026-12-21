@@ -149,13 +149,13 @@ func (r noWorkReply) unverified() noWorkReply {
 // in-flight count), without staging anything. ran is false when the database could not be
 // asked (the maintenance budget was full, or a query failed); the caller must then not send an
 // unverified ALREADY_CONTRIBUTED.
-func (c *dispatchCache) handOutFromDB(volunteerID, hostKey types.ID, reqSubject string, opts workunit.AssignmentOptions, plan fallbackPlan) (results []handOutResult, ran bool) {
+func (c *dispatchCache) handOutFromDB(parent context.Context, volunteerID, hostKey types.ID, reqSubject string, opts workunit.AssignmentOptions, plan fallbackPlan) (results []handOutResult, ran bool) {
 	release, ok := c.tryAcquireMaintenance()
 	if !ok {
 		return nil, false
 	}
 	defer release()
-	ctx, cancel := context.WithTimeout(context.Background(), dispatchDBTimeout)
+	ctx, cancel := context.WithTimeout(parent, dispatchDBTimeout)
 	defer cancel()
 
 	units, err := c.deps.wuRepo.FindAssignableBatch(ctx, opts, plan.limit, plan.excluded, c.cfg.headID, c.cfg.claimLease)
@@ -195,7 +195,7 @@ func (c *dispatchCache) handOutFromDB(volunteerID, hostKey types.ID, reqSubject 
 			if err != nil || lf == nil {
 				return nil, false
 			}
-			exec := c.resolvePinnedExecConfig(u.ID)
+			exec := c.resolvePinnedExecConfig(ctx, u.ID)
 			if exec == nil {
 				return nil, false
 			}
@@ -219,6 +219,7 @@ func (c *dispatchCache) handOutFromDB(volunteerID, hostKey types.ID, reqSubject 
 			}
 			recs[i] = workunit.FlushReservation{
 				WorkUnitID:      u.ID,
+				HRClass:         opts.HRClass,
 				VolunteerID:     volunteerID,
 				HostID:          opts.HostID,
 				ReservedUntil:   until,

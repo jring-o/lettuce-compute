@@ -839,11 +839,11 @@ func (r *DispatchCacheRef) InvalidateLeaf(id types.ID) {
 // handOutResult is one reserved unit + its leaf, ready to build into a proto
 // assignment.
 type handOutResult struct {
-	confirmGroup bool                  // grouped candidates selected locally, unlike the pre-flushed fallback
-	enqueue      bool                  // asynchronous write awaits the program check
-	followUp     *leaf.ExecutionConfig // matching fields for a candidate retained in the pool
-	unit         *workunit.WorkUnit
-	leaf         *leaf.Leaf
+	confirm  bool                  // grouped or homogeneous assignment selected locally
+	enqueue  bool                  // asynchronous write awaits the program check
+	followUp *leaf.ExecutionConfig // matching fields for a candidate retained in the pool
+	unit     *workunit.WorkUnit
+	leaf     *leaf.Leaf
 	// execConfig is the program frozen at first dispatch. Test repositories
 	// without pinning can leave it nil to use leaf.ExecutionConfig.
 	execConfig *leaf.ExecutionConfig
@@ -965,8 +965,8 @@ func (c *dispatchCache) drainLeafRefills() []types.ID {
 
 // HandOut serves up to n reservations to volunteerID from the in-memory ready pool,
 // re-checking every per-requester predicate in memory (ported verbatim from the SQL
-// FindNextAssignable). It is the zero-DB hot path. Returned units carry a
-// reserved_until window; their reservations are enqueued for the async flush.
+// FindNextAssignable). Grouped and homogeneous copies are confirmed before
+// delivery. Ordinary reservations use the asynchronous flush.
 //
 // On return it also reports whether the pool is now below the low watermark (so the
 // caller can nudge the refiller).
@@ -981,6 +981,12 @@ func (c *dispatchCache) HandOut(volunteerID types.ID, opts workunit.AssignmentOp
 // dispatch_no_work_reason.go). The reason is the zero value (UNSPECIFIED) whenever anything
 // was handed out.
 func (c *dispatchCache) HandOutWithReason(volunteerID types.ID, opts workunit.AssignmentOptions, n int) (results []handOutResult, drained bool, reply handOutReply) {
+	return c.handOut(context.Background(), volunteerID, opts, n, nil)
+}
+
+// A declined synchronous reservation can expose an eligible task behind it.
+// Retry at most once, excluding refused units even if a refill restaged them.
+func (c *dispatchCache) handOut(ctx context.Context, volunteerID types.ID, opts workunit.AssignmentOptions, n int, skip map[types.ID]bool) (results []handOutResult, drained bool, reply handOutReply) {
 	if n < 1 {
 		n = 1
 	}
@@ -1070,6 +1076,10 @@ func (c *dispatchCache) HandOutWithReason(volunteerID types.ID, opts workunit.As
 		if taken >= n {
 			break
 		}
+		if skip[cand.unit.ID] {
+			kept = append(kept, cand)
+			continue
+		}
 		c.scanCount++ // TEST-ONLY: count candidates actually visited (FIX-1 early-exit probe).
 		if ok, reason := c.eligibleLocked(volunteerID, hostKey, opts, cand); !ok {
 			rejects[reason]++
@@ -1100,18 +1110,10 @@ func (c *dispatchCache) HandOutWithReason(volunteerID types.ID, opts workunit.As
 			c.recordCorrLiveLocked(cg, uid, volunteerID, hostKey, reqSubject)
 		}
 
-		// HR pin (in-memory, first-writer-wins): the first holder of an unpinned unit on
-		// an HR-enabled leaf pins it to that holder's class HERE, under c.mu, so the very
-		// next hand-out (which must re-acquire c.mu) is already constrained to the same
-		// class by eligibleLocked — closing the window where one ready snapshot could hand
-		// copies to two different classes before any DB pin lands. The durable pin is
-		// written off-lock in the metadata loop below; a re-stage from DB rehydrates it.
-		if cand.unit.HRClass == nil && opts.HRClass != "" {
-			if lf := c.peekLeaf(cand.unit.LeafID); lf != nil && lf.ValidationConfig.HomogeneousRedundancy {
-				cls := opts.HRClass
-				cand.unit.HRClass = &cls
-			}
-		}
+		// The database chooses the hardware class with the first landed copy.
+		// A provisional hold alone cannot exclude another hardware class.
+		lf := c.peekLeaf(cand.unit.LeafID)
+		confirm := cg != "" || (lf != nil && lf.ValidationConfig.HomogeneousRedundancy)
 
 		// Spot-check decision: evaluated in memory at the FIRST reservation of a
 		// redundancy-1, spot-check-enabled unit that is not already a spot-check.
@@ -1120,7 +1122,6 @@ func (c *dispatchCache) HandOutWithReason(volunteerID types.ID, opts workunit.As
 		// write to the deferred spot-check queue (MarkSpotCheck + history row).
 		isFirstHold := len(holders) == 1 && cand.dbActiveCount == 0
 		if isFirstHold && !cand.unit.SpotCheck {
-			lf := c.peekLeaf(cand.unit.LeafID)
 			if lf != nil &&
 				lf.ValidationConfig.SpotCheckEnabled &&
 				lf.ValidationConfig.RedundancyFactor == 1 &&
@@ -1135,7 +1136,7 @@ func (c *dispatchCache) HandOutWithReason(volunteerID types.ID, opts workunit.As
 		unitCopy.ReservedUntil = &ru
 		vid := volunteerID
 		unitCopy.ReservedVolunteerID = &vid
-		results = append(results, handOutResult{unit: &unitCopy, confirmGroup: cg != "", enqueue: cg == ""})
+		results = append(results, handOutResult{unit: &unitCopy, confirm: confirm, enqueue: !confirm})
 		taken++
 
 		// Keep the candidate staged while it still has redundancy headroom for another
@@ -1170,8 +1171,10 @@ func (c *dispatchCache) HandOutWithReason(volunteerID types.ID, opts workunit.As
 	// Stamp the per-MACHINE send clock ONLY when work was actually handed out, so a
 	// machine that got nothing (no eligible work) may retry immediately and the interval
 	// governs only the spacing between real hand-outs.
+	var sendStamp time.Time
 	if taken > 0 && c.cfg.minSendInterval > 0 {
-		c.lastHandOut[hostKey] = c.now()
+		sendStamp = c.now()
+		c.lastHandOut[hostKey] = sendStamp
 	}
 	var noWork noWorkReply
 	var fallback fallbackPlan
@@ -1188,7 +1191,7 @@ func (c *dispatchCache) HandOutWithReason(volunteerID types.ID, opts workunit.As
 	fallbackOutcome := ""
 	switch fallback.state {
 	case fallbackDue:
-		fb, ran := c.handOutFromDB(volunteerID, hostKey, reqSubject, opts, fallback)
+		fb, ran := c.handOutFromDB(ctx, volunteerID, hostKey, reqSubject, opts, fallback)
 		switch {
 		case len(fb) > 0:
 			results, taken, noWork = fb, len(fb), noWorkReply{}
@@ -1279,7 +1282,7 @@ func (c *dispatchCache) HandOutWithReason(volunteerID types.ID, opts workunit.As
 		// A leaf can publish its first version between copies. Resolve even
 		// unversioned work from the pin, outside the cache lock.
 		if r.execConfig == nil && (c.deps.artifactVersionRepo != nil || lf.CurrentArtifactVersionID != nil) {
-			r.execConfig = c.resolvePinnedExecConfig(r.unit.ID)
+			r.execConfig = c.resolvePinnedExecConfig(ctx, r.unit.ID)
 			if p := r.execConfig; p != nil && r.followUp != nil {
 				c.mu.Lock()
 				*r.followUp = leaf.ExecutionConfig{
@@ -1295,20 +1298,31 @@ func (c *dispatchCache) HandOutWithReason(volunteerID types.ID, opts workunit.As
 				continue
 			}
 		}
+		if ctx.Err() != nil {
+			c.releaseInMem(r.unit.ID, volunteerID)
+			continue
+		}
+		if r.enqueue && lf.ValidationConfig.HomogeneousRedundancy {
+			r.confirm, r.enqueue = true, false
+		}
 		if r.enqueue && !c.enqueueCheckedCopy(r.unit, volunteerID, opts.HostID) {
 			continue
 		}
-		// HR durable pin (first-writer-wins): persist the hardware-class pin set in memory
-		// during hand-out so it survives a re-stage / restart / cross-replica and gates the
-		// DB-fallback FindNextAssignable. Off the hot lock, under the admission semaphore.
-		if c.deps.wuRepo != nil && lf.ValidationConfig.HomogeneousRedundancy && opts.HRClass != "" {
-			c.ensureHRPin(r.unit.ID, opts.HRClass)
-		}
 		final = append(final, r)
 	}
-	final = c.confirmGrouped(final, volunteerID, opts.HostID)
-	if drained {
+	final, refused := c.confirmReservations(ctx, final, volunteerID, opts)
+	if len(final) == 0 && !sendStamp.IsZero() {
+		c.mu.Lock()
+		if c.lastHandOut[hostKey] == sendStamp {
+			delete(c.lastHandOut, hostKey)
+		}
+		c.mu.Unlock()
+	}
+	if drained || len(refused) > 0 {
 		c.signalRefill()
+	}
+	if len(final) == 0 && len(refused) > 0 && skip == nil && ctx.Err() == nil && c.readyLen() > 0 {
+		return c.handOut(ctx, volunteerID, opts, n, refused)
 	}
 	// The machine's count once this reply's units are counted (a hand-out the fallback made
 	// is in it, a voided one is not), stated on the reply beside the cap it was held to.
@@ -2450,6 +2464,23 @@ func (c *dispatchCache) peekLeafFresh(id types.ID) (*leaf.Leaf, bool) {
 	return cl.leaf, c.now().Sub(cl.fetchedAt) < c.cfg.leafSnapshotTTL
 }
 
+// loadDispatchLeaf keeps editable drafts out of dispatch. Staged unpinned
+// units follow this snapshot, refreshed on publication, rollback, or TTL.
+// The caller already holds admission, so read the version on that budget.
+func (c *dispatchCache) loadDispatchLeaf(ctx context.Context, id types.ID) (*leaf.Leaf, error) {
+	lf, err := c.deps.leafRepo.GetByID(ctx, id)
+	if err != nil || lf == nil || lf.CurrentArtifactVersionID == nil || c.deps.artifactVersionRepo == nil {
+		return lf, err
+	}
+	v, err := c.deps.artifactVersionRepo.GetVersionByID(ctx, *lf.CurrentArtifactVersionID)
+	if err != nil {
+		return nil, err
+	}
+	snapshot := *lf
+	snapshot.ExecutionConfig = v.ExecutionConfig
+	return &snapshot, nil
+}
+
 // getLeaf returns the leaf for building an accepted hand-out's assignment. Off the
 // hot path. It re-reads from Postgres on a miss OR when the cached snapshot is older
 // than leafSnapshotTTL, so a new artifact version propagates to assignments within
@@ -2473,7 +2504,7 @@ func (c *dispatchCache) getLeaf(id types.ID) (*leaf.Leaf, error) {
 		return nil, ctx.Err()
 	}
 	defer release()
-	lf, err := c.deps.leafRepo.GetByID(ctx, id)
+	lf, err := c.loadDispatchLeaf(ctx, id)
 	if err != nil {
 		if cl != nil {
 			return cl.leaf, nil // serve the (stale) snapshot on a transient read error
@@ -2501,7 +2532,7 @@ func (c *dispatchCache) warmLeaf(ctx context.Context, id types.ID) {
 	if _, fresh := c.peekLeafFresh(id); fresh {
 		return
 	}
-	lf, err := c.deps.leafRepo.GetByID(ctx, id)
+	lf, err := c.loadDispatchLeaf(ctx, id)
 	if err != nil {
 		c.logger.Warn("dispatch cache: failed to warm leaf metadata", "leaf_id", id, "error", err)
 		return
@@ -2542,7 +2573,7 @@ func (c *dispatchCache) InvalidateLeaf(id types.ID) {
 // getVersion returns an immutable artifact version row, caching it for the process
 // lifetime (a published version never changes). Off the hot path. (nil, nil) when no
 // artifact repo is wired.
-func (c *dispatchCache) getVersion(id types.ID) (*leaf.ArtifactVersion, error) {
+func (c *dispatchCache) getVersion(parent context.Context, id types.ID) (*leaf.ArtifactVersion, error) {
 	if c.deps.artifactVersionRepo == nil {
 		return nil, nil
 	}
@@ -2552,7 +2583,7 @@ func (c *dispatchCache) getVersion(id types.ID) (*leaf.ArtifactVersion, error) {
 	if v != nil {
 		return v, nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), dispatchDBTimeout)
+	ctx, cancel := context.WithTimeout(parent, dispatchDBTimeout)
 	defer cancel()
 	release, ok := c.acquire(ctx)
 	if !ok {
@@ -2571,11 +2602,11 @@ func (c *dispatchCache) getVersion(id types.ID) (*leaf.ArtifactVersion, error) {
 
 // ensurePin freezes the program at first dispatch and returns the effective pin
 // (ok=false on DB pressure or error, so the caller withholds the assignment).
-func (c *dispatchCache) ensurePin(unitID types.ID) (leaf.WorkUnitPin, bool) {
+func (c *dispatchCache) ensurePin(parent context.Context, unitID types.ID) (leaf.WorkUnitPin, bool) {
 	if c.deps.artifactVersionRepo == nil {
 		return leaf.WorkUnitPin{}, false
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), dispatchDBTimeout)
+	ctx, cancel := context.WithTimeout(parent, dispatchDBTimeout)
 	defer cancel()
 	release, ok := c.acquire(ctx)
 	if !ok {
@@ -2590,34 +2621,17 @@ func (c *dispatchCache) ensurePin(unitID types.ID) (leaf.WorkUnitPin, bool) {
 	return pinned, true
 }
 
-// ensureHRPin durably stamps the homogeneous-redundancy hardware class on a unit
-// (first-writer-wins). Mirrors ensurePin: off the hot lock, under the admission
-// semaphore, best-effort (a failed pin just means the next hand-out retries it — the
-// in-memory pin already constrains same-process dispatch).
-func (c *dispatchCache) ensureHRPin(unitID types.ID, class string) {
-	ctx, cancel := context.WithTimeout(context.Background(), dispatchDBTimeout)
-	defer cancel()
-	release, ok := c.acquire(ctx)
-	if !ok {
-		return
-	}
-	defer release()
-	if _, err := c.deps.wuRepo.EnsureWorkUnitHRClass(ctx, unitID, class); err != nil {
-		c.logger.Warn("dispatch cache: failed to pin work unit hr_class", "work_unit_id", unitID, "error", err)
-	}
-}
-
 // resolvePinnedExecConfig serves the immutable snapshot. A nil result voids
 // the hand-out. Never nest admission acquires.
-func (c *dispatchCache) resolvePinnedExecConfig(unitID types.ID) *leaf.ExecutionConfig {
-	pinned, ok := c.ensurePin(unitID)
+func (c *dispatchCache) resolvePinnedExecConfig(ctx context.Context, unitID types.ID) *leaf.ExecutionConfig {
+	pinned, ok := c.ensurePin(ctx, unitID)
 	if !ok {
 		return nil
 	}
 	if pinned.VersionID == nil {
 		return pinned.Config
 	}
-	ver, err := c.getVersion(*pinned.VersionID)
+	ver, err := c.getVersion(ctx, *pinned.VersionID)
 	if err != nil || ver == nil {
 		c.logger.Warn("dispatch cache: failed to load pinned version",
 			"work_unit_id", unitID, "version_id", *pinned.VersionID, "error", err)
@@ -3041,7 +3055,7 @@ func (c *dispatchCache) refreshStaleLeafSnapshots(ctx context.Context) {
 	}
 	defer release()
 	for _, id := range stale {
-		lf, err := c.deps.leafRepo.GetByID(dbCtx, id)
+		lf, err := c.loadDispatchLeaf(dbCtx, id)
 		if err != nil && !isNotFound(err) {
 			c.logger.Warn("dispatch cache: stale leaf snapshot refresh failed; keeping prior snapshot",
 				"leaf_id", id, "error", err)

@@ -36,7 +36,7 @@ func TestPinnedDeviceCheckedBeforeReservation(t *testing.T) {
 				repo.assignableFn = func(workunit.AssignmentOptions, int, []types.ID, types.ID, time.Duration) ([]*workunit.WorkUnit, error) {
 					return freshUnits(id, 1), nil
 				}
-				got, _ = c.handOutFromDB(vol, vol, "", opts, fallbackPlan{limit: 1})
+				got, _ = c.handOutFromDB(t.Context(), vol, vol, "", opts, fallbackPlan{limit: 1})
 			} else {
 				if mode == "grouped" {
 					row := corrRefillRow(types.NewID(), id, "related", workunit.WorkUnitPriorityNormal)

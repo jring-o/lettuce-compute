@@ -900,6 +900,21 @@ func reserveCorrelationSQL(wu, account, subject, host string) string {
 	END)`
 }
 
+// ReserveLateContribution runs on the submit transaction after the unit row
+// is locked. Expiry or abandonment released the original group reservation.
+// Reacquire it through the same gate as a competing sibling assignment, for
+// both the current identity and any different subject stamped on the result.
+func (r *PgxWorkUnitRepository) ReserveLateContribution(ctx context.Context, unit, account types.ID, host *types.ID, stamped string) (bool, error) {
+	var ok bool
+	current := subjectExprSQL("v")
+	err := r.db.QueryRow(ctx, `
+		SELECT `+reserveCorrelationSQL("wu", "$2", current, "COALESCE($3::uuid, $2)")+`
+		    AND ($4::text = `+current+` OR `+reserveCorrelationSQL("wu", "$2", "$4", "COALESCE($3::uuid, $2)")+`)
+		FROM work_units wu JOIN volunteers v ON v.id = $2
+		WHERE wu.id = $1`, unit, account, host, stamped).Scan(&ok)
+	return ok, err
+}
+
 func correlationDurableSubjectsSQL(wu string) string {
 	return `(CASE WHEN ` + wu + `.correlation_group IS NULL THEN ARRAY[]::text[] ELSE ARRAY(
 		SELECT DISTINCT principal FROM correlation_participants(` + correlationArgsSQL(wu) + `) WHERE NOT live
@@ -967,7 +982,7 @@ func dispatchOrderBySQL(wuAlias, shuffleParam string) string {
 	if shuffleParam == "" {
 		return wuAlias + `.priority DESC, ` + wuAlias + `.created_at ASC`
 	}
-	return wuAlias + `.priority DESC, encode(sha256((` + shuffleParam + `::text || ':' || ` + wuAlias + `.leaf_id::text || ':' || ` + wuAlias + `.id::text)::bytea), 'hex') ASC, ` + wuAlias + `.created_at ASC`
+	return wuAlias + `.priority DESC, encode(sha256(convert_to(` + shuffleParam + `::text || ':' || ` + wuAlias + `.leaf_id::text || ':' || ` + wuAlias + `.id::text, 'UTF8')), 'hex') ASC, ` + wuAlias + `.created_at ASC`
 }
 
 // FindNextAssignable finds the highest-priority QUEUED work unit from active projects
@@ -1786,11 +1801,15 @@ func (r *PgxWorkUnitRepository) ClearExpiredDispatchClaims(ctx context.Context) 
 	return tag.RowsAffected(), nil
 }
 
-// FlushReservation is one async copy-reservation write produced by the dispatch
+// FlushReservation is one copy-reservation write produced by the dispatch
 // cache: it materializes an in-memory hold as a RESERVED copy row (a
 // work_unit_assignment_history row with reserved_until set, started_at NULL,
 // outcome NULL).
 type FlushReservation struct {
+	// Synchronous offers bind their first hardware class and any spot check
+	// only when the reservation itself succeeds.
+	HRClass     string
+	SpotCheck   bool
 	WorkUnitID  types.ID
 	VolunteerID types.ID
 	// HostID attributes the copy to the requesting machine (TODO #19); nil = no host
@@ -1830,6 +1849,98 @@ type FlushedCopy struct {
 // legitimate claim/flush (gotcha 1). headID == uuid.Nil disables renewal
 // (single-replica / pre-Layer-3 callers): the COALESCE keeps the existing claim.
 func (r *PgxWorkUnitRepository) FlushReservations(ctx context.Context, recs []FlushReservation, headID types.ID, claimLease time.Duration) ([]FlushedCopy, error) {
+	for _, rec := range recs {
+		if rec.HRClass != "" || rec.SpotCheck {
+			return r.confirmReservations(ctx, recs, headID, claimLease)
+		}
+	}
+	return r.flushCopies(ctx, recs, headID, claimLease)
+}
+
+// confirmReservations serializes hardware-class selection across replicas.
+// Lock in ID order before checking eligibility, then stamp only copies the
+// landing query actually accepted. Ordinary asynchronous batches skip this.
+func (r *PgxWorkUnitRepository) confirmReservations(ctx context.Context, recs []FlushReservation, headID types.ID, claimLease time.Duration) ([]FlushedCopy, error) {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+	ids := make([]types.ID, 0, len(recs))
+	for _, rec := range recs {
+		ids = append(ids, rec.WorkUnitID)
+	}
+	rows, err := tx.Query(ctx, `
+		SELECT wu.id, COALESCE(wu.hr_class, ''),
+			   COALESCE((l.validation_config->>'homogeneous_redundancy')::boolean, false)
+		FROM work_units wu JOIN leafs l ON l.id = wu.leaf_id
+		WHERE wu.id = ANY($1::uuid[])
+		ORDER BY wu.id FOR NO KEY UPDATE OF wu`, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	classes := make(map[types.ID]string)
+	for rows.Next() {
+		var id types.ID
+		var class string
+		var homogeneous bool
+		if err := rows.Scan(&id, &class, &homogeneous); err != nil {
+			return nil, err
+		}
+		if homogeneous || class != "" {
+			classes[id] = class
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	accepted := make([]FlushReservation, 0, len(recs))
+	spots := make(map[types.ID]bool)
+	for _, rec := range recs {
+		id := rec.WorkUnitID
+		if class, required := classes[id]; required {
+			if rec.HRClass == "" || (class != "" && class != rec.HRClass) {
+				continue
+			}
+			classes[id] = rec.HRClass
+		}
+		accepted = append(accepted, rec)
+		spots[id] = rec.SpotCheck
+	}
+	scoped := *r
+	scoped.db = tx
+	landed, err := scoped.flushCopies(ctx, accepted, headID, claimLease)
+	if err != nil {
+		return nil, err
+	}
+	var pins []string
+	var checks []bool
+	ids = ids[:0]
+	for _, cp := range landed {
+		id := cp.WorkUnitID
+		if classes[id] != "" || spots[id] {
+			ids = append(ids, id)
+			pins = append(pins, classes[id])
+			checks = append(checks, spots[id])
+		}
+	}
+	if len(ids) > 0 {
+		if _, err := tx.Exec(ctx, `
+			UPDATE work_units wu SET hr_class = COALESCE(wu.hr_class, NULLIF(p.class, '')),
+			    spot_check = wu.spot_check OR p.spot
+			FROM unnest($1::uuid[], $2::text[], $3::boolean[]) p(id, class, spot)
+			WHERE wu.id = p.id`, ids, pins, checks); err != nil {
+			return nil, err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return landed, nil
+}
+
+func (r *PgxWorkUnitRepository) flushCopies(ctx context.Context, recs []FlushReservation, headID types.ID, claimLease time.Duration) ([]FlushedCopy, error) {
 	if len(recs) == 0 {
 		return nil, nil
 	}

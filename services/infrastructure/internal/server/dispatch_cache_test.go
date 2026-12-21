@@ -145,6 +145,9 @@ func (f *fakeWURepo) FlushReservations(_ context.Context, recs []workunit.FlushR
 	// Default: every copy lands (one FlushedCopy per input rec).
 	out := make([]workunit.FlushedCopy, len(recs))
 	for i, r := range recs {
+		if r.HRClass != "" {
+			_, _ = f.EnsureWorkUnitHRClass(context.Background(), r.WorkUnitID, r.HRClass)
+		}
 		out[i] = workunit.FlushedCopy{WorkUnitID: r.WorkUnitID, VolunteerID: r.VolunteerID}
 	}
 	return out, nil

@@ -181,12 +181,8 @@ func (r *PgxRepository) SetCurrentVersion(ctx context.Context, leafID, versionID
 		`UPDATE leaf_artifact_versions SET superseded_at = NULL WHERE id = $1`, versionID); err != nil {
 		return apierror.Internal("failed to clear supersede on new version", err)
 	}
-	// Repoint the leaf AND denormalize its execution_config to the activated version's
-	// snapshot. Keeping leafs.execution_config a mirror of the current version means
-	// every existing reader (the unpinned dispatch path, GetHeadInfo badges, capability
-	// matching, validation-config bounds, the browser volunteer) sees the current
-	// published artifact with no version-awareness of its own — the registry layers
-	// history/rollback/pinning on top without rewiring them (TODO #38).
+	// Start the next edit from the activated version. Subsequent changes to
+	// the editable config are drafts, so dispatch reads the version itself.
 	if _, err := tx.Exec(ctx,
 		`UPDATE leafs SET
 			current_artifact_version_id = $1,

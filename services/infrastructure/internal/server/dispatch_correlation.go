@@ -7,72 +7,83 @@ import (
 	"github.com/lettuce-compute/infrastructure/internal/workunit"
 )
 
-// confirmGrouped lands only the grouped portion of a hand-out. Normal
-// reservations stay on the asynchronous path. A fallback has already
-// returned only committed copies. No database work runs under c.mu.
-func (c *dispatchCache) confirmGrouped(results []handOutResult, volunteer types.ID, host *types.ID) []handOutResult {
+// confirmReservations lands grouped and homogeneous assignments before the
+// reply. Fallback copies are already committed. Never hold mu across SQL.
+func (c *dispatchCache) confirmReservations(parent context.Context, results []handOutResult, volunteer types.ID, opts workunit.AssignmentOptions) ([]handOutResult, map[types.ID]bool) {
 	var batch []workunit.FlushReservation
 	for _, r := range results {
-		if !r.confirmGroup {
+		if !r.confirm {
 			continue
 		}
 		batch = append(batch, workunit.FlushReservation{
-			WorkUnitID: r.unit.ID, VolunteerID: volunteer, HostID: host,
+			WorkUnitID: r.unit.ID, VolunteerID: volunteer, HostID: opts.HostID,
 			ReservedUntil: *r.unit.ReservedUntil, DeadlineSeconds: r.unit.DeadlineSeconds,
+			HRClass: opts.HRClass, SpotCheck: r.unit.SpotCheck,
 		})
 	}
 	if len(batch) == 0 {
-		return results
+		return results, nil
 	}
 	landed := make(map[types.ID]bool, len(batch))
+	var refused map[types.ID]bool
 	if release, ok := c.tryAcquire(); ok {
-		defer release()
-		ctx, cancel := context.WithTimeout(context.Background(), dispatchDBTimeout)
-		defer cancel()
-		// The headroom check in FlushReservations needs the spot-check
-		// flag before it can accept a second, independent copy.
-		var err error
-		for _, r := range results {
-			if r.confirmGroup && r.unit.SpotCheck {
-				if err = c.deps.wuRepo.MarkSpotCheck(ctx, r.unit.ID); err != nil {
-					break
-				}
-			}
-		}
-		if err == nil {
-			var copies []workunit.FlushedCopy
-			copies, err = c.deps.wuRepo.FlushReservations(ctx, batch, c.cfg.headID, c.cfg.claimLease)
+		ctx, cancel := context.WithTimeout(parent, dispatchDBTimeout)
+		copies, err := c.deps.wuRepo.FlushReservations(ctx, batch, c.cfg.headID, c.cfg.claimLease)
+		cancel()
+		release()
+		if err != nil {
+			c.logger.Warn("dispatch cache: could not confirm assignments", "error", err)
+		} else {
+			refused = make(map[types.ID]bool)
 			for _, cp := range copies {
 				if cp.VolunteerID == volunteer {
 					landed[cp.WorkUnitID] = true
 				}
 			}
 		}
-		if err != nil {
-			c.logger.Warn("dispatch cache: could not confirm grouped assignments", "error", err)
-		}
 	}
-
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	confirmed := results[:0]
+	pins := make(map[types.ID]string)
 	for _, r := range results {
-		if r.confirmGroup {
+		if r.confirm {
 			id := r.unit.ID
 			h, ok := c.reservedInMem[id][volunteer]
 			if !ok || !h.confirming || !h.reservedUntil.Equal(*r.unit.ReservedUntil) {
-				continue // invalidated while the query was in progress
+				continue
 			}
 			if !landed[id] {
 				c.releaseInMemLocked(id, volunteer)
+				if refused != nil {
+					refused[id] = true
+				}
 				continue
+			}
+			if r.leaf.ValidationConfig.HomogeneousRedundancy {
+				pins[id] = opts.HRClass
 			}
 			h.confirming = false
 			c.reservedInMem[id][volunteer] = h
 		}
 		confirmed = append(confirmed, r)
 	}
-	return confirmed
+	if len(refused) > 0 || len(pins) > 0 {
+		// Refill refused candidates from an authoritative snapshot. Keep
+		// independent live holds, including other copies of the same unit.
+		kept := c.ready[:0]
+		for _, cd := range c.ready {
+			if refused[cd.unit.ID] {
+				continue
+			}
+			if class := pins[cd.unit.ID]; class != "" {
+				cd.unit.HRClass = &class
+			}
+			kept = append(kept, cd)
+		}
+		c.ready = kept
+	}
+	return confirmed, refused
 }
 
 // Invalidation can arrive after run-start removed the reservation. Drop

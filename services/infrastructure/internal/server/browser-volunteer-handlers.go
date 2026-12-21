@@ -515,6 +515,7 @@ func handleBrowserRequestWork(deps *browserVolunteerDeps) http.HandlerFunc {
 
 		opts := workunit.AssignmentOptions{
 			VolunteerID:             vol.ID,
+			HRClass:                 vol.HardwareCapabilities.HRClass(),
 			LeafIDs:                 leafIDs,
 			MaxCPUCores:             vol.HardwareCapabilities.MaxCPUCores,
 			MaxMemoryMB:             req.MaxMemoryMB,
@@ -599,6 +600,12 @@ func handleBrowserRequestWork(deps *browserVolunteerDeps) http.HandlerFunc {
 			deps.logger.Error("failed to reserve copy", "error", rerr)
 			apierror.WriteError(w, apierror.Internal("internal server error", rerr))
 			return
+		}
+		if lf.ValidationConfig.HomogeneousRedundancy {
+			if class, err := txWURepo.EnsureWorkUnitHRClass(r.Context(), wu.ID, opts.HRClass); err != nil || class != opts.HRClass {
+				apierror.WriteError(w, apierror.Internal("could not bind reservation hardware class", err))
+				return
+			}
 		}
 		if isSpotCheckFirst {
 			if err := txWURepo.MarkSpotCheck(r.Context(), wu.ID); err != nil {
