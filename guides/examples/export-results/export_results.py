@@ -116,7 +116,10 @@ def export(get, leaf, expected, output):
                 if result["validation_status"] != "AGREED" or agreed.pop(rid, None) != uid:
                     raise ValueError(f"Agreed submission inventory changed at {rid} for unit {uid}")
                 # Match the head's aggregator: newest submission, then highest UUID.
-                key = (datetime.fromisoformat(result["submitted_at"].replace("Z", "+00:00")), UUID(rid))
+                # Go omits trailing zeros. %f accepts 1–6 digits even on Python 3.9.
+                stamp = result["submitted_at"]
+                fmt = "%Y-%m-%dT%H:%M:%S.%f%z" if "." in stamp else "%Y-%m-%dT%H:%M:%S%z"
+                key = (datetime.strptime(stamp, fmt), UUID(rid))
                 if previous is not None and key >= previous:
                     raise ValueError(f"Unexpected submission order at {rid}")
                 previous = key

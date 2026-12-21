@@ -79,6 +79,13 @@ class TestExport(unittest.TestCase):
             self.assertEqual(row["agreed_copies"], 2)
             self.assertNotIn("volunteer_id", row)
 
+    def test_variable_fractional_seconds(self):
+        for i, fraction in enumerate(["2", "19", "12345", "123449"], start=2):
+            self.head.results[i]["submitted_at"] = f"2026-01-02T00:00:00.{fraction}Z"
+        self.export()
+        rows = [json.loads(line) for line in self.output.read_text().splitlines()]
+        self.assertEqual(rows[2]["submitted_at"], "2026-01-02T00:00:00.12345Z")
+
     def test_missing_and_unresolved_ids(self):
         self.head.units[-1]["state"] = "QUEUED"
         self.head.units[-2]["flagged_for_review"] = True
