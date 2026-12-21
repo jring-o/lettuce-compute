@@ -634,6 +634,29 @@ curl -s "$HEAD/api/v1/leafs/$LEAF_ID/work-units?state=QUEUED" \
 
 ---
 
+## Browser WebGPU results
+
+For browser WASM jobs with `gpu_required: true` and a shader URL in
+`binaries.wgsl`, the shader produces the final answer. Supply the module
+and shader checksums in `binary_checksums.wasm` and `binary_checksums.wgsl`.
+
+1. Have the WASM module write a nonempty `/work/gpu_input.bin` and exit
+   successfully. The worker runs the module once.
+2. Have the WGSL entry point `main` read group 0 binding 0 and write group 0
+   binding 1. The worker dispatches one workgroup per 256 input bytes, rounded
+   up. Guard against out-of-range invocations. The output has the same byte
+   length as the input. The worker pads transfers to four-byte boundaries
+   and removes that padding before submission.
+3. Read `gpu_output_base64` from the result JSON and decode it as standard
+   base64. For example, bytes `29 00 00 00` in hex (41 as a little-endian
+   unsigned integer) produce `{"gpu_output_base64":"KQAAAA=="}`. The checksum
+   covers that compact UTF-8 JSON, with no trailing newline.
+
+Allow space for the encoded JSON in `max_output_size_bytes`. For deterministic
+binary results, use `EXACT` comparison on the whole object or select
+`gpu_output_base64` in `compare_fields`. A missing input, disabled GPU, or
+failed shader stops this job. CPU jobs still use `/work/output.dat` or stdout.
+
 ## Operating your leaf
 
 ```bash

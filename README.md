@@ -277,7 +277,8 @@ Any language works. Ship the unit as a WASM module, a container image, or a nati
 WASM, since native binaries get no device passthrough. Publish a SHA-256 checksum for every
 artifact. The head requires checksums for native binaries and WASM modules. Both the
 volunteer client and the browser verify a WASM module before running it. The browser
-also verifies a WGSL shader when its author supplies a checksum.
+also verifies a WGSL shader when its author supplies a checksum. For browser
+jobs that require an external shader, see the [WebGPU result format](guides/first-leaf.md#browser-webgpu-results).
 
 You then choose how the head decides that two answers agree.
 

@@ -3,6 +3,7 @@
 
 import { BrowserWASI, WASIExitError } from "./wasi-shim";
 import { sha256Hex, verifiedArtifact } from "./artifact";
+import { bytesToBase64 } from "./identity";
 import { dispatchGPUCompute } from "./webgpu-dispatch";
 import type {
   MainToWorkerMessage,
@@ -164,45 +165,48 @@ async function executeWorkUnit(
     return;
   }
 
-  // Handle WebGPU dispatch if needed.
-  if (
-    gpuEnabled &&
-    workUnit.execution_spec.gpu_required &&
-    workUnit.execution_spec.binaries?.wgsl
-  ) {
-    const gpuInput = wasi.getFileContents("/work/gpu_input.bin");
-    if (gpuInput && gpuInput.length > 0) {
-      try {
-        const gpuOutput = await dispatchGPUCompute({
-          wgslShaderUrl: workUnit.execution_spec.binaries.wgsl,
-          wgslChecksum: workUnit.execution_spec.binary_checksums?.wgsl,
-          inputData: gpuInput,
-          outputSize: gpuInput.length,
-        });
-        // Write GPU output back to in-memory FS for WASM to read.
-        // Store directly at /work/gpu_output.bin — the WASM module already ran;
-        // gpu_output.bin simply becomes part of the output.
-        preopens["/work"]["gpu_output.bin"] = gpuOutput;
-      } catch (err) {
-        post({
-          type: "error",
-          message: `WebGPU dispatch failed: ${err}`,
-          fatal: true,
-        });
-        return;
-      }
-    }
-  }
+  // An external shader is the final computation. Its input comes from
+  // WASM, whose entry point has already returned. Only CPU jobs use the
+  // module's output.dat or stdout as the result.
+  const shader = workUnit.execution_spec.binaries?.wgsl;
+  let output: Uint8Array;
+  if (workUnit.execution_spec.gpu_required && shader !== undefined) {
+    try {
+      if (!gpuEnabled) throw new Error("GPU computation is disabled");
+      if (!shader.trim()) throw new Error("Missing WGSL shader URL");
+      if (wasi.getExitCode() !== 0) throw new Error("WASM input preparation failed");
+      const input = wasi.getFileContents("/work/gpu_input.bin");
+      if (!input?.byteLength) throw new Error("Missing or empty /work/gpu_input.bin");
 
-  // Collect output: prefer /work/output.dat, fall back to stdout.
-  let output = wasi.getFileContents("/work/output.dat");
-  if (!output || output.length === 0) {
-    output = wasi.getStdout();
+      const bytes = await dispatchGPUCompute({
+        wgslShaderUrl: shader,
+        wgslChecksum: workUnit.execution_spec.binary_checksums?.wgsl,
+        inputData: input,
+        outputSize: input.byteLength,
+      });
+      if (bytes.byteLength !== input.byteLength) throw new Error("Incomplete GPU readback");
+      // The head stores JSON. Hash and send the exact UTF-8 bytes of the
+      // envelope, preserving arbitrary binary data in its base64 field.
+      output = new TextEncoder().encode(
+        JSON.stringify({ gpu_output_base64: bytesToBase64(bytes) })
+      );
+    } catch (err) {
+      post({ type: "error", message: `WebGPU dispatch failed: ${err}`, fatal: true });
+      return;
+    }
+  } else {
+    const file = wasi.getFileContents("/work/output.dat");
+    output = file?.byteLength ? file : wasi.getStdout();
   }
 
   const endTime = performance.now();
   const wallClockSeconds = Math.round((endTime - startTime) / 1000);
   const checksum = await sha256Hex(new Uint8Array(output).buffer);
+
+  if (aborted) {
+    post({ type: "error", message: "aborted", fatal: false });
+    return;
+  }
 
   const metrics: ExecutionMetrics = {
     wall_clock_seconds: wallClockSeconds,
