@@ -22,6 +22,7 @@ func reserveOpts(vol types.ID, maxInflight int) AssignmentOptions {
 		MaxDiskMB:               10240,
 		HasGPU:                  false,
 		AvailableRuntimes:       []string{"NATIVE"},
+		NativePlatform:          "linux_amd64",
 		MaxInflightPerVolunteer: maxInflight,
 	}
 }

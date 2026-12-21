@@ -1257,7 +1257,7 @@ func (f *Fetcher) ask(ctx context.Context, head *ServerConnection, leaf CachedLe
 		estSec = f.leafEstSecondsFn(leaf)
 	}
 	maxAssignments := int32(1)
-	if f.batchSizeFn != nil {
+	if f.batchSizeFn != nil && !leaf.HasPinnedAlternatives {
 		maxAssignments = f.batchSizeFn(leaf, estSec, share)
 	}
 	// TB-34 batch feedback: after a round whose tail this buffer returned, cap the
@@ -1554,8 +1554,17 @@ func (f *Fetcher) bufferBatch(ctx context.Context, head *ServerConnection, leaf 
 			continue
 		}
 
+		if leaf.HasPinnedAlternatives && f.runtimePaused(runtimeKeyForWU(wu)) {
+			f.giveBackWorkUnit(ctx, head, wu, "runtime temporarily paused")
+			continue
+		}
 		rt, selErr := f.registry.SelectRuntime(wu)
 		if selErr != nil {
+			if native, ok := f.registry.GetRuntime(runtime.RuntimeNative).(*runtime.NativeRuntime); ok && runtimeKeyForWU(wu) == runtime.RuntimeNative && !native.CanHandle(&wu.ExecutionSpec) {
+				// No executable for this platform says nothing about runtime health.
+				f.giveBackWorkUnit(ctx, head, wu, selErr.Error())
+				continue
+			}
 			f.logger.Warn("fetcher: no runtime for work unit", "work_unit_id", wu.ID, "runtime", wu.Runtime, "error", selErr)
 			// ESCALATION (#15 fix 4): capability category A — no registered or
 			// capable runtime for this unit's required runtime.

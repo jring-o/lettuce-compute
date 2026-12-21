@@ -583,7 +583,7 @@ type dispatchCache struct {
 	// runtimes — self-correcting on the next register, and the per-request hardware still
 	// gates capability. Guarded by its own mutex so a read never blocks hand-outs.
 	hostRuntimeMu    sync.Mutex
-	hostRuntimeCache map[types.ID][]string
+	hostRuntimeCache map[types.ID]hostRuntimeOffer
 
 	// hostOwnerCache caches per-host OWNERSHIP facts (issued host id -> account) plus
 	// the work-path last-seen bump throttle, for BG-25's work-path validation: a
@@ -740,7 +740,7 @@ func newDispatchCache(cfg dispatchCacheConfig, deps dispatchDeps, logger *slog.L
 		leafCache:            make(map[types.ID]*cachedLeaf),
 		versionCache:         make(map[types.ID]*leaf.ArtifactVersion),
 		identityCache:        make(map[types.ID]*volunteerIdentity),
-		hostRuntimeCache:     make(map[types.ID][]string),
+		hostRuntimeCache:     make(map[types.ID]hostRuntimeOffer),
 		hostOwnerCache:       make(map[types.ID]*hostOwnerEntry),
 		hostScoreCache:       make(map[types.ID]float64),
 		admission:            make(chan struct{}, cfg.admissionCap),
@@ -1286,7 +1286,7 @@ func (c *dispatchCache) handOut(ctx context.Context, volunteerID types.ID, opts 
 			if p := r.execConfig; p != nil && r.followUp != nil {
 				c.mu.Lock()
 				*r.followUp = leaf.ExecutionConfig{
-					Runtime: p.Runtime, GPURequired: p.GPURequired, GPUType: p.GPUType,
+					Runtime: p.Runtime, Binaries: p.Binaries, GPURequired: p.GPURequired, GPUType: p.GPUType,
 					MaxMemoryMB: p.MaxMemoryMB, RscFpopsEst: p.RscFpopsEst,
 				}
 				c.mu.Unlock()
@@ -2674,22 +2674,29 @@ func (c *dispatchCache) putIdentity(v *volunteer.Volunteer) {
 	c.identityMu.Unlock()
 }
 
+// The runtime list and native platform belong to one machine. Neither
+// may be inferred from another machine that happens to share its account.
+type hostRuntimeOffer struct {
+	runtimes []string
+	platform string
+}
+
 // putHostRuntimes warms (or refreshes) the advertised-runtimes snapshot for a machine,
 // keyed by effective host id (TODO #19). Called at RegisterVolunteer when the volunteer
 // reports a host, so the first RequestWorkUnit from that machine resolves its own
 // runtimes in memory.
-func (c *dispatchCache) putHostRuntimes(hostID types.ID, runtimes []string) {
+func (c *dispatchCache) putHostRuntimes(hostID types.ID, runtimes []string, hw volunteer.HardwareCapabilities) {
 	rts := make([]string, len(runtimes))
 	copy(rts, runtimes)
 	c.hostRuntimeMu.Lock()
-	c.hostRuntimeCache[hostID] = rts
+	c.hostRuntimeCache[hostID] = hostRuntimeOffer{runtimes: rts, platform: nativePlatform(hw)}
 	c.hostRuntimeMu.Unlock()
 }
 
-// peekHostRuntimes returns a machine's advertised runtimes without a DB fetch (nil,false
+// peekHostRuntimes returns a machine's advertised runtimes without a DB fetch (ok=false
 // on a miss). The hot path uses it to resolve the REQUESTING host's runtimes; a miss
 // falls back to resolveHostRuntimes (a bounded DB read) and then the account's runtimes.
-func (c *dispatchCache) peekHostRuntimes(hostID types.ID) ([]string, bool) {
+func (c *dispatchCache) peekHostRuntimes(hostID types.ID) (hostRuntimeOffer, bool) {
 	c.hostRuntimeMu.Lock()
 	defer c.hostRuntimeMu.Unlock()
 	rts, ok := c.hostRuntimeCache[hostID]
@@ -2707,18 +2714,18 @@ func (c *dispatchCache) peekHostRuntimes(hostID types.ID) ([]string, bool) {
 // timeout, mirroring resolveIdentity, so a reconnect storm sheds instead of collapsing the
 // pool; on shed / not-found / no host repo it returns ok=false and the caller falls back
 // to the account runtimes. The steady state (warm cache) never reaches here.
-func (c *dispatchCache) resolveHostRuntimes(hostID types.ID) ([]string, bool) {
+func (c *dispatchCache) resolveHostRuntimes(hostID types.ID) (hostRuntimeOffer, bool) {
 	if rts, ok := c.peekHostRuntimes(hostID); ok {
 		return rts, true
 	}
 	if c.deps.hostRepo == nil {
-		return nil, false
+		return hostRuntimeOffer{}, false
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), dispatchDBTimeout)
 	defer cancel()
 	release, ok := c.acquire(ctx)
 	if !ok {
-		return nil, false // admission saturated: fall back to account runtimes this request
+		return hostRuntimeOffer{}, false // admission saturated: fall back to account runtimes this request
 	}
 	defer release()
 	h, err := c.deps.hostRepo.GetByID(ctx, hostID)
@@ -2726,9 +2733,9 @@ func (c *dispatchCache) resolveHostRuntimes(hostID types.ID) ([]string, bool) {
 		if !isNotFound(err) {
 			c.logger.Warn("dispatch cache: host runtimes resolve failed", "host_id", hostID, "error", err)
 		}
-		return nil, false
+		return hostRuntimeOffer{}, false
 	}
-	c.putHostRuntimes(hostID, h.AvailableRuntimes)
+	c.putHostRuntimes(hostID, h.AvailableRuntimes, h.HardwareCapabilities)
 	return c.peekHostRuntimes(hostID)
 }
 
@@ -4117,6 +4124,9 @@ func programMatchesCapabilities(rr leaf.ResourceRequirements, ec *leaf.Execution
 		return false
 	}
 	if !containsString(opts.AvailableRuntimes, runtime) {
+		return false
+	}
+	if runtime == leaf.RuntimeNative && (opts.NativePlatform == "" || ec.Binaries[opts.NativePlatform] == "") {
 		return false
 	}
 	if !rr.GPURequired && !ec.GPURequired {

@@ -105,6 +105,7 @@ func projectGo(t *testing.T, c *dispatchCache, s dispatchparity.Scenario) (types
 		Visibility: vis,
 		ExecutionConfig: leaf.ExecutionConfig{
 			Runtime:     s.LeafRuntime,
+			Binaries:    map[string]string{"linux_amd64": "https://example.org/app"},
 			GPURequired: s.LeafGPURequired,
 			MaxMemoryMB: s.LeafMaxMemoryMB,
 			RscFpopsEst: s.LeafRscFpopsEst,
@@ -378,6 +379,7 @@ func projectGo(t *testing.T, c *dispatchCache, s dispatchparity.Scenario) (types
 		MaxDiskMB:               1 << 40, // disk is analogous to CPU/memory; kept generous
 		HasGPU:                  s.RequesterHasGPU,
 		AvailableRuntimes:       s.RequesterRuntimes,
+		NativePlatform:          "linux_amd64",
 		MaxInflightPerVolunteer: s.MaxInflight,
 		HRClass:                 s.RequesterHRClass,
 		HostID:                  hostPtr,
@@ -433,8 +435,9 @@ func TestDispatchPredicate_Go_InMemoryOnlyBranches(t *testing.T) {
 	newCand := func(c *dispatchCache, redundancy, dbActive int) (types.ID, candidate) {
 		leafID := types.NewID()
 		lf := &leaf.Leaf{
-			ID:                   leafID,
-			ExecutionConfig:      leaf.ExecutionConfig{Runtime: leaf.RuntimeNative},
+			ID: leafID,
+			ExecutionConfig: leaf.ExecutionConfig{Runtime: leaf.RuntimeNative,
+				Binaries: map[string]string{"linux_amd64": "https://example.org/app"}},
 			ResourceRequirements: leaf.ResourceRequirements{MinCPUCores: 1},
 		}
 		c.leafMu.Lock()
@@ -451,6 +454,7 @@ func TestDispatchPredicate_Go_InMemoryOnlyBranches(t *testing.T) {
 		MaxMemoryMB:       4096,
 		MaxDiskMB:         1 << 40,
 		AvailableRuntimes: []string{leaf.RuntimeNative},
+		NativePlatform:    "linux_amd64",
 		HRClass:           "unknown/unknown/unknown",
 	}
 

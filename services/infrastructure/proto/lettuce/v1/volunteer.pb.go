@@ -2253,8 +2253,11 @@ type LeafInfo struct {
 	// Machine requirements dispatch gates on. Absent (nil) from a pre-TB-15 head,
 	// which the client must read as "unknown", not as "no requirement".
 	ResourceRequirements *LeafResourceRequirements `protobuf:"bytes,13,opt,name=resource_requirements,json=resourceRequirements,proto3" json:"resource_requirements,omitempty"`
-	unknownFields        protoimpl.UnknownFields
-	sizeCache            protoimpl.SizeCache
+	// Some queued copies use an earlier program. The current spec alone
+	// cannot rule out a match. Request one copy and check its actual spec.
+	HasPinnedAlternatives bool `protobuf:"varint,14,opt,name=has_pinned_alternatives,json=hasPinnedAlternatives,proto3" json:"has_pinned_alternatives,omitempty"`
+	unknownFields         protoimpl.UnknownFields
+	sizeCache             protoimpl.SizeCache
 }
 
 func (x *LeafInfo) Reset() {
@@ -2376,6 +2379,13 @@ func (x *LeafInfo) GetResourceRequirements() *LeafResourceRequirements {
 		return x.ResourceRequirements
 	}
 	return nil
+}
+
+func (x *LeafInfo) GetHasPinnedAlternatives() bool {
+	if x != nil {
+		return x.HasPinnedAlternatives
+	}
+	return false
 }
 
 type AbandonWorkUnitRequest struct {
@@ -3545,7 +3555,7 @@ const file_proto_lettuce_v1_volunteer_proto_rawDesc = "" +
 	"\x14default_leaf_weights\x18\x05 \x03(\v2A.lettuce.volunteer.v1.GetHeadInfoResponse.DefaultLeafWeightsEntryR\x12defaultLeafWeights\x1aE\n" +
 	"\x17DefaultLeafWeightsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\x05R\x05value:\x028\x01\"\xad\x04\n" +
+	"\x05value\x18\x02 \x01(\x05R\x05value:\x028\x01\"\xe5\x04\n" +
 	"\bLeafInfo\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n" +
 	"\x04slug\x18\x02 \x01(\tR\x04slug\x12\x12\n" +
@@ -3560,7 +3570,8 @@ const file_proto_lettuce_v1_volunteer_proto_rawDesc = "" +
 	" \x01(\v2#.lettuce.volunteer.v1.ExecutionSpecR\rexecutionSpec\x12<\n" +
 	"\x1aestimated_duration_seconds\x18\v \x01(\x01R\x18estimatedDurationSeconds\x12!\n" +
 	"\factive_hosts\x18\f \x01(\x05R\vactiveHosts\x12c\n" +
-	"\x15resource_requirements\x18\r \x01(\v2..lettuce.volunteer.v1.LeafResourceRequirementsR\x14resourceRequirements\"\xbb\x01\n" +
+	"\x15resource_requirements\x18\r \x01(\v2..lettuce.volunteer.v1.LeafResourceRequirementsR\x14resourceRequirements\x126\n" +
+	"\x17has_pinned_alternatives\x18\x0e \x01(\bR\x15hasPinnedAlternatives\"\xbb\x01\n" +
 	"\x16AbandonWorkUnitRequest\x12 \n" +
 	"\fwork_unit_id\x18\x01 \x01(\tR\n" +
 	"workUnitId\x12!\n" +

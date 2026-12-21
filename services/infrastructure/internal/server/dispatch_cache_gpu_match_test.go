@@ -22,6 +22,7 @@ func TestLeafMatchesCapabilities_GPURequiredViaExecutionConfig(t *testing.T) {
 		MaxDiskMB:         100 * 1024,
 		HasGPU:            false,
 		AvailableRuntimes: []string{leaf.RuntimeNative},
+		NativePlatform:    "linux_amd64",
 	}
 	// A GPU volunteer (NVIDIA, plenty of VRAM).
 	gpuful := workunit.AssignmentOptions{
@@ -31,6 +32,7 @@ func TestLeafMatchesCapabilities_GPURequiredViaExecutionConfig(t *testing.T) {
 		HasGPU:            true,
 		MaxGPUVRAMMB:      24000,
 		AvailableRuntimes: []string{leaf.RuntimeNative},
+		NativePlatform:    "linux_amd64",
 		GPUVendors:        []string{leaf.GPUTypeNvidia},
 		GPUOffers:         []workunit.GPUOffer{{Runtime: "NATIVE", Vendor: "NVIDIA", AllowedVRAMMB: 24000}},
 	}
@@ -40,6 +42,7 @@ func TestLeafMatchesCapabilities_GPURequiredViaExecutionConfig(t *testing.T) {
 	gpuLeaf := &leaf.Leaf{
 		ExecutionConfig: leaf.ExecutionConfig{
 			Runtime:     leaf.RuntimeNative,
+			Binaries:    map[string]string{"linux_amd64": "https://example.org/app"},
 			GPURequired: true,
 			MaxMemoryMB: 4096,
 		},
@@ -57,6 +60,7 @@ func TestLeafMatchesCapabilities_GPURequiredViaExecutionConfig(t *testing.T) {
 	cpuLeaf := &leaf.Leaf{
 		ExecutionConfig: leaf.ExecutionConfig{
 			Runtime:     leaf.RuntimeNative,
+			Binaries:    map[string]string{"linux_amd64": "https://example.org/app"},
 			MaxMemoryMB: 4096,
 		},
 	}
@@ -94,6 +98,8 @@ func TestGPUAssignmentRequiresSingleMatchingCard(t *testing.T) {
 	check("old client has no placement guarantee", false)
 	lf.ExecutionConfig.Runtime = "NATIVE"
 	lf.ExecutionConfig.GPUType = "METAL"
+	lf.ExecutionConfig.Binaries = map[string]string{"darwin_arm64": "https://example.org/app"}
+	opts.NativePlatform = "darwin_arm64"
 	opts.AvailableRuntimes = []string{"NATIVE"}
 	cards[1].Vendor = "apple"
 	cards[1].SupportedRuntimes = []string{"NATIVE"}

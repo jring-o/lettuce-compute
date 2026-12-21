@@ -475,6 +475,9 @@ message LeafInfo {
   // Machine requirements dispatch gates on. Absent (nil) from a pre-TB-15 head,
   // which the client must read as "unknown", not as "no requirement".
   LeafResourceRequirements resource_requirements = 13;
+  // Some queued copies use an earlier program. The current spec alone
+  // cannot rule out a match. Request one copy and check its actual spec.
+  bool has_pinned_alternatives = 14;
 }
 
 // --- AbandonWorkUnit ---

@@ -64,9 +64,8 @@ func (d *Daemon) gpuFits(wu *runtime.WorkUnit, free bool) bool {
 	return true
 }
 
-// A slot counts immediately, even while StartWork is outstanding and the
-// executor has not yet reserved a device. Do not promise another slot the
-// same last card of a requested vendor. The pool arbitrates ANY requests.
+// A coarse cap for runtimes without device binding. Native and container
+// slots also reserve the actual compatible card before StartWork.
 func (d *Daemon) vendorSlotsFull(spec runtime.ExecutionSpec, sm *SlotManager) bool {
 	vendor := strings.ToUpper(spec.GPUType)
 	if vendor == "" || vendor == "ANY" {

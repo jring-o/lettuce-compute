@@ -280,11 +280,11 @@ func (n *NativeRuntime) Execute(ctx context.Context, wu *WorkUnit, prep *Prepare
 	cpu := grantFor(wu, n.cpuGrant)
 	env = append(env, cpu.Env()...)
 	if wu.ExecutionSpec.GPURequired {
-		device, err := n.gpuPool.acquire(ctx, wu.ID, RuntimeNative, wu.ExecutionSpec, "")
+		device, release, err := n.gpuPool.executionDevice(ctx, RuntimeNative, wu, prep)
 		if err != nil {
 			return nil, err
 		}
-		defer n.gpuPool.release(wu.ID)
+		defer release()
 		env = append(env, device.card.nativeEnv()...)
 	}
 	cmd.Env = env

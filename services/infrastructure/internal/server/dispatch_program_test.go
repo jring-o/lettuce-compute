@@ -18,7 +18,7 @@ type switchedProgram struct {
 
 func (s *switchedProgram) EnsureWorkUnitPin(context.Context, types.ID) (leaf.WorkUnitPin, error) {
 	s.pendingDuringPin = s.cache.pendingWriteCount() + s.cache.pendingSpotCheckCount()
-	return leaf.WorkUnitPin{Config: &leaf.ExecutionConfig{Runtime: "NATIVE", GPURequired: true, GPUType: "NVIDIA"}}, nil
+	return leaf.WorkUnitPin{Config: &leaf.ExecutionConfig{Runtime: "NATIVE", Binaries: map[string]string{"linux_amd64": "https://example.org/app"}, GPURequired: true, GPUType: "NVIDIA"}}, nil
 }
 
 func TestPinnedDeviceCheckedBeforeReservation(t *testing.T) {
@@ -62,7 +62,7 @@ func TestStagedDeviceRequirementsFollowUnit(t *testing.T) {
 		current.ExecutionConfig.GPURequired = !gpuFirst
 		c.warm(current, leaves)
 		row := refillRow(types.NewID(), id, 1, 0)
-		row.ProgramRequirements = &leaf.ExecutionConfig{Runtime: "NATIVE", GPURequired: gpuFirst, GPUType: "NVIDIA"}
+		row.ProgramRequirements = &leaf.ExecutionConfig{Runtime: "NATIVE", Binaries: map[string]string{"linux_amd64": "https://example.org/app"}, GPURequired: gpuFirst, GPUType: "NVIDIA"}
 		stageThroughRefill(t, c, repo, row)
 		opts := pinnedOpts(vol, id, nil)
 		if got := candidateRefusal(c, vol, opts, row.WorkUnit.ID); (got == rejectCapabilityMismatch.String()) != gpuFirst {

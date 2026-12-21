@@ -141,7 +141,7 @@ func insertParityTrustLeaf(t *testing.T, pool *pgxpool.Pool, creatorID types.ID)
 			is_ongoing, visibility, creator_id
 		) VALUES (
 			$1, $2, $3, $4, 'DRAFT', 'PARAMETER_SWEEP',
-			'{"runtime":"NATIVE","gpu_required":false,"gpu_type":"","max_memory_mb":4096,"max_disk_mb":10240,"max_cpu_seconds":86400,"network_access":false,"min_vram_gb":0}',
+			'{"runtime":"NATIVE","binaries":{"linux_amd64":"https://example.org/app"},"gpu_required":false,"gpu_type":"","max_memory_mb":4096,"max_disk_mb":10240,"max_cpu_seconds":86400,"network_access":false,"min_vram_gb":0}',
 			'{"redundancy_factor":2,"agreement_threshold":1.0,"comparison_mode":"EXACT","max_retries":3}',
 			'{"heartbeat_interval_seconds":300,"missed_heartbeats_threshold":3,"deadline_multiplier":3.0,"max_reassignments":3,"checkpointing_enabled":false}',
 			'{"transfer_strategy":"INLINE","aggregation_format":"JSON","max_input_size_bytes":1048576,"max_output_size_bytes":104857600}',

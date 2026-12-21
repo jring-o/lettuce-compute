@@ -28,6 +28,7 @@ type GPUReservations struct {
 type gpuDevice struct {
 	card       *GpuDetectionResult
 	renderNode string
+	grantMB    int64 // actual allowance recorded at launch, including on resume
 }
 
 // UseGPUReservations wires a daemon's reservations before publishing a runtime.
@@ -166,9 +167,48 @@ func (p *GPUReservations) canRun(kind string, spec ExecutionSpec, id string, req
 	return matched && (!requireFree || device.card != nil)
 }
 
-// acquire serializes selection with reservation. Two slots can pass admission
-// together, so wait for a matching card rather than failing the second unit.
+// ReserveGPU binds a fresh slot before it asks the head to start its
+// deadline. A resumed process or container already owns a specific card.
+// Never wait here: a busy device must not block the scheduler.
+func ReserveGPU(ctx context.Context, rt Runtime, wu *WorkUnit, prep *PrepareResult) (func(), error) {
+	if !wu.ExecutionSpec.GPURequired || prep.OrphanPID > 0 || prep.OrphanContainerID != "" {
+		return nil, nil
+	}
+	var pool *GPUReservations
+	switch r := rt.(type) {
+	case *NativeRuntime:
+		pool = r.gpuPool
+	case *ContainerRuntime:
+		pool = r.gpuPool
+	default:
+		return nil, nil
+	}
+	device, err := pool.claim(ctx, wu.ID, rt.Name(), wu.ExecutionSpec, "", false, 0)
+	if err != nil {
+		return nil, err
+	}
+	prep.gpu = device
+	return func() {
+		prep.gpu = gpuDevice{}
+		pool.release(wu.ID)
+	}, nil
+}
+
+// Standalone executions acquire their own devices. The slot owns its
+// reservation through every exit, including refusals before Execute.
+func (p *GPUReservations) executionDevice(ctx context.Context, kind string, wu *WorkUnit, prep *PrepareResult) (gpuDevice, func(), error) {
+	if prep.gpu.card != nil {
+		return prep.gpu, func() {}, ctx.Err()
+	}
+	device, err := p.acquire(ctx, wu.ID, kind, wu.ExecutionSpec, "")
+	return device, func() { p.release(wu.ID) }, err
+}
+
 func (p *GPUReservations) acquire(ctx context.Context, unit, kind string, spec ExecutionSpec, id string) (gpuDevice, error) {
+	return p.claim(ctx, unit, kind, spec, id, true, 0)
+}
+
+func (p *GPUReservations) claim(ctx context.Context, unit, kind string, spec ExecutionSpec, id string, wait bool, restoredGrant int64) (gpuDevice, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for {
@@ -183,6 +223,13 @@ func (p *GPUReservations) acquire(ctx context.Context, unit, kind string, spec E
 			if p.held == nil {
 				p.held = make(map[string]gpuDevice)
 			}
+			device.grantMB = device.card.allowedVRAMMB()
+			if restoredGrant != 0 {
+				if restoredGrant < 0 || restoredGrant < int64(spec.MinGPUVRAMMB) || restoredGrant > device.grantMB {
+					return gpuDevice{}, fmt.Errorf("incompatible native GPU allowance")
+				}
+				device.grantMB = restoredGrant
+			}
 			p.held[unit] = device
 			return device, nil
 		}
@@ -191,6 +238,9 @@ func (p *GPUReservations) acquire(ctx context.Context, unit, kind string, spec E
 		}
 		if id != "" {
 			return gpuDevice{}, fmt.Errorf("persisted GPU is already in use")
+		}
+		if !wait {
+			return gpuDevice{}, fmt.Errorf("no compatible GPU is free")
 		}
 		if p.changed == nil {
 			p.changed = make(chan struct{})

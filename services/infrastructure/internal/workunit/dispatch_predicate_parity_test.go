@@ -78,7 +78,7 @@ func cleanParityTables(t *testing.T, pool *pgxpool.Pool) {
 
 func parityExecConfig(s dispatchparity.Scenario) string {
 	return fmt.Sprintf(
-		`{"runtime":%q,"gpu_required":%t,"gpu_type":"","max_memory_mb":%d,"max_disk_mb":10240,"rsc_fpops_est":%s}`,
+		`{"runtime":%q,"binaries":{"linux_amd64":"https://example.org/app"},"gpu_required":%t,"gpu_type":"","max_memory_mb":%d,"max_disk_mb":10240,"rsc_fpops_est":%s}`,
 		s.LeafRuntime, s.LeafGPURequired, s.LeafMaxMemoryMB,
 		strconv.FormatFloat(s.LeafRscFpopsEst, 'f', -1, 64),
 	)
@@ -453,6 +453,7 @@ func parityOpts(s dispatchparity.Scenario, seed seededParity) AssignmentOptions 
 		MaxDiskMB:               1 << 40,
 		HasGPU:                  s.RequesterHasGPU,
 		AvailableRuntimes:       s.RequesterRuntimes,
+		NativePlatform:          "linux_amd64",
 		MaxInflightPerVolunteer: s.MaxInflight,
 		HRClass:                 s.RequesterHRClass,
 		HostID:                  seed.hostID,

@@ -48,6 +48,7 @@ func standingOpts(vol, leafID types.ID) AssignmentOptions {
 		MaxMemoryMB:       16384,
 		MaxDiskMB:         1 << 40,
 		AvailableRuntimes: []string{"NATIVE"},
+		NativePlatform:    "linux_amd64",
 	}
 }
 

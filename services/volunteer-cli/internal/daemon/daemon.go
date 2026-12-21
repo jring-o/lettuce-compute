@@ -1789,6 +1789,7 @@ func leafRequiresGPU(leaf CachedLeafInfo) bool {
 // A GPU may still be advertised for other runtimes even when this host
 // cannot pass it through to a container. Avoid fetching those units.
 func (d *Daemon) leafNeedsAbsentGPU(leaf CachedLeafInfo) bool {
+	leaf = leaf.fetchShape()
 	if !leafRequiresGPU(leaf) {
 		return false
 	}
@@ -2980,6 +2981,9 @@ func (d *Daemon) leafFitGate(leaf CachedLeafInfo) (bool, string) {
 // and every unit against its leaf's own target where fewer of the leaf's
 // units run at once than there are slots (leafSlotsFor).
 func (d *Daemon) bufferAccepts(wu *runtime.WorkUnit) (bool, string) {
+	if wu.ExecutionSpec.GPURequired && !d.gpuFits(wu, false) {
+		return false, "no compatible GPU for this program"
+	}
 	// A unit whose declaration the budget cannot cover is returned before
 	// any Prepare cost (TB-79): the head sent it against an advertisement
 	// this poll has already replaced, and it can only ever run here clamped
@@ -5147,7 +5151,27 @@ func (d *Daemon) enabledLeafs(serverName string) []CachedLeafInfo {
 		}
 		result = append(result, info)
 	}
+	for i := range result {
+		result[i] = result[i].fetchShape()
+	}
 	return result
+}
+
+// fetchShape keeps requirements common to every copy. During publication
+// transitions the head knows which pinned programs are still assignable.
+// Treat their execution settings like those of an explicitly attached
+// unlisted leaf, then check the returned unit before preparing it.
+func (leaf CachedLeafInfo) fetchShape() CachedLeafInfo {
+	if leaf.HasPinnedAlternatives {
+		leaf.ExecutionSpec = nil
+		leaf.EstimatedDurationSeconds = 0
+		if leaf.ResourceRequirements != nil && leaf.ResourceRequirements.GPUType != "" {
+			rr := *leaf.ResourceRequirements
+			rr.GPUType = "" // from the current execution config
+			leaf.ResourceRequirements = &rr
+		}
+	}
+	return leaf
 }
 
 // serverBlockedLeafIDs returns the leaf IDs that a server's leaf_preferences

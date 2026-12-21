@@ -630,14 +630,21 @@ func (s *volunteerService) GetHeadInfo(ctx context.Context, _ *lettucev1.GetHead
 			COALESCE(a.cnt, 0),
 			COALESCE(hh.cnt, 0),
 			COALESCE(av.execution_config, l.execution_config),
-			l.resource_requirements
+			l.resource_requirements,
+			COALESCE(q.other_programs, false)
 		FROM leafs l
 		LEFT JOIN leaf_artifact_versions av ON av.id = l.current_artifact_version_id
 		LEFT JOIN (
-			SELECT leaf_id, COUNT(*) AS cnt
-			FROM work_units
-			WHERE state IN ('QUEUED', 'CREATED')
-			GROUP BY leaf_id
+			SELECT wu.leaf_id, COUNT(*) AS cnt,
+				BOOL_OR((wu.pinned_artifact_version_id IS NOT NULL
+				         AND wu.pinned_artifact_version_id IS DISTINCT FROM parent.current_artifact_version_id)
+				     OR (wu.pinned_execution_config IS NOT NULL
+				         AND (parent.current_artifact_version_id IS NOT NULL
+				              OR wu.pinned_execution_config IS DISTINCT FROM parent.execution_config))) AS other_programs
+			FROM work_units wu
+			JOIN leafs parent ON parent.id = wu.leaf_id
+			WHERE wu.state IN ('QUEUED', 'CREATED')
+			GROUP BY wu.leaf_id
 		) q ON q.leaf_id = l.id
 		LEFT JOIN (%s) a ON a.leaf_id = l.id
 		LEFT JOIN (%s) hh ON hh.leaf_id = l.id
@@ -657,7 +664,7 @@ func (s *volunteerService) GetHeadInfo(ctx context.Context, _ *lettucev1.GetHead
 		var resourceReqs leaf.ResourceRequirements
 		if err := rows.Scan(&li.Id, &li.Slug, &li.Name, &li.Description, &researchArea,
 			&li.TaskPattern, &li.State, &li.QueuedWorkUnits, &li.ActiveVolunteers, &li.ActiveHosts,
-			&execConfig, &resourceReqs); err != nil {
+			&execConfig, &resourceReqs, &li.HasPinnedAlternatives); err != nil {
 			s.logger.Error("scan leaf", "method", "GetHeadInfo", "error", err)
 			return nil, status.Errorf(codes.Internal, "internal error")
 		}
@@ -1047,10 +1054,10 @@ func (s *volunteerService) resolveRegisteredHost(ctx context.Context, volunteerI
 			// Best-effort refresh: ownership already verified, so still echo the id.
 			s.logger.Warn("failed to refresh host row",
 				"volunteer_id", volunteerID, "host_id", id, "error", err)
-			s.warmHostCaches(id, volunteerID, req.AvailableRuntimes)
+			s.warmHostCaches(id, volunteerID, req.AvailableRuntimes, hw)
 			return id.String()
 		}
-		s.warmHostCaches(id, volunteerID, req.AvailableRuntimes)
+		s.warmHostCaches(id, volunteerID, req.AvailableRuntimes, hw)
 		return id.String()
 	}
 
@@ -1079,18 +1086,25 @@ func (s *volunteerService) resolveRegisteredHost(ctx context.Context, volunteerI
 		}
 		return ""
 	}
-	s.warmHostCaches(h.ID, volunteerID, req.AvailableRuntimes)
+	s.warmHostCaches(h.ID, volunteerID, req.AvailableRuntimes, hw)
 	return h.ID.String()
+}
+
+func nativePlatform(hw volunteer.HardwareCapabilities) string {
+	if hw.OS == "" || hw.CPUArch == "" {
+		return ""
+	}
+	return hw.OS + "_" + hw.CPUArch
 }
 
 // warmHostCaches warms the dispatch cache's per-host snapshots (advertised runtimes for
 // the flapping-row fix; ownership for BG-25 work-path validation) at registration, the
 // natural write point.
-func (s *volunteerService) warmHostCaches(hostID, owner types.ID, runtimes []string) {
+func (s *volunteerService) warmHostCaches(hostID, owner types.ID, runtimes []string, hw volunteer.HardwareCapabilities) {
 	if s.dispatchCache == nil {
 		return
 	}
-	s.dispatchCache.putHostRuntimes(hostID, runtimes)
+	s.dispatchCache.putHostRuntimes(hostID, runtimes, hw)
 	s.dispatchCache.putHostOwner(hostID, owner)
 }
 
@@ -1215,9 +1229,14 @@ func (s *volunteerService) RequestWorkUnit(ctx context.Context, req *lettucev1.R
 	// authoritative hosts row once under the admission semaphore and warms the cache, so
 	// the fix survives a restart without relying on re-registration. Only if that also
 	// fails (shed / unknown host) does it fall back to the account's stored runtimes.
+	platform := nativePlatform(identHW)
+	if req.GetHostId() != "" {
+		platform = "" // A different host may have registered last.
+	}
 	if hostID != nil && s.dispatchCache != nil {
-		if rts, ok := s.dispatchCache.resolveHostRuntimes(*hostID); ok {
-			identRuntime = rts
+		if offer, ok := s.dispatchCache.resolveHostRuntimes(*hostID); ok {
+			identRuntime = offer.runtimes
+			platform = offer.platform
 		}
 	}
 
@@ -1225,6 +1244,7 @@ func (s *volunteerService) RequestWorkUnit(ctx context.Context, req *lettucev1.R
 	hw := identHW
 	if req.CurrentAvailable != nil {
 		hw = volunteer.HardwareCapabilitiesFromProto(req.CurrentAvailable)
+		platform = nativePlatform(hw)
 	}
 
 	// Parse leaf preferences (empty = any matching leaf).
@@ -1240,6 +1260,7 @@ func (s *volunteerService) RequestWorkUnit(ctx context.Context, req *lettucev1.R
 	maxGPUVRAM, gpuVendors, gpuOffers := dispatchGPUs(hw.GPUs)
 
 	opts := workunit.AssignmentOptions{
+		NativePlatform:          platform,
 		VolunteerID:             volunteerID,
 		LeafIDs:                 leafIDs,
 		BlockedLeafIDs:          blockedIDs,

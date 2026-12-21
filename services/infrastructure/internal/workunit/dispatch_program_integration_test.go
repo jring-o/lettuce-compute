@@ -26,11 +26,11 @@ func TestAssignableUsesPinnedDevice(t *testing.T) {
 			defer cleanup()
 			ctx := t.Context()
 			owner := createTestUser(t, pool, "program-owner")
-			id := createActiveTestLeaf(t, pool, &owner, "", `{"runtime":"NATIVE","gpu_required":true,"gpu_type":"NVIDIA","max_memory_mb":1024}`, `{"redundancy_factor":2,"agreement_threshold":1.0,"comparison_mode":"EXACT","max_retries":3}`)
+			id := createActiveTestLeaf(t, pool, &owner, "", `{"runtime":"NATIVE","binaries":{"linux_amd64":"https://example.org/app"},"gpu_required":true,"gpu_type":"NVIDIA","max_memory_mb":1024}`, `{"redundancy_factor":2,"agreement_threshold":1.0,"comparison_mode":"EXACT","max_retries":3}`)
 			versions := leaf.NewPgxRepository(pool)
 			publish := func(label string, gpu bool) {
 				t.Helper()
-				exec := leaf.ExecutionConfig{Runtime: "NATIVE", MaxMemoryMB: 1024, GPURequired: gpu}
+				exec := leaf.ExecutionConfig{Runtime: "NATIVE", Binaries: map[string]string{"linux_amd64": "https://example.org/app"}, MaxMemoryMB: 1024, GPURequired: gpu}
 				if gpu {
 					exec.GPUType = "NVIDIA"
 				}

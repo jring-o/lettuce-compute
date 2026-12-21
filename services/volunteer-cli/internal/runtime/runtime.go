@@ -101,10 +101,11 @@ type ExecutionSpec struct {
 
 // PrepareResult contains paths and metadata from the prepare phase.
 type PrepareResult struct {
-	BinaryPath    string // path to downloaded/cached binary
-	InputPath     string // path to input data file (if written to disk)
-	WorkDir       string // temp working directory for execution
-	VizBundlePath string // path to extracted viz bundle ({workDir}/.lettuce-viz), or "" if none
+	gpu           gpuDevice // reserved by the slot until execution finishes
+	BinaryPath    string    // path to downloaded/cached binary
+	InputPath     string    // path to input data file (if written to disk)
+	WorkDir       string    // temp working directory for execution
+	VizBundlePath string    // path to extracted viz bundle ({workDir}/.lettuce-viz), or "" if none
 
 	// PIDCallback is called by the native runtime after the process starts,
 	// passing the child PID. Set by the slot before calling Execute().

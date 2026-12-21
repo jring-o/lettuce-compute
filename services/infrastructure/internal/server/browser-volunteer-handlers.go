@@ -687,7 +687,7 @@ func handleBrowserRequestWork(deps *browserVolunteerDeps) http.HandlerFunc {
 			ExecutionSpec: browserExecutionSpec{
 				BinaryChecksums: effEC.BinaryChecksums,
 				Binaries:        effEC.Binaries,
-				GPURequired:     effEC.GPURequired,
+				GPURequired:     effEC.GPURequired || lf.ResourceRequirements.GPURequired,
 				GPUType:         effEC.GPUType,
 				MaxMemoryMB:     effEC.MaxMemoryMB,
 				MaxDiskMB:       effEC.MaxDiskMB,

@@ -172,6 +172,7 @@ func TestDispatchUsesPublishedProgram(t *testing.T) {
 	c.deps.artifactVersionRepo = versions
 	c.fetchAndStage(ctx, 1, nil, nil)
 	opts := capableOpts(v.ID, 0)
+	opts.NativePlatform = "linux_amd64"
 	got, e := r.FindNextAssignable(ctx, opts)
 	if e != nil || got == nil || got.ID != unit {
 		t.Fatalf("published program not eligible: %v", e)

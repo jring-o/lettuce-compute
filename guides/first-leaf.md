@@ -106,11 +106,17 @@ Upgrade clients before scheduling GPU work. An older client that omits
 per-card runtime support remains eligible for CPU work.
 
 Native tasks require a trusted head and a checksum for each executable.
+The head matches each volunteer's operating system and architecture to
+a binary key such as `linux_amd64`. When earlier versions still have
+queued copies, the client requests one matching assignment at a time
+and checks the returned program against local settings.
 They can use a CUDA device identified by UUID on Linux or Windows, or
 a single Apple Metal device on Apple silicon. Container support depends on
 the host and engine. Native and container tasks reserve from the same
-pool. The client selects an eligible device and tells the program its
-allowance. A trusted native program must respect those instructions.
+pool. The client reserves an eligible device before starting the deadline
+and tells the program its allowance. A suspended process keeps its
+original allowance on resume. A trusted native program must respect
+those instructions.
 A GPU task can run without shared files. A CPU task can request them.
 
 ## Reporting progress (recommended)

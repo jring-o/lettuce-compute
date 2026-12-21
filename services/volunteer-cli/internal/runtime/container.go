@@ -663,8 +663,8 @@ func isDiskExhaustionError(err error) bool {
 
 // Execute runs the work unit in a Docker container and returns results.
 func (c *ContainerRuntime) Execute(ctx context.Context, wu *WorkUnit, prep *PrepareResult) (*ExecutionResult, error) {
-	// StartWork has already started the clock. Recovery downloads and GPU
-	// acquisition must share the same deadline as the container itself.
+	// The slot reserved its GPU before StartWork. Recovery downloads
+	// share the same deadline as the container itself.
 	if wu.DeadlineSeconds > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, time.Duration(wu.DeadlineSeconds)*time.Second)
@@ -742,12 +742,13 @@ func (c *ContainerRuntime) Execute(ctx context.Context, wu *WorkUnit, prep *Prep
 	var device gpuDevice
 	if wu.ExecutionSpec.GPURequired {
 		var err error
-		device, err = c.gpuPool.acquire(ctx, wu.ID, RuntimeContainer, wu.ExecutionSpec, "")
+		var release func()
+		device, release, err = c.gpuPool.executionDevice(ctx, RuntimeContainer, wu, prep)
 		if err != nil {
 			c.logger.Warn("cannot assign container GPU", "work_unit_id", wu.ID, "error", err)
 			return nil, err
 		}
-		defer c.gpuPool.release(wu.ID)
+		defer release()
 		selectedGPU := device.card
 
 		// Give the workload the same per-device budget used for placement.

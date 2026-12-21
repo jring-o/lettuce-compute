@@ -19,6 +19,7 @@ type GPUOffer struct {
 
 // AssignmentOptions configures the work unit assignment query.
 type AssignmentOptions struct {
+	NativePlatform          string // GOOS_GOARCH key required for a native executable
 	VolunteerID             types.ID
 	LeafIDs                 []types.ID // empty = any matching leaf
 	BlockedLeafIDs          []types.ID

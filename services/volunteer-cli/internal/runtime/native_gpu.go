@@ -45,11 +45,11 @@ func (n *NativeRuntime) CanRunGPU(spec ExecutionSpec, requireFree bool) bool {
 
 // GPUGrant is persisted alongside the PID, never sent to the head.
 func (n *NativeRuntime) GPUGrant(unit string) (string, int64) {
-	card := n.gpuPool.assigned(unit).card
-	if card == nil {
+	d := n.gpuPool.assigned(unit)
+	if d.card == nil {
 		return "", 0
 	}
-	return card.DeviceID, card.allowedVRAMMB()
+	return d.card.DeviceID, d.grantMB
 }
 
 // RestoreGPU runs before a suspended native process can be woken. Its
@@ -58,15 +58,11 @@ func (n *NativeRuntime) RestoreGPU(ctx context.Context, unit string, spec Execut
 	if id == "" {
 		return fmt.Errorf("missing device identity for native GPU resume")
 	}
-	d, err := n.gpuPool.acquire(ctx, unit, RuntimeNative, spec, id)
-	if err != nil {
-		return err
+	if grant <= 0 {
+		return fmt.Errorf("unverified native GPU allowance")
 	}
-	if grant <= 0 || grant < int64(spec.MinGPUVRAMMB) || d.card.allowedVRAMMB() < grant {
-		n.gpuPool.release(unit)
-		return fmt.Errorf("unverified or incompatible native GPU allowance")
-	}
-	return nil
+	_, err := n.gpuPool.claim(ctx, unit, RuntimeNative, spec, id, false, grant)
+	return err
 }
 
 func (n *NativeRuntime) ReleaseGPU(unit string) { n.gpuPool.release(unit) }

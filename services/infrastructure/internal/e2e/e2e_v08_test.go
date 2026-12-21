@@ -197,8 +197,8 @@ func TestV08_Scenario2_MonteCarloStatistics(t *testing.T) {
 	resp.Body.Close()
 
 	execCfg := leaf.ExecutionConfig{
-		Runtime: "NATIVE", Binaries: map[string]string{"linux-amd64": "https://example.com/bin/linux-amd64"},
-		BinaryChecksums: map[string]string{"linux-amd64": "0000000000000000000000000000000000000000000000000000000000000000"},
+		Runtime: "NATIVE", Binaries: map[string]string{"linux_amd64": "https://example.com/bin/linux-amd64"},
+		BinaryChecksums: map[string]string{"linux_amd64": "0000000000000000000000000000000000000000000000000000000000000000"},
 		MaxMemoryMB: 4096, MaxDiskMB: 10240, MaxCPUSeconds: 3600,
 	}
 	valCfg := leaf.ValidationConfig{
@@ -379,8 +379,8 @@ func TestV08_Scenario3_CustomBulkUpload(t *testing.T) {
 	resp.Body.Close()
 
 	execCfg := leaf.ExecutionConfig{
-		Runtime: "NATIVE", Binaries: map[string]string{"linux-amd64": "https://example.com/bin/linux-amd64"},
-		BinaryChecksums: map[string]string{"linux-amd64": "0000000000000000000000000000000000000000000000000000000000000000"},
+		Runtime: "NATIVE", Binaries: map[string]string{"linux_amd64": "https://example.com/bin/linux-amd64"},
+		BinaryChecksums: map[string]string{"linux_amd64": "0000000000000000000000000000000000000000000000000000000000000000"},
 		MaxMemoryMB: 4096, MaxDiskMB: 10240, MaxCPUSeconds: 3600,
 	}
 	valCfg := leaf.ValidationConfig{
@@ -658,8 +658,8 @@ func TestV08_Scenario5_LazyGeneration(t *testing.T) {
 	resp.Body.Close()
 
 	execCfg := leaf.ExecutionConfig{
-		Runtime: "NATIVE", Binaries: map[string]string{"linux-amd64": "https://example.com/bin/linux-amd64"},
-		BinaryChecksums: map[string]string{"linux-amd64": "0000000000000000000000000000000000000000000000000000000000000000"},
+		Runtime: "NATIVE", Binaries: map[string]string{"linux_amd64": "https://example.com/bin/linux-amd64"},
+		BinaryChecksums: map[string]string{"linux_amd64": "0000000000000000000000000000000000000000000000000000000000000000"},
 		MaxMemoryMB: 4096, MaxDiskMB: 10240, MaxCPUSeconds: 3600,
 	}
 	valCfg := leaf.ValidationConfig{
@@ -908,8 +908,8 @@ func TestV08_Scenario6_AllPatternsRegression(t *testing.T) {
 
 			byRecord := "by_record"
 			execCfg := leaf.ExecutionConfig{
-				Runtime: "NATIVE", Binaries: map[string]string{"linux-amd64": "https://example.com/bin/linux-amd64"},
-				BinaryChecksums: map[string]string{"linux-amd64": "0000000000000000000000000000000000000000000000000000000000000000"},
+				Runtime: "NATIVE", Binaries: map[string]string{"linux_amd64": "https://example.com/bin/linux-amd64"},
+				BinaryChecksums: map[string]string{"linux_amd64": "0000000000000000000000000000000000000000000000000000000000000000"},
 				MaxMemoryMB: 4096, MaxDiskMB: 10240, MaxCPUSeconds: 3600,
 			}
 			valCfg := leaf.ValidationConfig{

@@ -149,14 +149,7 @@ func DetectHardwareWithGPUs(cfg *config.Config) (*lettucev1.HardwareCapabilities
 	if curDetected == nil {
 		curDetected = []*gpudetect.GpuDetectionResult{}
 	}
-	// Apple Silicon uses unified memory (gpu_darwin.go reports VRAMMB == 0).
-	// Backfill physical unified memory so min_gpu_vram_mb and max_gpu_vram_pct
-	// work for macOS Metal leaves without changing parseSystemProfilerGPUs.
-	for _, g := range curDetected {
-		if g != nil && strings.EqualFold(g.Vendor, "apple") && g.VRAMMB <= 0 && curMemMB > 0 {
-			g.VRAMMB = curMemMB
-		}
-	}
+	NormalizeGPUMemory(curDetected, curMemMB)
 	gpus := ApplyGPUConfig(cfg, curDetected)
 	if gpus == nil {
 		gpus = []*lettucev1.GpuInfo{}
@@ -320,4 +313,16 @@ func ConfiguredGPUs(cfg *config.Config, detected []*gpudetect.GpuDetectionResult
 		gpus = append(gpus, g)
 	}
 	return gpus
+}
+
+// NormalizeGPUMemory fills missing Apple unified memory before applying a volunteer's GPU share.
+func NormalizeGPUMemory(detected []*gpudetect.GpuDetectionResult, memoryMB int32) {
+	// Apple Silicon uses unified memory (gpu_darwin.go reports VRAMMB == 0).
+	// Backfill physical unified memory so min_gpu_vram_mb and max_gpu_vram_pct
+	// work for macOS Metal leaves without changing parseSystemProfilerGPUs.
+	for _, g := range detected {
+		if g != nil && strings.EqualFold(g.Vendor, "apple") && g.VRAMMB <= 0 && memoryMB > 0 {
+			g.VRAMMB = memoryMB
+		}
+	}
 }

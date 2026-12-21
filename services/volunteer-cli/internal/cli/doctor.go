@@ -167,7 +167,7 @@ func runDoctor(cmd *cobra.Command, args []string) error {
 		// Without an advertised inventory, apply the same filters and
 		// device binding checks that the daemon uses at registration.
 		probes.Register(runtime.NewNativeRuntime(cfg.DataDir, logger))
-		caps.gpuCards = daemon.ConfigureGPUs(probes, cfg, detectGPUsFunc())
+		caps.gpuCards = doctorGPUCards(probes, cfg, detectGPUsFunc(), client.TotalMemoryMB())
 	}
 	checkLeafOverrides(rep, cfg.Servers, liveHeads)
 	checkRunPreview(rep, cfg.DataDir)
@@ -211,6 +211,11 @@ func checkBandwidth(rep *doctorReport, mbps int) {
 		return
 	}
 	rep.add(docInfo, "bandwidth", fmt.Sprintf("%d Mbps (resource_limits.max_bandwidth_mbps) — Lettuce's downloads together stay under it, and so do its uploads; container image pulls (the container engine makes them), `lettuce-volunteer update` and the desktop app's own updates are not limited", mbps), "")
+}
+
+func doctorGPUCards(probes *daemon.RuntimeRegistry, cfg *config.Config, detected []*runtime.GpuDetectionResult, totalMB int64) []*lettucev1.GpuInfo {
+	client.NormalizeGPUMemory(detected, int32(totalMB))
+	return daemon.ConfigureGPUs(probes, cfg, detected)
 }
 
 // doctorThermalCapability detects what the thermal monitor would read on this

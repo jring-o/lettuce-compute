@@ -168,6 +168,10 @@ func NewSlotManager(maxSlots int, logger *slog.Logger) *SlotManager {
 // The slot goroutine handles: checkpoint restore, run-start (StartWork), execution,
 // cleanup.
 func (sm *SlotManager) StartSlot(ctx context.Context, slotID int, item *PreFetchItem, d *Daemon) error {
+	releaseGPU, err := runtime.ReserveGPU(ctx, item.Runtime, item.WU, item.Prep)
+	if err != nil {
+		return err
+	}
 	slot := sm.slots[slotID]
 	slot.mu.Lock()
 	slot.active = true
@@ -199,12 +203,12 @@ func (sm *SlotManager) StartSlot(ctx context.Context, slotID int, item *PreFetch
 	slot.pausedAt = time.Time{}
 	slot.mu.Unlock()
 
-	go sm.runSlot(ctx, slot, item, d)
+	go sm.runSlot(ctx, slot, item, d, releaseGPU)
 	return nil
 }
 
 // runSlot is the slot goroutine lifecycle.
-func (sm *SlotManager) runSlot(ctx context.Context, slot *ExecutionSlot, item *PreFetchItem, d *Daemon) {
+func (sm *SlotManager) runSlot(ctx context.Context, slot *ExecutionSlot, item *PreFetchItem, d *Daemon, releaseGPU func()) {
 	wu := item.WU
 	prep := item.Prep
 	rt := item.Runtime
@@ -338,6 +342,10 @@ func (sm *SlotManager) runSlot(ctx context.Context, slot *ExecutionSlot, item *P
 		// Return slot to available pool.
 		sm.available <- slot.ID
 	}()
+
+	if releaseGPU != nil {
+		defer releaseGPU()
+	}
 
 	// Restore checkpoint if applicable. The task counts as resumed only when a
 	// checkpoint was actually restored.
