@@ -186,8 +186,10 @@ curl -s -X POST $HEAD/api/v1/leafs/$LEAF_ID/versions \
 ```
 
 At **first dispatch** the head saves either the current version ID or, for
-an unversioned leaf, a copy of its execution configuration. Every copy of
-the unit runs that same program. A publication or rollback affects units
+an unversioned leaf, a copy of its execution configuration. The head sends
+the same saved configuration to every volunteer assigned that unit.
+Use immutable artifacts so the configuration always resolves to the same
+bytes. A publication or rollback affects units
 the head has yet to assign. A unit that started before the first
 publication stays unversioned. Browser and CLI results can count toward
 the same quorum only when their versions match.
