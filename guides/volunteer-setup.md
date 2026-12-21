@@ -364,9 +364,9 @@ work files.
   Stop the volunteer before attempting manual recovery of a task whose
   container has already disappeared. Make a backup copy of
   `active-tasks.json` in the data directory. Look for the affected
-  container task with a `retire_gpu` entry. Check every engine this
-  volunteer used for its `work_unit_id`, including paused containers.
-  For example, replace `ID` in
+  container task with a `retire_gpu` entry. Search every engine this
+  volunteer used for containers bearing the task's `work_unit_id`,
+  including paused containers. For example, replace `ID` in
   `docker ps -a --filter label=lettuce.work-unit-id=ID` or
   `podman ps -a --filter label=lettuce.work-unit-id=ID`.
   Leave the record in place if any engine is unavailable or still lists
