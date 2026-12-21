@@ -54,8 +54,9 @@ const (
 // fallbackKey is one machine's request scope, the unit the fallback throttle and its standing
 // answer are kept for.
 type fallbackKey struct {
-	host  types.ID
-	scope string
+	host                    types.ID
+	scope                   string
+	supportsSharedArtifacts bool
 }
 
 // fallbackRun is the latest fallback for a fallbackKey: when it ran and whether it found work.
@@ -106,7 +107,9 @@ func fallbackScopeKey(opts workunit.AssignmentOptions) string {
 // is the hand-out's per-reason refusal tally, opts the request with the effective in-flight cap
 // the hand-out applied, and noWork the reason the pool's answer produced. Caller holds mu.
 func (c *dispatchCache) planFallbackLocked(hostKey types.ID, opts workunit.AssignmentOptions, n int, rejects *[numRejectReasons]int, noWork noWorkReply) fallbackPlan {
-	if rejects[rejectAlreadyContributed]+rejects[rejectSelfHeld]+rejects[rejectBenched]+rejects[rejectCorrelationGroup] == 0 {
+	// The pool may be full of programs needing shared files while ordinary
+	// work is queued behind them, even for a single requested leaf.
+	if rejects[rejectAlreadyContributed]+rejects[rejectSelfHeld]+rejects[rejectBenched]+rejects[rejectCorrelationGroup]+rejects[rejectSharedArtifacts] == 0 {
 		return fallbackPlan{state: fallbackNotApplicable}
 	}
 	if noWork.reason == lettucev1.NoWorkReason_NO_WORK_REASON_ACCOUNT_BENCHED || c.deps.wuRepo == nil {
@@ -122,7 +125,7 @@ func (c *dispatchCache) planFallbackLocked(hostKey types.ID, opts workunit.Assig
 			limit = room
 		}
 	}
-	key := fallbackKey{host: hostKey, scope: fallbackScopeKey(opts)}
+	key := fallbackKey{host: hostKey, scope: fallbackScopeKey(opts), supportsSharedArtifacts: opts.SupportsSharedArtifacts}
 	if last, ok := c.fallbackRuns[key]; ok {
 		age := c.now().Sub(last.at)
 		if !last.found && age < fallbackEmptyTTL {
@@ -188,7 +191,7 @@ func (c *dispatchCache) handOutFromDB(parent context.Context, volunteerID, hostK
 	// program before the fallback commits a copy, then reuse it in the reply.
 	var programs map[types.ID]*leaf.ExecutionConfig
 	var pending map[types.ID]*leaf.WorkUnitPin
-	if len(units) > 0 && c.deps.artifactVersionRepo != nil {
+	if len(units) > 0 {
 		programs = make(map[types.ID]*leaf.ExecutionConfig, len(units))
 		pending = make(map[types.ID]*leaf.WorkUnitPin)
 		ids := make([]types.ID, len(units))
@@ -202,7 +205,11 @@ func (c *dispatchCache) handOutFromDB(parent context.Context, volunteerID, hostK
 			if err != nil || lf == nil {
 				return nil, false
 			}
-			exec, pin := c.previewProgram(ctx, u.ID, previews[u.ID])
+			exec := &lf.ExecutionConfig
+			var pin *leaf.WorkUnitPin
+			if c.deps.artifactVersionRepo != nil || lf.CurrentArtifactVersionID != nil {
+				exec, pin = c.previewProgram(ctx, u.ID, previews[u.ID])
+			}
 			if exec == nil {
 				return nil, false
 			}

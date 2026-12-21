@@ -1291,14 +1291,15 @@ func (f *Fetcher) ask(ctx context.Context, head *ServerConnection, leaf CachedLe
 	f.logger.Debug("fetcher: requesting work unit", "server", head.Name, "leaf_id", leaf.ID, "leaf_slug", leaf.Slug, "max_assignments", maxAssignments, "share", share, "held", len(heldIDs))
 	f.selector.NoteAsked(head.Name, leafKey(leaf))
 	resp, err := head.Client.RequestWorkUnit(ctx, &lettucev1.RequestWorkUnitRequest{
-		VolunteerId:      head.VolunteerID,
-		PublicKey:        f.pubKey,
-		HostId:           head.HostID,
-		LeafIds:          leafIDs,
-		BlockedLeafIds:   blockedIDs,
-		MaxAssignments:   maxAssignments,
-		CurrentAvailable: f.currentHardware(),
-		HeldWorkUnitIds:  heldIDs,
+		VolunteerId:             head.VolunteerID,
+		PublicKey:               f.pubKey,
+		HostId:                  head.HostID,
+		LeafIds:                 leafIDs,
+		BlockedLeafIds:          blockedIDs,
+		MaxAssignments:          maxAssignments,
+		CurrentAvailable:        f.currentHardware(),
+		HeldWorkUnitIds:         heldIDs,
+		SupportsSharedArtifacts: true,
 	})
 	if err != nil {
 		st, ok := status.FromError(err)

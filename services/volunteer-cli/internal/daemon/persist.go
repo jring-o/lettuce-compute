@@ -42,6 +42,12 @@ type PersistedTask struct {
 	// allowance. Both must still fit before it can be woken.
 	GPUDeviceID string `json:"gpu_device_id,omitempty"`
 	GPUGrantMB  int64  `json:"gpu_grant_mb,omitempty"`
+	// A worker awaiting confirmed retirement must never be resumed, even
+	// after re-saving its spec writes zero values for previously absent
+	// fields. Keep the original timestamp for the PID ownership check.
+	GPUEngine        *runtime.ContainerEngineID `json:"gpu_engine,omitempty"`
+	RetireGPU        *gpuRetirement            `json:"retire_gpu,omitempty"`
+	missingGPUFields bool
 	// ContainerID is the engine id of a container unit's container, recorded so
 	// the next launch can unpause and adopt it (a container has no PID to
 	// resume by). Empty for native units and before the container exists. A
@@ -60,6 +66,30 @@ type PersistedTask struct {
 	// buffer item is treated exactly like a freshly fetched one.
 	ReservedUntilUnix int64     `json:"reserved_until_unix,omitempty"`
 	FetchedAt         time.Time `json:"fetched_at,omitempty"`
+}
+
+func (pt *PersistedTask) UnmarshalJSON(data []byte) error {
+	type task PersistedTask
+	if err := json.Unmarshal(data, (*task)(pt)); err != nil {
+		return err
+	}
+	s := pt.ExecutionSpec
+	if !s.GPURequired && s.GPUType == "" && s.MinGPUVRAMMB == 0 && s.GPUComputeCapability == "" && pt.GPUDeviceID == "" && pt.GPUGrantMB == 0 && pt.GPUEngine == nil {
+		return nil
+	}
+	// A zero memory floor and an empty capability are both legitimate.
+	// The current leaf catalog may describe a different program version.
+	var saved struct {
+		Spec struct {
+			MinGPUVRAMMB         *int32
+			GPUComputeCapability *string
+		} `json:"execution_spec"`
+	}
+	if err := json.Unmarshal(data, &saved); err != nil {
+		return err
+	}
+	pt.missingGPUFields = saved.Spec.MinGPUVRAMMB == nil || saved.Spec.GPUComputeCapability == nil
+	return nil
 }
 
 // PersistedState is the top-level structure saved to disk.

@@ -247,7 +247,26 @@ func (sm *SlotManager) runSlot(ctx context.Context, slot *ExecutionSlot, item *P
 		// restarted unit's work dir neither preserved nor handed back.
 		shutting := sm.shuttingDown.Load()
 
-		if shutting && execErr != nil && !errors.Is(execErr, errStartWorkDropped) {
+		// Both a refused adoption and failed cleanup after Execute can
+		// leave a live GPU worker. Keep its ownership across shutdown.
+		var pending bool
+		if cr, ok := rt.(*runtime.ContainerRuntime); ok && wu.ExecutionSpec.GPURequired && d != nil {
+			if id, held := d.gpuReservations.PendingGPUCleanup(wu.ID); held {
+				pending = true
+				restart = false
+				owner := cr.EngineID()
+				d.keepGPUWorker(PersistedTask{
+					WorkUnitID: wu.ID, LeafID: wu.LeafID, RuntimeName: runtime.RuntimeContainer,
+					ServerGRPCAddress: conn.Config.GRPCAddress, VolunteerID: conn.VolunteerID,
+					ExecutionSpec: wu.ExecutionSpec, WorkDir: prep.WorkDir, ContainerID: prep.OrphanContainerID,
+					GPUDeviceID: id, GPUEngine: &owner,
+					RetireGPU: &gpuRetirement{SavedAt: time.Now(), Dropped: !errors.Is(execErr, context.Canceled)},
+				})
+			}
+		}
+		if pending {
+			sm.logger.Warn("keeping work directory until GPU worker stops", "work_unit_id", wu.ID)
+		} else if shutting && execErr != nil && !errors.Is(execErr, errStartWorkDropped) {
 			var ckptSeq int32
 			slot.mu.Lock()
 			if slot.checkpoint != nil {
@@ -969,6 +988,10 @@ func (sm *SlotManager) GetActivePersistableTasks() []PersistedTask {
 			if slot.checkpoint != nil {
 				pt.CheckpointSequence = slot.checkpoint.Sequence()
 				pt.CheckpointIntervalSecs = int32(slot.wu.CheckpointIntervalSeconds)
+			}
+			if cr, ok := slot.rt.(*runtime.ContainerRuntime); ok && slot.wu.ExecutionSpec.GPURequired {
+				owner := cr.EngineID()
+				pt.GPUEngine = &owner
 			}
 			if slot.processHandle != nil {
 				pt.PID = slot.processHandle.PID()

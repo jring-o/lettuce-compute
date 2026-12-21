@@ -119,9 +119,10 @@ type releaseCall struct {
 // fakeAuditsRepo implements audit.AuditsRepository. Claim() returns claimResults in
 // order (a nil element models "nothing claimable"); the completion calls are recorded.
 type fakeAuditsRepo struct {
-	claimResults []*audit.Audit
-	claimIdx     int
-	claimErr     error
+	supportsSharedArtifacts bool
+	claimResults            []*audit.Audit
+	claimIdx                int
+	claimErr                error
 
 	rows map[types.ID]*audit.Audit
 
@@ -134,7 +135,8 @@ type fakeAuditsRepo struct {
 }
 
 func (f *fakeAuditsRepo) Enqueue(context.Context, *audit.Audit) error { return nil }
-func (f *fakeAuditsRepo) Claim(_ context.Context, _ types.ID, _ string) (*audit.Audit, error) {
+func (f *fakeAuditsRepo) Claim(_ context.Context, _ types.ID, _ string, supportsSharedArtifacts bool) (*audit.Audit, error) {
+	f.supportsSharedArtifacts = supportsSharedArtifacts
 	if f.claimErr != nil {
 		return nil, f.claimErr
 	}
@@ -370,16 +372,19 @@ func TestAuditClaimJob_HappyPath_SnapshotAndClearedCheckpoints(t *testing.T) {
 		ID:                auditID,
 		WorkUnitID:        wuID,
 		LeafID:            leafID,
-		ExecutionSnapshot: leaf.ExecutionConfig{Runtime: "SNAPSHOT_RUNTIME"},
+		ExecutionSnapshot: leaf.ExecutionConfig{Runtime: "SNAPSHOT_RUNTIME", SharedArtifacts: []leaf.SharedArtifact{{Name: "mesh"}}},
 		LeaseExpiresAt:    &lease,
 		Status:            audit.StatusClaimed,
 	}}
 
-	resp, err := h.svc.ClaimJob(h.authedCtx(), &lettucev1.ClaimAuditJobRequest{})
+	resp, err := h.svc.ClaimJob(h.authedCtx(), &lettucev1.ClaimAuditJobRequest{SupportsSharedArtifacts: true})
 	if err != nil {
 		t.Fatalf("ClaimJob: %v", err)
 	}
 	job := resp.GetJob()
+	if !h.audits.supportsSharedArtifacts || len(job.GetAssignment().GetExecutionSpec().GetSharedArtifacts()) != 1 {
+		t.Fatal("claim lost the runner's file support or the snapshot's files")
+	}
 	if job == nil {
 		t.Fatal("expected a job, got empty response")
 	}

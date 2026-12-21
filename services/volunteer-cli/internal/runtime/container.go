@@ -870,7 +870,7 @@ func (c *ContainerRuntime) Execute(ctx context.Context, wu *WorkUnit, prep *Prep
 	}
 
 	// Best-effort removal when done.
-	defer c.removeContainer(containerID)
+	defer c.removeContainer(wu, containerID)
 
 	// Start container.
 	if err := c.dockerClient.ContainerStart(ctx, containerID); err != nil {
@@ -891,9 +891,12 @@ func (c *ContainerRuntime) Execute(ctx context.Context, wu *WorkUnit, prep *Prep
 // unit gets when its supervision ends (deferred by Execute and adoptContainer).
 // Skipped only by a quit that suspended the unit, which exits the process
 // without running defers on purpose so the paused container survives.
-func (c *ContainerRuntime) removeContainer(containerID string) {
+func (c *ContainerRuntime) removeContainer(wu *WorkUnit, containerID string) {
 	if rmErr := c.dockerClient.ContainerRemove(context.Background(), containerID); rmErr != nil {
 		c.logger.Warn("failed to remove container", "container", containerID, "error", rmErr)
+		if wu.ExecutionSpec.GPURequired && !c.confirmStopped(context.Background(), containerID, rmErr) {
+			c.deferGPUCleanup(wu.ID)
+		}
 	}
 }
 
@@ -917,7 +920,7 @@ func (c *ContainerRuntime) adoptContainer(ctx context.Context, wu *WorkUnit, pre
 	if device.card != nil {
 		defer c.gpuPool.release(wu.ID)
 	}
-	defer c.removeContainer(containerID)
+	defer c.removeContainer(wu, containerID)
 	if wu.ExecutionSpec.GPURequired && device.card == nil {
 		return nil, fmt.Errorf("could not recover the container's GPU reservation")
 	}

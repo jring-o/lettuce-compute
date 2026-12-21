@@ -204,6 +204,11 @@ reserves up to 64 GiB for that file. Use a different name for each file,
 including when compared without regard to case. Use per-unit input for
 data that varies from task to task.
 
+The head sends work that requires shared files only to clients that
+report support for them in the work request. Each unit uses the file
+list for its pinned program version. Audit runners must
+also report support to claim a replay that requires shared files.
+
 Omit `shared_artifacts` from a leaf update to keep the current list.
 Send an empty array to remove all shared files from the configuration.
 A new list replaces the entire old list, so include the name, URL, and

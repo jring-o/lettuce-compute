@@ -1260,6 +1260,7 @@ func (s *volunteerService) RequestWorkUnit(ctx context.Context, req *lettucev1.R
 	maxGPUVRAM, gpuVendors, gpuOffers := dispatchGPUs(hw.GPUs)
 
 	opts := workunit.AssignmentOptions{
+		SupportsSharedArtifacts: req.GetSupportsSharedArtifacts(),
 		NativePlatform:          platform,
 		VolunteerID:             volunteerID,
 		LeafIDs:                 leafIDs,
@@ -1382,8 +1383,38 @@ func (s *volunteerService) requestWorkUnitFromCache(ctx context.Context, volunte
 			resp.Assignments = append(resp.Assignments, buildWorkUnitAssignment(r.unit, r.leaf, r.execConfig))
 		}
 	}
+	if len(results) == 0 && reply.missingSharedArtifacts && reply.reason == lettucev1.NoWorkReason_NO_WORK_REASON_UNSPECIFIED {
+		opts.MaxInflightPerVolunteer = reply.inflightCap
+		if err := s.sharedFileUpdateHint(ctx, opts); err != nil {
+			return nil, err
+		}
+	}
 	reply.apply(resp)
 	return resp, nil
+}
+
+// An older build recognizes "outdated" as an update hint. Its fetcher
+// stops trying this head for the round, so check for ordinary work first.
+// If admission or the check fails, keep the normal empty response.
+func (s *volunteerService) sharedFileUpdateHint(ctx context.Context, opts workunit.AssignmentOptions) error {
+	if opts.SupportsSharedArtifacts || s.pool == nil {
+		return nil
+	}
+	if s.dispatchCache != nil {
+		release, ok := s.dispatchCache.tryAcquireMaintenance()
+		if !ok {
+			return nil
+		}
+		defer release()
+	}
+	ctx, cancel := context.WithTimeout(ctx, dispatchDBTimeout)
+	defer cancel()
+	repo := workunit.NewPgxWorkUnitRepository(s.pool).WithTrustDispatch(trustDispatchFromPolicy(s.trustPolicy))
+	if needed, err := repo.NeedsSharedArtifactUpdate(ctx, opts); err == nil && needed {
+		return status.Error(codes.FailedPrecondition,
+			"this volunteer build is outdated for work requiring shared files. Run 'lettuce-volunteer update' to receive these jobs")
+	}
+	return nil
 }
 
 // requestWorkUnitFromDB is the Layer-1 per-request reservation path, retained for
@@ -1503,6 +1534,9 @@ func (s *volunteerService) requestWorkUnitFromDB(ctx context.Context, volunteerI
 
 	// No work right now: OK response carrying only the server-directed delay.
 	if len(reserved) == 0 {
+		if err := s.sharedFileUpdateHint(ctx, opts); err != nil {
+			return nil, err
+		}
 		return &lettucev1.RequestWorkUnitResponse{
 			Assignments:       nil,
 			RetryAfterSeconds: retryAfter,

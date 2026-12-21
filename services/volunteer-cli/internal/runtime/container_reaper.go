@@ -2,7 +2,9 @@ package runtime
 
 import (
 	"context"
+	"errors"
 	"strconv"
+	"time"
 )
 
 // WorkUnitIDLabel is the container label the volunteer stamps on every work-unit
@@ -20,6 +22,18 @@ const WorkUnitIDLabel = "lettuce.work-unit-id"
 // volunteer's own — those are exactly the leftovers a first launch after the
 // upgrade must clean up (TB-74).
 const DataDirLabel = "lettuce.data-dir"
+
+// ContainerEngineID stays local. Even the same socket can be served by
+// Docker on one launch and Podman on the next.
+type ContainerEngineID struct {
+	Backend ContainerBackend `json:"backend"`
+	Socket  string           `json:"socket"`
+	Engine  string           `json:"engine"`
+}
+
+func (c *ContainerRuntime) EngineID() ContainerEngineID {
+	return ContainerEngineID{Backend: c.backend, Socket: c.engineSocket, Engine: c.engine}
+}
 
 // ownsContainer reports whether a labelled work-unit container is this
 // volunteer's to manage: it names this data dir, or predates the label.
@@ -96,6 +110,22 @@ func (c *ContainerRuntime) workUnitContainers(ctx context.Context, workUnitID st
 	return out, nil
 }
 
+// OwnsSavedContainer identifies the original engine for an older snapshot
+// that did not record a socket. Before a container ID was recorded,
+// require both the unit and data directory labels.
+func (c *ContainerRuntime) OwnsSavedContainer(ctx context.Context, unit, id string) bool {
+	containers, err := c.workUnitContainers(ctx, unit)
+	if err != nil {
+		return false
+	}
+	for _, ct := range containers {
+		if (id != "" && ct.ID == id) || (id == "" && ct.Labels[DataDirLabel] == c.dataDir) {
+			return true
+		}
+	}
+	return false
+}
+
 // RemoveWorkUnitContainers force-removes every container this volunteer holds
 // for the work unit except keep (empty keeps none) and reports how many it
 // removed. Execute calls it before creating a unit's container — a twin left by
@@ -105,17 +135,29 @@ func (c *ContainerRuntime) workUnitContainers(ctx context.Context, workUnitID st
 // container's siblings (TB-74). The engine's remove is forced: a paused
 // container cannot be removed otherwise. Best-effort; failures are logged.
 func (c *ContainerRuntime) RemoveWorkUnitContainers(ctx context.Context, workUnitID, keep string) int {
+	removed, _ := c.retireContainers(ctx, workUnitID, keep)
+	return removed
+}
+
+// A count alone cannot distinguish "none exist" from "none could be
+// removed". Only a successful all-state listing and a terminal state or
+// successful removal for each owned container prove that the unit stopped.
+func (c *ContainerRuntime) retireContainers(ctx context.Context, workUnitID, keep string) (int, bool) {
 	containers, err := c.workUnitContainers(ctx, workUnitID)
 	if err != nil {
 		c.logger.Debug("RemoveWorkUnitContainers: list failed, skipping", "work_unit_id", workUnitID, "error", err)
-		return 0
+		return 0, false
 	}
 	removed := 0
+	stopped := true
 	for _, ct := range containers {
 		if ct.ID == keep {
 			continue
 		}
 		if err := c.dockerClient.ContainerRemove(ctx, ct.ID); err != nil {
+			if ct.State != "exited" && ct.State != "dead" && !c.confirmStopped(ctx, ct.ID, err) {
+				stopped = false
+			}
 			c.logger.Warn("failed to remove leftover container of this unit",
 				"work_unit_id", workUnitID, "container", shortImageID(ct.ID), "state", ct.State, "error", err)
 			continue
@@ -124,7 +166,21 @@ func (c *ContainerRuntime) RemoveWorkUnitContainers(ctx context.Context, workUni
 		c.logger.Info("removed leftover container of this unit",
 			"work_unit_id", workUnitID, "container", shortImageID(ct.ID), "state", ct.State)
 	}
-	return removed
+	return removed, stopped
+}
+
+func (c *ContainerRuntime) confirmStopped(ctx context.Context, id string, removeErr error) bool {
+	if IsContainerNotFound(removeErr) {
+		return true
+	}
+	inspector, ok := c.dockerClient.(interface {
+		ContainerStopped(context.Context, string) (bool, error)
+	})
+	if !ok {
+		return false
+	}
+	stopped, err := inspector.ContainerStopped(ctx, id)
+	return IsContainerNotFound(err) || (err == nil && stopped)
 }
 
 // ResumeWorkUnitContainer reports whether the container a previous session
@@ -156,7 +212,20 @@ func (c *ContainerRuntime) ResumeContainer(ctx context.Context, wu *WorkUnit, co
 // whose previous container could not be stopped. A bind mount can still
 // refer to a replaced inode even after the cache path has been repaired.
 // Recreate such containers from checkpoint before taking a new GPU grant.
-func (c *ContainerRuntime) RestoreContainer(ctx context.Context, wu *WorkUnit, containerID string) (bool, error) {
+func (c *ContainerRuntime) RestoreContainer(ctx context.Context, wu *WorkUnit, containerID string) (adopted bool, err error) {
+	defer func() {
+		if err != nil && wu.ExecutionSpec.GPURequired {
+			c.deferGPUCleanup(wu.ID)
+		}
+	}()
+	if wu.ExecutionSpec.GPURequired && containerID == "" {
+		// A worker can start after the slot snapshot. Without its exact
+		// ID, retire any owned workers before requesting a new start.
+		if _, stopped := c.retireContainers(ctx, wu.ID, ""); !stopped {
+			return false, errors.New("cannot confirm previous GPU container stopped")
+		}
+		return false, nil
+	}
 	if len(wu.ExecutionSpec.SharedArtifacts) == 0 {
 		return c.resumeContainer(ctx, wu.ID, containerID, wu.ExecutionSpec)
 	}
@@ -235,6 +304,9 @@ func (c *ContainerRuntime) resumeContainer(ctx context.Context, workUnitID, cont
 				"work_unit_id", workUnitID, "container", shortImageID(containerID))
 			return true, nil
 		default:
+			if spec.GPURequired && ct.State != "exited" && ct.State != "dead" {
+				return false, c.dockerClient.ContainerRemove(ctx, ct.ID)
+			}
 			c.logger.Info("persisted container is not resumable; re-executing the unit",
 				"work_unit_id", workUnitID, "container", shortImageID(containerID), "state", ct.State)
 			return false, nil
@@ -247,7 +319,68 @@ func (c *ContainerRuntime) resumeContainer(ctx context.Context, workUnitID, cont
 
 // DiscardResumedUnit undoes a successful resume if admission failed before
 // supervision started. Never free the card before removing its container.
-func (c *ContainerRuntime) DiscardResumedUnit(ctx context.Context, unit string) {
-	c.RemoveWorkUnitContainers(ctx, unit, "")
-	c.gpuPool.release(unit)
+func (c *ContainerRuntime) DiscardResumedUnit(ctx context.Context, unit string) bool {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	p := c.gpuPool
+	p.retireMu.Lock()
+	defer p.retireMu.Unlock()
+	return c.discard(ctx, unit)
+}
+
+func (c *ContainerRuntime) discard(ctx context.Context, unit string) bool {
+	p := c.gpuPool
+	p.mu.Lock()
+	owner, pending := p.retiring[unit]
+	p.mu.Unlock()
+	if pending && owner != c.EngineID() {
+		return false
+	}
+	_, stopped := c.retireContainers(ctx, unit, "")
+	if !stopped {
+		if p.assigned(unit).card != nil {
+			c.deferGPUCleanup(unit)
+		}
+		return false
+	}
+	p.mu.Lock()
+	delete(p.retiring, unit)
+	p.mu.Unlock()
+	p.release(unit)
+	return true
+}
+
+func (c *ContainerRuntime) deferGPUCleanup(unit string) {
+	p := c.gpuPool
+	p.HoldForRecovery(unit, "")
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.retiring == nil {
+		p.retiring = make(map[string]ContainerEngineID)
+	}
+	p.retiring[unit] = c.EngineID()
+}
+
+// ReconcileGPUCleanup retries failed removals, including after the daemon
+// reconnected to the engine. Never hold the device lock across engine calls.
+func (c *ContainerRuntime) ReconcileGPUCleanup(ctx context.Context, handled map[string]bool) {
+	p := c.gpuPool
+	if !p.retireMu.TryLock() {
+		return
+	}
+	defer p.retireMu.Unlock()
+	p.mu.Lock()
+	var units []string
+	for unit, owner := range p.retiring {
+		if owner == c.EngineID() && !handled[unit] {
+			units = append(units, unit)
+		}
+	}
+	p.mu.Unlock()
+	for _, unit := range units {
+		if ctx.Err() != nil {
+			return
+		}
+		c.discard(ctx, unit)
+	}
 }

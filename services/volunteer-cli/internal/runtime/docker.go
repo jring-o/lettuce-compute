@@ -692,6 +692,18 @@ func (d *dockerClientWrapper) ContainerPause(ctx context.Context, containerID st
 	return d.cli.ContainerPause(ctx, containerID)
 }
 
+// A force-remove can fail after the worker has already exited. Ask the
+// original engine for the exact container's current state before reusing
+// its GPU. A paused or restarting worker can still own the device.
+func (d *dockerClientWrapper) ContainerStopped(ctx context.Context, id string) (bool, error) {
+	info, err := d.cli.ContainerInspect(ctx, id)
+	if err != nil {
+		return false, err
+	}
+	s := info.State
+	return s != nil && !s.Running && !s.Paused && !s.Restarting && (s.Status == "exited" || s.Status == "dead"), nil
+}
+
 func (d *dockerClientWrapper) ContainerUnpause(ctx context.Context, containerID string) error {
 	return d.cli.ContainerUnpause(ctx, containerID)
 }

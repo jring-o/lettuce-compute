@@ -345,6 +345,35 @@ work files.
   intended card's `device_id`. Save one entry per card. If a disabled card
   has an NVIDIA UUID and the probe cannot read UUIDs, Lettuce skips
   unidentified NVIDIA cards until it can tell them apart.
+- **Saved GPU tasks after an upgrade.** Older clients sometimes saved a
+  task without its original memory or compute capability requirements.
+  Lettuce returns those tasks to the head for reassignment. Before
+  returning a task, Lettuce checks whether a process or container could
+  still be using the GPU. It keeps that GPU reserved until it can confirm
+  the process or container has stopped. If the saved task does not
+  identify the card, all new GPU tasks wait for that check.
+  For container tasks, Lettuce needs the original Docker or Podman
+  engine to check whether the container stopped. If that engine is
+  offline, start it so Lettuce can retry cleanup automatically.
+
+  Some older records omit the name of the original engine. Lettuce then
+  looks for a container with labels matching the task and your data
+  directory. An empty list on a different engine cannot establish that
+  the worker stopped.
+
+  Stop the volunteer before attempting manual recovery of a task whose
+  container has already disappeared. Make a backup copy of
+  `active-tasks.json` in the data directory. Look for the affected
+  container task with a `retire_gpu` entry. Search every engine this
+  volunteer used for containers bearing the task's `work_unit_id`,
+  including paused containers. For example, replace `ID` in
+  `docker ps -a --filter label=lettuce.work-unit-id=ID` or
+  `podman ps -a --filter label=lettuce.work-unit-id=ID`.
+  Leave the record in place if any engine is unavailable or still lists
+  the container. Only after confirming the worker is gone everywhere,
+  remove just that task from the file's `tasks` array. Check that the
+  file still contains all other tasks in valid JSON before restarting
+  the volunteer. The head can reclaim the missing task on the next poll.
 - **Moving the data dir changes your identity** unless you copy
   `identity.key`/`.pub` across — a new keypair is a new volunteer.
 
@@ -1175,6 +1204,12 @@ own weight.
 > you're eligible for.
 
 ## Updating
+
+Older clients can still receive jobs without shared files. If the head
+reports that your build is outdated for work requiring shared files,
+update the client on each machine. Desktop users can update the app
+to get the bundled client. For the standalone CLI, run the command
+below and restart the daemon.
 
 ```bash
 ./lettuce-volunteer update     # downloads + verifies the latest release, then restart the daemon

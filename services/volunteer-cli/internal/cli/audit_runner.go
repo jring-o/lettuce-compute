@@ -312,7 +312,9 @@ func (r *auditRunner) run(ctx context.Context) (int, error) {
 			return processed, err
 		}
 
-		resp, err := r.client.ClaimAuditJob(ctx, &lettucev1.ClaimAuditJobRequest{Hardware: r.hardware})
+		resp, err := r.client.ClaimAuditJob(ctx, &lettucev1.ClaimAuditJobRequest{
+			Hardware: r.hardware, SupportsSharedArtifacts: true,
+		})
 		if err != nil {
 			// Not an active registered runner — retrying won't help; surface it.
 			if status.Code(err) == codes.PermissionDenied {

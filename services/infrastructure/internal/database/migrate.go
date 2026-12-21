@@ -8,6 +8,7 @@ import (
 	"strconv"
 
 	"github.com/golang-migrate/migrate/v4"
+	migratedb "github.com/golang-migrate/migrate/v4/database"
 	_ "github.com/golang-migrate/migrate/v4/database/postgres"
 	"github.com/golang-migrate/migrate/v4/source/iofs"
 	"github.com/lettuce-compute/infrastructure/migrations"
@@ -50,18 +51,41 @@ func migrationSessionURL(databaseURL string) (string, error) {
 	return u.String(), nil
 }
 
-// dirtySchemaError renders the actionable operator message for a schema left
-// dirty by a previously failed migration. Under compose's restart policy the
-// head crash-loops on this error, so the log line the loop repeats must carry
-// the recovery procedure, not just the state.
+// A previous process may have been migrating in either direction. Both
+// directions write the target version before executing the SQL.
 func dirtySchemaError(version int) error {
-	return fmt.Errorf(`migrations: the database schema is marked DIRTY at version %d — a previous attempt to apply migration %05d failed partway and the head refuses to run on an indeterminate schema. Boot will keep failing (and the container restart-looping) until an operator repairs it:
- 1. Inspect the failed migration (services/infrastructure/migrations/%05d_*.up.sql) and the schema to determine which of its statements applied.
- 2. Manually complete the migration's remaining statements, or undo the applied ones.
- 3. Clear the dirty flag: UPDATE schema_migrations SET version = %d, dirty = false;  -- if you completed it by hand; use version = %d if you undid it
- 4. Restart the head; boot re-applies anything still pending.
-Full runbook: guides/migrations.md ("Recovering from a dirty schema")`,
-		version, version, version, version, version-1)
+	return fmt.Errorf(`migrations: database DIRTY at target version %d. The previous migration's direction is unknown.
+Stop all writers. Check the original command and first error for the source version and failed step.
+Verify the schema and data before changing any migration records. See guides/migrations.md ("Recovering from a dirty schema").`, version)
+}
+
+// Track this boot's upgrades under golang-migrate's advisory lock. A timeout
+// can break the connection before we can query the version again.
+type upgradeDriver struct {
+	migratedb.Driver
+	source, target int
+}
+
+func (d *upgradeDriver) Version() (int, bool, error) {
+	version, dirty, err := d.Driver.Version()
+	if err == nil && !dirty {
+		d.source, d.target = version, version
+	}
+	return version, dirty, err
+}
+
+func (d *upgradeDriver) SetVersion(version int, dirty bool) error {
+	if dirty {
+		d.target = version
+		slog.Info("starting database upgrade", "source", d.source, "target", d.target)
+	}
+	if err := d.Driver.SetVersion(version, dirty); err != nil {
+		return err
+	}
+	if !dirty {
+		d.source = version
+	}
+	return nil
 }
 
 // RunMigrations applies all pending migrations to the database.
@@ -79,8 +103,14 @@ func RunMigrations(databaseURL string) error {
 		return err
 	}
 
-	m, err := migrate.NewWithSourceInstance("iofs", source, sessionURL)
+	db, err := migratedb.Open(sessionURL)
 	if err != nil {
+		return fmt.Errorf("opening migration database: %w", err)
+	}
+	driver := &upgradeDriver{Driver: db}
+	m, err := migrate.NewWithInstance("iofs", source, "postgres", driver)
+	if err != nil {
+		db.Close()
 		return fmt.Errorf("creating migrator: %w", err)
 	}
 	defer m.Close()
@@ -94,12 +124,12 @@ func RunMigrations(databaseURL string) error {
 		if errors.As(err, &dirty) {
 			return dirtySchemaError(dirty.Version)
 		}
-		version, dirtyFlag, _ := m.Version()
-		slog.Error("migration failed", "version", version, "dirty", dirtyFlag, "error", err)
+		if driver.source != driver.target {
+			return fmt.Errorf("upgrade from version %d to target version %d failed: %w", driver.source, driver.target, err)
+		}
 		return fmt.Errorf("applying migrations: %w", err)
 	}
 
-	version, _, _ := m.Version()
-	slog.Info("migrations applied successfully", "version", version)
+	slog.Info("migrations applied successfully", "version", driver.source)
 	return nil
 }

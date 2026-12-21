@@ -13,11 +13,42 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	lettucev1 "github.com/lettuce-compute/infrastructure/proto/lettuce/v1"
 )
 
 func sha256HexBytes(b []byte) string {
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
+}
+
+func TestSharedArtifactAssignmentVerifiesEveryFile(t *testing.T) {
+	payload := map[string]string{"mesh": "points", "index": "offsets"}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(payload[strings.TrimPrefix(r.URL.Path, "/")]))
+	}))
+	defer srv.Close()
+	spec := &lettucev1.ExecutionSpec{}
+	for _, name := range []string{"mesh", "index"} {
+		spec.SharedArtifacts = append(spec.SharedArtifacts, &lettucev1.SharedArtifact{
+			Name: name, Url: srv.URL + "/" + name, Sha256: sha256HexBytes([]byte(payload[name])), SizeBytes: int64(len(payload[name])),
+		})
+	}
+	files := WorkUnitFromProto(&lettucev1.WorkUnitAssignment{ExecutionSpec: spec}).ExecutionSpec.SharedArtifacts
+	paths, err := EnsureSharedArtifacts(t.Context(), t.TempDir(), srv.Client(), files, newTestLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range payload {
+		got, err := os.ReadFile(paths[name])
+		if err != nil || string(got) != want {
+			t.Fatalf("file %q: got %q, %v, want %q", name, got, err, want)
+		}
+	}
+	files[1].SHA256 = strings.Repeat("a", 64)
+	if _, err := EnsureSharedArtifacts(t.Context(), t.TempDir(), srv.Client(), files, newTestLogger()); err == nil || !strings.Contains(strings.ToLower(err.Error()), "sha256 mismatch") {
+		t.Errorf("bad digest on the second file: %v, want verification failure", err)
+	}
 }
 
 func TestEnsureSharedArtifacts_CachesAcrossWorkUnitsAndVerifiesSHA256(t *testing.T) {

@@ -578,6 +578,12 @@ unversioned leaves finish before changing those leaves or publishing
 their first versions. Update all head replicas together. See the
 [migration 33 notes](migrations.md#preserving-unversioned-work).
 
+**Plan the return to the previous release before upgrading.** The
+`v0.14.1` head cannot start on a database at schema 38.
+Rehearse [restoring the previous release](migrations.md#returning-to-the-previous-release)
+with its database and checkpoint files before running `up -d`.
+Preserve any writes since the upgrade in a separate backup before restoring.
+
 **First upgrade from container-local checkpoints.** Before replacing *any*
 infrastructure container, follow [Move existing checkpoints](#move-existing-checkpoints)
 below. The old containers hold the only copies of those files. Even one
@@ -595,6 +601,10 @@ Migrations run automatically on startup (booting several replicas at once is
 safe — the migration runner takes an internal advisory lock, so exactly one
 replica applies them and the others wait; see
 [guides/migrations.md](migrations.md)).
+
+The migration runner marks the target schema version as dirty before each
+upgrade or downgrade. If the head finds that flag at startup, check the
+original failure using the [recovery guide](migrations.md#recovering-from-a-dirty-schema).
 
 **The first update that moves the head's log to the journal** (the
 `x-head-logging` anchor in `compose.production.yaml`) recreates the head one
@@ -1190,9 +1200,10 @@ is lost.
 
 For the first upgrade, pull the code and build the new images but wait to run
 `up`. Use the same Compose project name and host as the old deployment. In a
-maintenance window, stop all infrastructure replicas together and keep their
-containers. These examples use Bash and Docker Compose from the repository
-root. Keep the backup outside the repository on a protected filesystem.
+maintenance window, stop every writer, including the dashboard and all
+infrastructure replicas. Keep the stopped containers until you verify the backup.
+These examples use Bash and Docker Compose from the repository root.
+Keep the backup outside the repository on a protected filesystem.
 
 ```bash
 set -euo pipefail
@@ -1200,7 +1211,9 @@ umask 077
 dc() { docker compose -f compose.production.yaml "$@"; }
 backup=$(mktemp -d "$HOME/lettuce-backup.XXXXXXXX")
 echo "$backup"
-dc stop infrastructure
+dc stop dashboard infrastructure
+dc exec -T postgres psql -X -v ON_ERROR_STOP=1 -U lettuce -d lettuce -Atc \
+  'SELECT version, dirty FROM schema_migrations' > "$backup/schema-version"
 dc exec -T postgres pg_dump -U lettuce lettuce > "$backup/backup.sql"
 dc exec -T postgres psql -X -v ON_ERROR_STOP=1 -U lettuce -d lettuce -Atc \
   "SELECT checksum_sha256 || '  ' || storage_key FROM file_uploads WHERE file_type = 'CHECKPOINT'" \
@@ -1208,9 +1221,12 @@ dc exec -T postgres psql -X -v ON_ERROR_STOP=1 -U lettuce -d lettuce -Atc \
 dc ps -aq infrastructure
 ```
 
-If `checksums` is empty, there is no published checkpoint to move. Continue
-with the update. Otherwise, repeat this copy for **each** stopped replica
-using its ID from the last command. A replica that never saved a checkpoint
+Check `schema-version` against the expected clean version before upgrading.
+An empty `checksums` means there is no published checkpoint to move.
+Keep the empty checksum list with the database dump. With no checkpoints
+to move, skip the file transfer and checkpoint restore.
+Otherwise, repeat this copy for **each** stopped replica using its ID
+from the last command. A replica that never saved a checkpoint
 may have no such directory. Keep each copy separate.
 
 ```bash
@@ -1372,12 +1388,16 @@ Keep the archive, checksum list, and dump together off the host.
 ```bash
 dc run --rm --no-deps -T --entrypoint sh infrastructure -ec \
   'cd /app/data/checkpoints && tar -cf - .' > "$backup/checkpoints.tar"
-dc start infrastructure
 ```
+
+After a routine backup, resume the stopped services with
+`dc start infrastructure dashboard`. For an upgrade or recovery, keep
+writers stopped until you have verified the matching database and files.
 
 #### Restore checkpoint files
 
-Keep all infrastructure replicas stopped. For disaster recovery, restore
+Keep the dashboard and all infrastructure replicas stopped during restoration.
+For disaster recovery, restore
 the matching database dump first. For the first upgrade, leave the existing
 database in place. Use the `dc` function above and set `backup` to the
 directory containing the archive and checksum list. The new image prepares
