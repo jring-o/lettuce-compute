@@ -327,7 +327,6 @@ export function LeafCard({
         <div className="pl-7">
           <LeafCPUControl
             leaf={leaf}
-            cpuLimit={machine?.host_max_cpu_cores ?? 0}
             onCoresChange={onCoresChange}
             onMaxRunningChange={onMaxRunningChange}
           />
@@ -352,7 +351,10 @@ export function leafCPUCaption(cpu: NonNullable<LeafInfo["cpu"]>): string {
     cpu.task_cores_max > cpu.task_cores_min
       ? `Each task is given ${coreRangeText(cpu.task_cores_min, cpu.task_cores_max)}, as many as are free when it starts`
       : `Each task is given ${coreRangeText(cpu.task_cores_min, cpu.task_cores_max)}`;
-  return `${given}; up to ${cpu.runs_at_once} run at once here, and Lettuce buffers no more of this leaf than that many can finish. Applies to tasks started afterwards — restart a running task from Overview to apply it now.`;
+  const capNote = cpu.max_running_override > cpu.runs_at_once
+    ? ` You set a cap of ${cpu.max_running_override}, but the ${cpu.runs_at_once_limit || "machine limit"} allows only ${cpu.runs_at_once} at once.`
+    : "";
+  return `${given}; up to ${cpu.runs_at_once} run at once here, and Lettuce buffers no more of this leaf than that many can finish.${capNote} Core changes apply to new tasks. A new task limit takes effect as running tasks finish.`;
 }
 
 /**
@@ -362,12 +364,10 @@ export function leafCPUCaption(cpu: NonNullable<LeafInfo["cpu"]>): string {
  */
 function LeafCPUControl({
   leaf,
-  cpuLimit,
   onCoresChange,
   onMaxRunningChange,
 }: {
   leaf: LeafInfo;
-  cpuLimit: number;
   onCoresChange: (cores: number | null) => Promise<void>;
   onMaxRunningChange: (count: number | null) => Promise<void>;
 }) {
@@ -379,8 +379,7 @@ function LeafCPUControl({
   const coreChoices: number[] = [];
   for (let n = declaredMin; n <= declaredMax; n++) coreChoices.push(n);
   if (cpu.cores_override > 0 && !coreChoices.includes(cpu.cores_override)) coreChoices.push(cpu.cores_override);
-  const perTask = Math.max(1, cpu.task_cores_min);
-  const runLimit = Math.max(1, cpuLimit > 0 ? Math.floor(cpuLimit / perTask) : cpu.runs_at_once, cpu.max_running_override);
+  const runLimit = cpu.uncapped_runs_at_once ?? cpu.runs_at_once;
   const runChoices: number[] = [];
   for (let n = 1; n <= runLimit; n++) runChoices.push(n);
 
@@ -428,6 +427,11 @@ function LeafCPUControl({
             onChange={(e) => save(() => onMaxRunningChange(e.target.value ? Number(e.target.value) : null))}
           >
             <option value="">No limit</option>
+            {cpu.max_running_override > runLimit && (
+              <option value={String(cpu.max_running_override)} disabled>
+                {cpu.max_running_override} saved (above limit)
+              </option>
+            )}
             {runChoices.map((n) => (
               <option key={n} value={String(n)}>
                 {n} at once

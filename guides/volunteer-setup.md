@@ -721,12 +721,20 @@ You can set two things for any leaf, on top of the machine-wide limit:
 ./lettuce-volunteer leafs max-running grep none   # no cap of its own
 ```
 
-In the desktop app the same two controls, **Cores per task** and **Run at most**,
-sit under the leaf on the Projects page. Add `--server <name>` to scope a command
-to one head. With the daemon running, a change is applied at once, without a
-restart; otherwise it is saved for the next start. `lettuce-volunteer leafs list`
-shows each leaf's **CORES** and **AT ONCE** (marked `*` where they are your
-setting), and `doctor` lists your settings and what they come to.
+With the daemon running, these commands check the slug against its catalog and
+apply the change to every head that lists that leaf. Use `--server <name>` to
+choose one head. Give each head a distinct local name so the daemon can
+identify it when saving a change. You can also clear an old entry for a leaf
+it no longer lists. Offline, the client cannot check the slug. It saves the
+setting for the next start on every configured head unless you specify one.
+`lettuce-volunteer leafs list` shows the saved weights, cores, and caps offline.
+
+In the desktop app, **Cores per task** and **Run at most** sit under the leaf
+on the Projects page. The running daemon tells the app how many tasks fit
+within your machine's limits, including the container VM's CPU and memory
+budgets. If a saved cap exceeds that number, the app, `leafs list`, and
+`doctor` explain what limits it. In the live list, `*` marks a **CORES** or
+**AT ONCE** figure that matches your setting.
 
 Two things make this safe to use:
 
@@ -740,8 +748,9 @@ Two things make this safe to use:
   not plan for is how a client ends up requesting far more work than it can
   finish before the deadlines.
 
-Like the machine-wide limit, a change applies to tasks started afterwards; restart
-a running task to apply it now.
+Running tasks keep the cores they started with. Restart a task to apply a
+new core count immediately. A lower task cap takes effect as running tasks
+finish, without restarting any of them.
 
 ### CPU time — run part of the time
 

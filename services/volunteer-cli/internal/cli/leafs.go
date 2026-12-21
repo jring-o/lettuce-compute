@@ -2,10 +2,14 @@ package cli
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"net"
 	"net/http"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"text/tabwriter"
@@ -136,11 +140,12 @@ type leafsAPIDeadline struct {
 // leaf (0 = not set), the range each task is given cores from, and how many
 // of its tasks run at once.
 type leafsAPICPU struct {
-	CoresOverride      int `json:"cores_override"`
-	MaxRunningOverride int `json:"max_running_override"`
-	TaskCoresMin       int `json:"task_cores_min"`
-	TaskCoresMax       int `json:"task_cores_max"`
-	RunsAtOnce         int `json:"runs_at_once"`
+	CoresOverride      int    `json:"cores_override"`
+	MaxRunningOverride int    `json:"max_running_override"`
+	TaskCoresMin       int    `json:"task_cores_min"`
+	TaskCoresMax       int    `json:"task_cores_max"`
+	RunsAtOnce         int    `json:"runs_at_once"`
+	RunsAtOnceLimit    string `json:"runs_at_once_limit"`
 }
 
 // leafsAPIDiskGate mirrors management.LeafDiskGate: whether the daemon's
@@ -285,8 +290,11 @@ func printLeafsTable(out io.Writer, resp *leafsAPIResponse, servers []config.Ser
 			}
 
 			cores, atOnce := leafCPUCells(l.CPU)
-			if l.CPU != nil && (l.CPU.CoresOverride > 0 || l.CPU.MaxRunningOverride > 0) {
+			if strings.HasSuffix(cores, "*") || strings.HasSuffix(atOnce, "*") {
 				overridden = true
+			}
+			if note := leafCapNote(l.CPU); note != "" {
+				notes = append(notes, fmt.Sprintf("  %s / %s: %s", h.Name, label, note))
 			}
 
 			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%d\t%d\t%d\t%d\t%s\t%s\t%s\t%s\n",
@@ -332,14 +340,25 @@ func leafCPUCells(c *leafsAPICPU) (cores, atOnce string) {
 	if c.TaskCoresMax > c.TaskCoresMin {
 		cores = fmt.Sprintf("%d-%d", c.TaskCoresMin, c.TaskCoresMax)
 	}
-	if c.CoresOverride > 0 {
+	if c.CoresOverride > 0 && c.CoresOverride == c.TaskCoresMin {
 		cores += "*"
 	}
 	atOnce = strconv.Itoa(c.RunsAtOnce)
-	if c.MaxRunningOverride > 0 {
+	if c.MaxRunningOverride > 0 && c.MaxRunningOverride == c.RunsAtOnce {
 		atOnce += "*"
 	}
 	return cores, atOnce
+}
+
+func leafCapNote(c *leafsAPICPU) string {
+	if c == nil || c.MaxRunningOverride <= c.RunsAtOnce {
+		return ""
+	}
+	limit := c.RunsAtOnceLimit
+	if limit == "" {
+		limit = "machine limit"
+	}
+	return fmt.Sprintf("You set a cap of %d, but the %s allows only %d at once.", c.MaxRunningOverride, limit, c.RunsAtOnce)
 }
 
 // staleSnapshotAfter is when a leaf snapshot is old enough to explain itself
@@ -467,8 +486,11 @@ func containsFold(s []string, val string) bool {
 // Errors are returned verbatim so the caller can show the real reason.
 func fetchHeadsFromAPI() (*leafsAPIResponse, error) {
 	info, err := management.ReadDaemonInfo(cfg.DataDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("%w (no daemon.json)", errDaemonAbsent)
+	}
 	if err != nil {
-		return nil, fmt.Errorf("daemon not running (no daemon.json)")
+		return nil, fmt.Errorf("reading daemon.json: %w", err)
 	}
 
 	url := fmt.Sprintf("http://127.0.0.1:%d/api/v1/heads", info.Port)
@@ -481,7 +503,13 @@ func fetchHeadsFromAPI() (*leafsAPIResponse, error) {
 	client := &http.Client{Timeout: 5 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("daemon unreachable: %w", err)
+		// A stale daemon file can outlive its listener. Once connected,
+		// however, never turn a stalled or broken reply into an offline edit.
+		var op *net.OpError
+		if errors.As(err, &op) && op.Op == "dial" {
+			return nil, fmt.Errorf("%w (daemon unreachable: %w)", errDaemonAbsent, err)
+		}
+		return nil, fmt.Errorf("fetching the leaf list: %w", err)
 	}
 	defer resp.Body.Close()
 
@@ -529,7 +557,36 @@ func printLeafsFromConfig() error {
 		fmt.Fprintf(w, "%s\t%s\t%d\t%s\t%s\n", name, mode, weight, enabled, disabled)
 	}
 	w.Flush()
-	return nil
+
+	// These are the saved overrides. Only the daemon can say what the
+	// machine can actually grant a task.
+	hasOverrides := false
+	for _, srv := range cfg.Servers {
+		lp := srv.LeafPreferences
+		for _, slug := range savedLeafSlugs(lp.Weights, lp.Cores, lp.MaxRunning) {
+			if !hasOverrides {
+				fmt.Fprintln(w, "\nSaved leaf settings for the next start (- means unset):")
+				fmt.Fprintln(w, "SERVER\tSLUG\tWEIGHT\tCORES\tAT ONCE")
+				hasOverrides = true
+			}
+			cell := func(settings map[string]int) string {
+				if n, ok := settings[slug]; ok {
+					return strconv.Itoa(n)
+				}
+				return "-"
+			}
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", srv.DisplayName(), slug, cell(lp.Weights), cell(lp.Cores), cell(lp.MaxRunning))
+		}
+	}
+	return w.Flush()
+}
+
+func savedLeafSlugs(settings ...map[string]int) []string {
+	slugs := make(map[string]int)
+	for _, m := range settings {
+		maps.Copy(slugs, m)
+	}
+	return slices.Sorted(maps.Keys(slugs))
 }
 
 // --- leafs enable ---

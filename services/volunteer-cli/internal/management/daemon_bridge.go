@@ -1281,11 +1281,13 @@ type LeafDeadline struct {
 // — and RunsAtOnce the most of its tasks that run together, which is also
 // how many tasks' worth of it the work buffer holds.
 type LeafCPU struct {
-	CoresOverride      int `json:"cores_override"`
-	MaxRunningOverride int `json:"max_running_override"`
-	TaskCoresMin       int `json:"task_cores_min"`
-	TaskCoresMax       int `json:"task_cores_max"`
-	RunsAtOnce         int `json:"runs_at_once"`
+	CoresOverride      int    `json:"cores_override"`
+	MaxRunningOverride int    `json:"max_running_override"`
+	TaskCoresMin       int    `json:"task_cores_min"`
+	TaskCoresMax       int    `json:"task_cores_max"`
+	RunsAtOnce         int    `json:"runs_at_once"`
+	UncappedRunsAtOnce int    `json:"uncapped_runs_at_once"`
+	RunsAtOnceLimit    string `json:"runs_at_once_limit"`
 }
 
 // MachineCapabilities is what this machine can actually do, as the RUNNING
@@ -1555,6 +1557,8 @@ func (b *DaemonBridge) GetHeads() []HeadInfo {
 					TaskCoresMin:       cs.TaskCoresMin,
 					TaskCoresMax:       cs.TaskCoresMax,
 					RunsAtOnce:         cs.RunsAtOnce,
+					UncappedRunsAtOnce: cs.UncappedRunsAtOnce,
+					RunsAtOnceLimit:    cs.RunsAtOnceLimit,
 				}
 				hi.Leafs = append(hi.Leafs, ld)
 			}
