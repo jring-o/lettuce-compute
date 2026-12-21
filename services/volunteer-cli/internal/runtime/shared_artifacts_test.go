@@ -198,6 +198,43 @@ func TestRefusedArtifactPreparationPreservesOnlyPriorInputs(t *testing.T) {
 	}
 }
 
+func TestTaskInputsRollBackFailedInstall(t *testing.T) {
+	for _, prior := range []bool{true, false} {
+		dir := t.TempDir()
+		wu := &WorkUnit{InputData: []byte("new"), ParametersJSON: "{}", ExecutionSpec: ExecutionSpec{SharedArtifacts: []SharedArtifact{{Name: "mesh"}}}}
+		target := filepath.Join(dir, "input.dat")
+		if prior {
+			if err := os.WriteFile(target, []byte("old"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.Mkdir(filepath.Join(dir, "parameters.json"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		inputs, err := stageTaskInputs(dir, wu)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(inputs.path("input.dat"), wu.InputData, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(inputs.path("parameters.json"), []byte(wu.ParametersJSON), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := inputs.install(); err == nil {
+			t.Fatal("installed over a directory")
+		}
+		inputs.cleanup(slog.Default())
+		b, err := os.ReadFile(target)
+		if prior && (err != nil || string(b) != "old") || !prior && !os.IsNotExist(err) {
+			t.Errorf("prior=%t, input after failure %q, %v", prior, b, err)
+		}
+		if st, err := os.Stat(filepath.Join(dir, "parameters.json")); err != nil || !st.IsDir() {
+			t.Fatal("changed existing directory")
+		}
+	}
+}
+
 func TestEnsureSharedArtifacts_RejectsDigestAndSizeMismatch(t *testing.T) {
 	payload := []byte("tampered-model-weights")
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

@@ -282,11 +282,12 @@ work files.
   live"](#where-container-images-actually-live-vmlxc-users-read-this) below).
   With the image already downloaded, the client still reserves space for
   the task workspace and any missing shared files. It counts verified files
-  and partial transfers once toward disk usage. It checks the digest of
-  each complete file before use. When
-  every enabled leaf is blocked this way the daemon stays idle and logs a
-  one-time WARN naming the numbers and an example leaf; with a mix, the
-  affordable leafs keep working while the too-big one is skipped.
+  and partial transfers once toward disk usage. Before using a complete
+  file, the client checks the digest.
+
+  The daemon stays idle when no enabled leaf has enough disk space.
+  It logs one warning with the numbers and an example leaf. With enough
+  space for only some leaves, the daemon runs those that fit.
   `lettuce-volunteer doctor` reports free space, Lettuce's own measured usage,
   and — per leaf — whether fetching is currently gated, including the
   usage-plus-need arithmetic against your allowance. While the daemon runs,

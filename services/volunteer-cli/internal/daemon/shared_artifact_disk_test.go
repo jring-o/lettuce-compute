@@ -60,10 +60,23 @@ func TestSharedArtifactDiskGateCountsExistingBytesOnce(t *testing.T) {
 			if got := d.LeafDiskGateStatus(leaf); got.Blocked || got.RaiseToGB != 1 {
 				t.Errorf("fetch gate: %+v", got)
 			}
+			if tc.size == 992<<20 {
+				// One unrelated byte turns the exact fit into a refusal at both gates.
+				if err := os.WriteFile(filepath.Join(d.cfg.DataDir, "prior-input"), []byte{1}, 0600); err != nil {
+					t.Fatal(err)
+				}
+				d.diskUsageChecked = time.Time{}
+				if err := probe.check(missing, 32, ""); err == nil {
+					t.Fatal("transfer gate accepted one byte over budget")
+				}
+				if got := d.LeafDiskGateStatus(leaf); !got.Blocked || got.RaiseToGB != 2 {
+					t.Errorf("fetch gate one byte over budget: %+v", got)
+				}
+			}
 			// With a warm image, the known workspace and missing files are
 			// the only remaining costs in the combined estimate.
 			got, store := LocalDiskNeedMB(d.cfg.DataDir, tc.needMB, true, true, spec.SharedArtifacts, spec.MaxDiskMB, 1024)
-			if want := artifactSpaceMB(missing, 32, 1024) + DiskFloorMB; got != want || store != 0 {
+			if want := ((missing + (1 << 20) - 1) >> 20) + 32 + DiskFloorMB; got != want || store != 0 {
 				t.Errorf("cached image needs %d MiB plus %d MiB in store, want %d and 0", got, store, want)
 			}
 		})

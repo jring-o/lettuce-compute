@@ -283,6 +283,7 @@ type Daemon struct {
 	diskUsageMu      sync.Mutex
 	diskUsageChecked time.Time
 	diskUsageMB      int64
+	diskUsageBytes   int64 // exact footprint for shared file admission
 	diskUsageOK      bool
 
 	// Image-store path cache (TODO #31): the container backend's image/layer
