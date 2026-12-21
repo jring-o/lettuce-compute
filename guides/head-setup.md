@@ -602,8 +602,9 @@ safe — the migration runner takes an internal advisory lock, so exactly one
 replica applies them and the others wait; see
 [guides/migrations.md](migrations.md)).
 
-A dirty target at startup can follow an upgrade or a downgrade.
-Check the original failure using the [recovery guide](migrations.md#recovering-from-a-dirty-schema).
+The migration runner marks the target schema version as dirty before each
+upgrade or downgrade. If the head finds that flag at startup, check the
+original failure using the [recovery guide](migrations.md#recovering-from-a-dirty-schema).
 
 **The first update that moves the head's log to the journal** (the
 `x-head-logging` anchor in `compose.production.yaml`) recreates the head one
@@ -1222,7 +1223,8 @@ dc ps -aq infrastructure
 
 Check `schema-version` against the expected clean version before upgrading.
 An empty `checksums` means there is no published checkpoint to move.
-Keep the empty list with the dump and skip the file transfer and restore.
+Keep the empty checksum list with the database dump. With no checkpoints
+to move, skip the file transfer and checkpoint restore.
 Otherwise, repeat this copy for **each** stopped replica using its ID
 from the last command. A replica that never saved a checkpoint
 may have no such directory. Keep each copy separate.

@@ -106,8 +106,8 @@ and execution snapshots. Even at a clean 32, the older head can reject the
 Before each SQL file runs, golang-migrate records the step's **target**
 version in `schema_migrations` with `dirty = true`. The flag stays set
 until the runner records success. A restart finds only the target version
-and the dirty flag. The head refuses to start on a dirty database. Compose retries
-until you stop the container.
+and the dirty flag. The head refuses to start on a dirty database.
+Compose keeps restarting the head until you stop the container.
 
 The migration session runs with a fail-fast execution bound (serving traffic is unaffected — it
 applies to the migration connection only): **each migration file's execution is bounded at 60
