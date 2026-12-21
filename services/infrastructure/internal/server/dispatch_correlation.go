@@ -7,7 +7,7 @@ import (
 	"github.com/lettuce-compute/infrastructure/internal/workunit"
 )
 
-// confirmReservations lands grouped and homogeneous assignments before the
+// confirmReservations lands first, grouped, and homogeneous copies before the
 // reply. Fallback copies are already committed. Never hold mu across SQL.
 func (c *dispatchCache) confirmReservations(parent context.Context, results []handOutResult, volunteer types.ID, opts workunit.AssignmentOptions) ([]handOutResult, map[types.ID]bool) {
 	var batch []workunit.FlushReservation
@@ -18,7 +18,7 @@ func (c *dispatchCache) confirmReservations(parent context.Context, results []ha
 		batch = append(batch, workunit.FlushReservation{
 			WorkUnitID: r.unit.ID, VolunteerID: volunteer, HostID: opts.HostID,
 			ReservedUntil: *r.unit.ReservedUntil, DeadlineSeconds: r.unit.DeadlineSeconds,
-			HRClass: opts.HRClass, SpotCheck: r.unit.SpotCheck,
+			HRClass: opts.HRClass, SpotCheck: r.unit.SpotCheck, Program: r.pendingPin,
 		})
 	}
 	if len(batch) == 0 {

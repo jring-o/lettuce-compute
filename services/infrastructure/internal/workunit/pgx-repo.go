@@ -1813,8 +1813,9 @@ func (r *PgxWorkUnitRepository) ClearExpiredDispatchClaims(ctx context.Context) 
 // work_unit_assignment_history row with reserved_until set, started_at NULL,
 // outcome NULL).
 type FlushReservation struct {
-	// Synchronous offers bind their first hardware class and any spot check
-	// only when the reservation itself succeeds.
+	// Synchronous offers bind the program, hardware class, and any spot
+	// check only when the reservation succeeds.
+	Program     *leaf.WorkUnitPin
 	HRClass     string
 	SpotCheck   bool
 	WorkUnitID  types.ID
@@ -1857,7 +1858,7 @@ type FlushedCopy struct {
 // (single-replica / pre-Layer-3 callers): the COALESCE keeps the existing claim.
 func (r *PgxWorkUnitRepository) FlushReservations(ctx context.Context, recs []FlushReservation, headID types.ID, claimLease time.Duration) ([]FlushedCopy, error) {
 	for _, rec := range recs {
-		if rec.HRClass != "" || rec.SpotCheck {
+		if rec.Program != nil || rec.HRClass != "" || rec.SpotCheck {
 			return r.confirmReservations(ctx, recs, headID, claimLease)
 		}
 	}
@@ -1903,6 +1904,7 @@ func (r *PgxWorkUnitRepository) confirmReservations(ctx context.Context, recs []
 		return nil, err
 	}
 	accepted := make([]FlushReservation, 0, len(recs))
+	programs := make(map[FlushedCopy]*leaf.WorkUnitPin)
 	spots := make(map[types.ID]bool)
 	for _, rec := range recs {
 		id := rec.WorkUnitID
@@ -1914,6 +1916,9 @@ func (r *PgxWorkUnitRepository) confirmReservations(ctx context.Context, recs []
 		}
 		accepted = append(accepted, rec)
 		spots[id] = rec.SpotCheck
+		if rec.Program != nil {
+			programs[FlushedCopy{WorkUnitID: id, VolunteerID: rec.VolunteerID}] = rec.Program
+		}
 	}
 	scoped := *r
 	scoped.db = tx
@@ -1921,16 +1926,23 @@ func (r *PgxWorkUnitRepository) confirmReservations(ctx context.Context, recs []
 	if err != nil {
 		return nil, err
 	}
+	selected := make(map[types.ID]*leaf.WorkUnitPin)
 	var pins []string
 	var checks []bool
 	ids = ids[:0]
 	for _, cp := range landed {
 		id := cp.WorkUnitID
+		if expected := programs[cp]; expected != nil {
+			selected[id] = expected
+		}
 		if classes[id] != "" || spots[id] {
 			ids = append(ids, id)
 			pins = append(pins, classes[id])
 			checks = append(checks, spots[id])
 		}
+	}
+	if err := leaf.ConfirmWorkUnitPinsTx(ctx, tx, selected); err != nil {
+		return nil, err
 	}
 	if len(ids) > 0 {
 		if _, err := tx.Exec(ctx, `

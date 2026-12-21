@@ -16,9 +16,9 @@ type switchedProgram struct {
 	pendingDuringPin int
 }
 
-func (s *switchedProgram) EnsureWorkUnitPin(context.Context, types.ID) (leaf.WorkUnitPin, error) {
+func (s *switchedProgram) PreviewWorkUnitPins(_ context.Context, ids []types.ID) (map[types.ID]leaf.WorkUnitPin, error) {
 	s.pendingDuringPin = s.cache.pendingWriteCount() + s.cache.pendingSpotCheckCount()
-	return leaf.WorkUnitPin{Config: &leaf.ExecutionConfig{Runtime: "NATIVE", Binaries: map[string]string{"linux_amd64": "https://example.org/app"}, GPURequired: true, GPUType: "NVIDIA"}}, nil
+	return map[types.ID]leaf.WorkUnitPin{ids[0]: {Config: &leaf.ExecutionConfig{Runtime: "NATIVE", Binaries: map[string]string{"linux_amd64": "https://example.org/app"}, GPURequired: true, GPUType: "NVIDIA"}}}, nil
 }
 
 func TestPinnedDeviceCheckedBeforeReservation(t *testing.T) {

@@ -3,6 +3,7 @@ package leaf
 import (
 	"context"
 	"errors"
+	"reflect"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -303,7 +304,91 @@ func (r *PgxRepository) PruneVersions(ctx context.Context, leafID types.ID, keep
 	return int(tag.RowsAffected()), nil
 }
 
-// EnsureWorkUnitPin resolves the program for a cache-backed assignment.
+// PreviewWorkUnitPins uses the same precedence as the dispatch query without
+// writing a snapshot for a requester that might never receive the copy.
+func (r *PgxRepository) PreviewWorkUnitPins(ctx context.Context, ids []types.ID) (map[types.ID]WorkUnitPin, error) {
+	rows, err := r.pool.Query(ctx, `
+		SELECT w.id, w.pinned_artifact_version_id IS NULL AND w.pinned_execution_config IS NULL,
+		       CASE WHEN w.pinned_execution_config IS NULL
+		            THEN COALESCE(w.pinned_artifact_version_id, l.current_artifact_version_id) END,
+		       COALESCE(w.pinned_execution_config, CASE WHEN w.pinned_artifact_version_id IS NULL
+		                AND l.current_artifact_version_id IS NULL THEN l.execution_config END)
+		FROM work_units w JOIN leafs l ON l.id = w.leaf_id
+		WHERE w.id = ANY($1::uuid[])`, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	pins := make(map[types.ID]WorkUnitPin, len(ids))
+	for rows.Next() {
+		var id types.ID
+		var pin WorkUnitPin
+		if err := rows.Scan(&id, &pin.Provisional, &pin.VersionID, &pin.Config); err != nil {
+			return nil, err
+		}
+		if (pin.VersionID == nil) == (pin.Config == nil) {
+			return nil, errors.New("invalid work unit program")
+		}
+		pins[id] = pin
+	}
+	return pins, rows.Err()
+}
+
+// ConfirmWorkUnitPinsTx freezes programs only for landed copies. The caller
+// holds each unit row lock. A concurrent first dispatch may already have
+// pinned a unit since preview. Read that winner without rewriting it.
+// As in direct dispatch, roll back the batch if any selection changed.
+func ConfirmWorkUnitPinsTx(ctx context.Context, tx pgx.Tx, expected map[types.ID]*WorkUnitPin) error {
+	if len(expected) == 0 {
+		return nil
+	}
+	ids := make([]types.ID, 0, len(expected))
+	for id := range expected {
+		ids = append(ids, id)
+	}
+	rows, err := tx.Query(ctx, `
+		WITH frozen AS (
+			UPDATE work_units w
+			SET pinned_artifact_version_id = l.current_artifact_version_id,
+			    pinned_execution_config = CASE WHEN l.current_artifact_version_id IS NULL THEN l.execution_config END
+			FROM leafs l
+			WHERE w.id = ANY($1::uuid[]) AND l.id = w.leaf_id
+			  AND w.pinned_artifact_version_id IS NULL AND w.pinned_execution_config IS NULL
+			RETURNING w.id, w.pinned_artifact_version_id, w.pinned_execution_config
+		)
+		SELECT * FROM frozen
+		UNION ALL
+		SELECT id, pinned_artifact_version_id, pinned_execution_config
+		FROM work_units
+		WHERE id = ANY($1::uuid[])
+		  AND (pinned_artifact_version_id IS NOT NULL OR pinned_execution_config IS NOT NULL)`, ids)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	count := 0
+	for rows.Next() {
+		var id types.ID
+		var pin WorkUnitPin
+		if err := rows.Scan(&id, &pin.VersionID, &pin.Config); err != nil {
+			return err
+		}
+		want := expected[id]
+		if want == nil || !reflect.DeepEqual(pin.VersionID, want.VersionID) || !reflect.DeepEqual(pin.Config, want.Config) {
+			return errors.New("program changed during reservation")
+		}
+		count++
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if count != len(expected) {
+		return errors.New("missing program during reservation")
+	}
+	return nil
+}
+
+// EnsureWorkUnitPin freezes the current program unconditionally.
 func (r *PgxRepository) EnsureWorkUnitPin(ctx context.Context, workUnitID types.ID) (WorkUnitPin, error) {
 	return ensureWorkUnitPin(ctx, r.pool, workUnitID)
 }

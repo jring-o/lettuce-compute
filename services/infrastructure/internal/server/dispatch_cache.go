@@ -839,11 +839,12 @@ func (r *DispatchCacheRef) InvalidateLeaf(id types.ID) {
 // handOutResult is one reserved unit + its leaf, ready to build into a proto
 // assignment.
 type handOutResult struct {
-	confirm  bool                  // grouped or homogeneous assignment selected locally
-	enqueue  bool                  // asynchronous write awaits the program check
-	followUp *leaf.ExecutionConfig // matching fields for a candidate retained in the pool
-	unit     *workunit.WorkUnit
-	leaf     *leaf.Leaf
+	pendingPin *leaf.WorkUnitPin
+	confirm    bool                  // first, grouped, or homogeneous copy selected locally
+	enqueue    bool                  // asynchronous write awaits the program check
+	followUp   *leaf.ExecutionConfig // matching fields for a candidate retained in the pool
+	unit       *workunit.WorkUnit
+	leaf       *leaf.Leaf
 	// execConfig is the program frozen at first dispatch. Test repositories
 	// without pinning can leave it nil to use leaf.ExecutionConfig.
 	execConfig *leaf.ExecutionConfig
@@ -965,8 +966,8 @@ func (c *dispatchCache) drainLeafRefills() []types.ID {
 
 // HandOut serves up to n reservations to volunteerID from the in-memory ready pool,
 // re-checking every per-requester predicate in memory (ported verbatim from the SQL
-// FindNextAssignable). Grouped and homogeneous copies are confirmed before
-// delivery. Ordinary reservations use the asynchronous flush.
+// FindNextAssignable). First, grouped, and homogeneous copies are confirmed
+// before delivery. Later ordinary reservations use the asynchronous flush.
 //
 // On return it also reports whether the pool is now below the low watermark (so the
 // caller can nudge the refiller).
@@ -1251,6 +1252,18 @@ func (c *dispatchCache) handOut(ctx context.Context, volunteerID types.ID, opts 
 		c.requestLeafRefill(opts.LeafIDs)
 	}
 
+	// Preview the entire locally selected batch in one read. The fallback
+	// has already checked and committed its selections.
+	var previewIDs []types.ID
+	if c.deps.artifactVersionRepo != nil {
+		for _, r := range results {
+			if r.execConfig == nil {
+				previewIDs = append(previewIDs, r.unit.ID)
+			}
+		}
+	}
+	previews := c.previewPins(ctx, previewIDs)
+
 	// Attach leaf metadata (may fetch under admission; never holds c.mu).
 	final := results[:0]
 	for _, r := range results {
@@ -1282,18 +1295,10 @@ func (c *dispatchCache) handOut(ctx context.Context, volunteerID types.ID, opts 
 		// A leaf can publish its first version between copies. Resolve even
 		// unversioned work from the pin, outside the cache lock.
 		if r.execConfig == nil && (c.deps.artifactVersionRepo != nil || lf.CurrentArtifactVersionID != nil) {
-			r.execConfig = c.resolvePinnedExecConfig(ctx, r.unit.ID)
-			if p := r.execConfig; p != nil && r.followUp != nil {
-				c.mu.Lock()
-				*r.followUp = leaf.ExecutionConfig{
-					Runtime: p.Runtime, Binaries: p.Binaries, GPURequired: p.GPURequired, GPUType: p.GPUType,
-					MaxMemoryMB: p.MaxMemoryMB, RscFpopsEst: p.RscFpopsEst,
-				}
-				c.mu.Unlock()
-			}
+			r.execConfig, r.pendingPin = c.previewProgram(ctx, r.unit.ID, previews[r.unit.ID])
 			if !pinnedProgramFits(lf, r.execConfig, opts, r.unit.DeadlineSeconds) {
 				// The leaf may have changed between staging and first dispatch.
-				// Keep the pin, but never publish a hold for an incompatible host.
+				// This volunteer cannot run the selected program.
 				c.releaseInMem(r.unit.ID, volunteerID)
 				continue
 			}
@@ -1302,7 +1307,7 @@ func (c *dispatchCache) handOut(ctx context.Context, volunteerID types.ID, opts 
 			c.releaseInMem(r.unit.ID, volunteerID)
 			continue
 		}
-		if r.enqueue && lf.ValidationConfig.HomogeneousRedundancy {
+		if r.enqueue && (r.pendingPin != nil || lf.ValidationConfig.HomogeneousRedundancy) {
 			r.confirm, r.enqueue = true, false
 		}
 		if r.enqueue && !c.enqueueCheckedCopy(r.unit, volunteerID, opts.HostID) {
@@ -1311,6 +1316,18 @@ func (c *dispatchCache) handOut(ctx context.Context, volunteerID types.ID, opts 
 		final = append(final, r)
 	}
 	final, refused := c.confirmReservations(ctx, final, volunteerID, opts)
+	// A retained candidate follows only a committed selection. A refusal,
+	// canceled request, or concurrent edit must leave it free to change.
+	for _, r := range final {
+		if p := r.execConfig; p != nil && r.followUp != nil {
+			c.mu.Lock()
+			*r.followUp = leaf.ExecutionConfig{
+				Runtime: p.Runtime, Binaries: p.Binaries, GPURequired: p.GPURequired, GPUType: p.GPUType,
+				MaxMemoryMB: p.MaxMemoryMB, RscFpopsEst: p.RscFpopsEst,
+			}
+			c.mu.Unlock()
+		}
+	}
 	if len(final) == 0 && !sendStamp.IsZero() {
 		c.mu.Lock()
 		if c.lastHandOut[hostKey] == sendStamp {
@@ -2600,45 +2617,45 @@ func (c *dispatchCache) getVersion(parent context.Context, id types.ID) (*leaf.A
 	return ver, nil
 }
 
-// ensurePin freezes the program at first dispatch and returns the effective pin
-// (ok=false on DB pressure or error, so the caller withholds the assignment).
-func (c *dispatchCache) ensurePin(parent context.Context, unitID types.ID) (leaf.WorkUnitPin, bool) {
-	if c.deps.artifactVersionRepo == nil {
-		return leaf.WorkUnitPin{}, false
+// Read the effective programs before matching the host. Release admission
+// before resolving immutable versions.
+func (c *dispatchCache) previewPins(parent context.Context, ids []types.ID) map[types.ID]leaf.WorkUnitPin {
+	if len(ids) == 0 || c.deps.artifactVersionRepo == nil {
+		return nil
 	}
 	ctx, cancel := context.WithTimeout(parent, dispatchDBTimeout)
 	defer cancel()
 	release, ok := c.acquire(ctx)
 	if !ok {
-		return leaf.WorkUnitPin{}, false
+		return nil
 	}
 	defer release()
-	pinned, err := c.deps.artifactVersionRepo.EnsureWorkUnitPin(ctx, unitID)
+	pins, err := c.deps.artifactVersionRepo.PreviewWorkUnitPins(ctx, ids)
 	if err != nil {
-		c.logger.Warn("dispatch cache: failed to pin work unit version", "work_unit_id", unitID, "error", err)
-		return leaf.WorkUnitPin{}, false
+		c.logger.Warn("dispatch cache: failed to read work unit versions", "error", err)
+		return nil
 	}
-	return pinned, true
+	return pins
 }
 
-// resolvePinnedExecConfig serves the immutable snapshot. A nil result voids
-// the hand-out. Never nest admission acquires.
-func (c *dispatchCache) resolvePinnedExecConfig(ctx context.Context, unitID types.ID) *leaf.ExecutionConfig {
-	pinned, ok := c.ensurePin(ctx, unitID)
-	if !ok {
-		return nil
+// previewProgram returns the matching program and, on first dispatch,
+// the selection the reservation must verify in its transaction.
+func (c *dispatchCache) previewProgram(ctx context.Context, unitID types.ID, pin leaf.WorkUnitPin) (*leaf.ExecutionConfig, *leaf.WorkUnitPin) {
+	var pending *leaf.WorkUnitPin
+	if pin.Provisional {
+		pending = &pin
 	}
-	if pinned.VersionID == nil {
-		return pinned.Config
+	if pin.VersionID == nil {
+		return pin.Config, pending
 	}
-	ver, err := c.getVersion(ctx, *pinned.VersionID)
+	ver, err := c.getVersion(ctx, *pin.VersionID)
 	if err != nil || ver == nil {
-		c.logger.Warn("dispatch cache: failed to load pinned version",
-			"work_unit_id", unitID, "version_id", *pinned.VersionID, "error", err)
-		return nil
+		c.logger.Warn("dispatch cache: failed to load selected version",
+			"work_unit_id", unitID, "version_id", *pin.VersionID, "error", err)
+		return nil, nil
 	}
 	cfg := ver.ExecutionConfig
-	return &cfg
+	return &cfg, pending
 }
 
 // --- volunteer identity cache (Blocker 1: identity off the hot path) ----------

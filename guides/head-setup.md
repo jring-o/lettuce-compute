@@ -768,9 +768,9 @@ The head keeps related units apart by account, linked identity, and
 registered host ID. A live or completed copy, or a pending or agreed
 result, excludes that contributor from the other units in the group.
 A failed or returned copy without a contribution releases its claim.
-If that volunteer returns an answer late, the head checks the group
-again before accepting it. A conflicting late answer earns no credit
-and carries no validation penalty.
+Before accepting a late answer from the same volunteer, the head checks
+the group again. A conflicting late answer earns no credit and carries no
+validation penalty.
 Two registrations can belong to one physical computer, so the head
 cannot guarantee that two machines did the work.
 
@@ -782,21 +782,25 @@ also depends on availability, priority, and which replica answers.
 ### Dispatch cache
 
 The head selects work from an **in-process dispatch cache**. A background
-refiller fetches queued units into memory. The head writes ordinary
-reservations to Postgres asynchronously in batches. For grouped work, it
-confirms each reservation in Postgres before replying, so two replicas
-cannot both send related units to one contributor. For leaves that require
-homogeneous redundancy, the first successful reservation sets the hardware
-class in the same transaction. One unit can have several copies in flight
-at once (see *Redundancy and the dispatch cache* below).
+refiller fetches queued units into memory. The head commits the first
+reservation in Postgres before replying. It writes later ordinary copies
+asynchronously in batches. For grouped work, it confirms each reservation
+before replying, so two replicas cannot both send related units to one
+contributor. For leaves that require homogeneous redundancy, the head
+records the hardware class in the transaction that commits the first
+successful reservation. It confirms each later copy against that class
+before sending it. Several copies of one unit can run at once (see
+*Redundancy and the dispatch cache* below).
 
-The catalog and dispatch cache use the active published version. Edits to
-a draft take effect when you activate that version. Before sending a copy,
-the head checks the unit's program in Postgres. It saves the version ID or
-execution configuration on first dispatch and reads it on subsequent
-requests. If the head cannot confirm the program, it
-withholds the copy. Under database pressure, volunteers can receive less
-work even with units in the ready pool.
+The program for each copy depends on the version the head saved for that
+unit. For new units on a leaf with published versions, the catalog and
+dispatch cache use the active version. Changes to a draft take effect for
+new units when you activate the edited version. Before sending each copy,
+the head checks the unit's program in Postgres. At first dispatch, the
+head saves the version ID or execution configuration in the reservation
+transaction. For later copies, the head reads that saved program. If the
+head cannot confirm the program, it withholds the copy. Under database
+pressure, volunteers can receive less work even with units in the ready pool.
 
 Run-start is an explicit step (the volunteer tells the head a buffered copy has begun
 executing), and **liveness is deadline-based**: a copy not submitted by its deadline is

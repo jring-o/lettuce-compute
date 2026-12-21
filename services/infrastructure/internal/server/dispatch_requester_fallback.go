@@ -187,20 +187,28 @@ func (c *dispatchCache) handOutFromDB(parent context.Context, volunteerID, hostK
 	// A first publication may race the SQL selection. Resolve the exact
 	// program before the fallback commits a copy, then reuse it in the reply.
 	var programs map[types.ID]*leaf.ExecutionConfig
+	var pending map[types.ID]*leaf.WorkUnitPin
 	if len(units) > 0 && c.deps.artifactVersionRepo != nil {
 		programs = make(map[types.ID]*leaf.ExecutionConfig, len(units))
+		pending = make(map[types.ID]*leaf.WorkUnitPin)
+		ids := make([]types.ID, len(units))
+		for i, u := range units {
+			ids[i] = u.ID
+		}
+		previews := c.previewPins(ctx, ids)
 		filtered := units[:0]
 		for _, u := range units {
 			lf, err := c.getLeaf(u.LeafID)
 			if err != nil || lf == nil {
 				return nil, false
 			}
-			exec := c.resolvePinnedExecConfig(ctx, u.ID)
+			exec, pin := c.previewProgram(ctx, u.ID, previews[u.ID])
 			if exec == nil {
 				return nil, false
 			}
 			if pinnedProgramFits(lf, exec, opts, u.DeadlineSeconds) {
 				programs[u.ID] = exec
+				pending[u.ID] = pin
 				filtered = append(filtered, u)
 			}
 		}
@@ -220,6 +228,7 @@ func (c *dispatchCache) handOutFromDB(parent context.Context, volunteerID, hostK
 			recs[i] = workunit.FlushReservation{
 				WorkUnitID:      u.ID,
 				HRClass:         opts.HRClass,
+				Program:         pending[u.ID],
 				VolunteerID:     volunteerID,
 				HostID:          opts.HostID,
 				ReservedUntil:   until,

@@ -535,12 +535,12 @@ type failedVersionStore struct {
 	pinFails bool
 }
 
-func (s failedVersionStore) EnsureWorkUnitPin(context.Context, types.ID) (leaf.WorkUnitPin, error) {
+func (s failedVersionStore) PreviewWorkUnitPins(_ context.Context, ids []types.ID) (map[types.ID]leaf.WorkUnitPin, error) {
 	if s.pinFails {
-		return leaf.WorkUnitPin{}, errors.New("cannot pin")
+		return nil, errors.New("cannot load program")
 	}
 	id := types.NewID()
-	return leaf.WorkUnitPin{VersionID: &id}, nil
+	return map[types.ID]leaf.WorkUnitPin{ids[0]: {VersionID: &id}}, nil
 }
 
 func (failedVersionStore) GetVersionByID(context.Context, types.ID) (*leaf.ArtifactVersion, error) {

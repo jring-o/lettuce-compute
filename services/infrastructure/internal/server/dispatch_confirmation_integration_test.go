@@ -29,8 +29,8 @@ type cancelAfterPin struct {
 	cancel context.CancelFunc
 }
 
-func (c cancelAfterPin) EnsureWorkUnitPin(ctx context.Context, id types.ID) (leaf.WorkUnitPin, error) {
-	pin, e := c.ArtifactVersionRepository.EnsureWorkUnitPin(ctx, id)
+func (c cancelAfterPin) PreviewWorkUnitPins(ctx context.Context, ids []types.ID) (map[types.ID]leaf.WorkUnitPin, error) {
+	pin, e := c.ArtifactVersionRepository.PreviewWorkUnitPins(ctx, ids)
 	c.cancel()
 	return pin, e
 }
@@ -116,12 +116,24 @@ func TestDispatchRefusedSibling(t *testing.T) {
 			if live != 0 || row.HRClass != nil {
 				t.Errorf("refused request left live=%d or a class pin=%v", live, row.HRClass != nil)
 			}
+			if _, err = pool.Exec(ctx, "UPDATE leafs SET execution_config=jsonb_set(execution_config, '{max_memory_mb}', '768') WHERE id=$1", lf); err != nil {
+				t.Fatal(err)
+			}
+			var pinned bool
+			if err = pool.QueryRow(ctx, "SELECT pinned_execution_config IS NOT NULL OR pinned_artifact_version_id IS NOT NULL FROM work_units WHERE id=$1", second).Scan(&pinned); err != nil {
+				t.Fatal(err)
+			}
+			if pinned {
+				t.Errorf("refused assignment has durable program pin and %d copies", live)
+			}
 			if _, err := repo.CloseCopyByVolunteer(ctx, first, v.ID, "ABANDONED", nil, ""); err != nil {
 				t.Fatal(err)
 			}
 			c.fetchAndStage(ctx, 1, []types.ID{first, third}, nil)
 			opts.HRClass = "GenuineIntel/linux/amd64"
-			if got, _ := c.HandOut(v.ID, opts, 1); len(got) != 1 || got[0].unit.ID != second {
+			if got, _ := c.HandOut(v.ID, opts, 1); len(got) == 1 && got[0].execConfig != nil && got[0].execConfig.MaxMemoryMB != 768 {
+				t.Errorf("first actual dispatch after edit got old program %d MiB, want 768", got[0].execConfig.MaxMemoryMB)
+			} else if len(got) != 1 || got[0].unit.ID != second {
 				t.Fatal("new class could not reserve after refusal")
 			}
 			row, e = repo.GetByID(ctx, second)
@@ -237,10 +249,118 @@ func TestDispatchCanceledDuringPin(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var pinned bool
+	if err = pool.QueryRow(t.Context(), "SELECT pinned_execution_config IS NOT NULL OR pinned_artifact_version_id IS NOT NULL FROM work_units WHERE id=$1", unit).Scan(&pinned); err != nil {
+		t.Fatal(err)
+	}
+	if pinned {
+		t.Errorf("canceled request has durable pin and %d copies", live)
+	}
 	if ctx.Err() == nil {
 		t.Fatalf("cancel did not run, err %v", e)
 	}
 	if live != 0 || c.inflightFor(v.ID) != 0 || status.Code(e) != codes.Canceled {
 		t.Errorf("request canceled before confirmation, RPC error %v, %d live copies, %d held", e, live, c.inflightFor(v.ID))
 	}
+}
+
+// Simulate a publication between program eligibility and the copy write.
+type editDuringSelection struct {
+	leaf.ArtifactVersionRepository
+	after func()
+}
+
+func (s editDuringSelection) PreviewWorkUnitPins(ctx context.Context, ids []types.ID) (map[types.ID]leaf.WorkUnitPin, error) {
+	pin, err := s.ArtifactVersionRepository.PreviewWorkUnitPins(ctx, ids)
+	s.after()
+	return pin, err
+}
+
+func TestDispatchPublicationRace(t *testing.T) {
+	for _, mode := range []string{"grouped", "ordinary", "fallback"} {
+		t.Run(mode, func(t *testing.T) {
+			pool := newBG17SingleConnPool(t)
+			lf, unit, v, _ := bg17Seed(t, pool)
+			ctx := t.Context()
+			if mode == "grouped" {
+				if _, err := pool.Exec(ctx, "UPDATE work_units SET correlation_group='pair' WHERE id=$1", unit); err != nil {
+					t.Fatal(err)
+				}
+			}
+			r := workunit.NewPgxWorkUnitRepository(pool)
+			versions := leaf.NewPgxRepository(pool)
+			c := newTestCacheWithHead(r, &fakeLeafRepo{}, &fakeAssignRepo{}, types.NewID(), time.Minute)
+			c.deps.leafRepo = versions
+			c.deps.artifactVersionRepo = editDuringSelection{versions, func() {
+				if _, err := pool.Exec(ctx, `UPDATE leafs SET execution_config = jsonb_set(execution_config, '{max_memory_mb}', '768') WHERE id=$1`, lf); err != nil {
+					t.Fatal(err)
+				}
+			}}
+			opts := capableOpts(v.ID, 0)
+			opts.AvailableRuntimes = []string{"WASM"}
+			var got []handOutResult
+			if mode == "fallback" {
+				got, _ = c.handOutFromDB(ctx, v.ID, v.ID, "", opts, fallbackPlan{limit: 1})
+			} else {
+				c.fetchAndStage(ctx, 1, nil, nil)
+				got, _ = c.HandOut(v.ID, opts, 1)
+			}
+			if len(got) > 0 {
+				t.Errorf("handed out old program %d MiB across concurrent edit", got[0].execConfig.MaxMemoryMB)
+			}
+			live, err := r.CountLiveCopies(ctx, unit)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var pinned bool
+			if err := pool.QueryRow(ctx, "SELECT pinned_execution_config IS NOT NULL OR pinned_artifact_version_id IS NOT NULL FROM work_units WHERE id=$1", unit).Scan(&pinned); err != nil {
+				t.Fatal(err)
+			}
+			if pinned || live != 0 || c.inflightFor(v.ID) != 0 || c.pendingWriteCount() != 0 {
+				t.Errorf("edited program left pin=%t copies=%d held=%d pending=%d", pinned, live, c.inflightFor(v.ID), c.pendingWriteCount())
+			}
+		})
+	}
+}
+
+func TestDispatchBatchFreezesOnFirstCopy(t *testing.T) {
+	pool := newBG17SingleConnPool(t)
+	ctx := t.Context()
+	_, first, v, _ := bg17Seed(t, pool)
+	_, second, other, _ := bg17Seed(t, pool)
+	ids := []types.ID{first, second}
+	if _, err := pool.Exec(ctx, "UPDATE work_units SET target_copies = 2 WHERE id = ANY($1::uuid[])", ids); err != nil {
+		t.Fatal(err)
+	}
+	r := workunit.NewPgxWorkUnitRepository(pool)
+	versions := leaf.NewPgxRepository(pool)
+	c := newTestCacheWithHead(r, &fakeLeafRepo{}, &fakeAssignRepo{}, types.NewID(), time.Minute)
+	c.deps.leafRepo = versions
+	c.deps.artifactVersionRepo = versions
+	c.fetchAndStage(ctx, 2, nil, nil)
+	offer := func(id types.ID, pending int) {
+		t.Helper()
+		opts := capableOpts(id, 0)
+		opts.AvailableRuntimes = []string{"WASM"}
+		got, _ := c.HandOut(id, opts, 2)
+		if len(got) != 2 || c.pendingWriteCount() != pending {
+			t.Fatalf("assignments=%d pending=%d, want 2 and %d", len(got), c.pendingWriteCount(), pending)
+		}
+		for _, r := range got {
+			if r.execConfig == nil || r.execConfig.MaxMemoryMB != 512 {
+				t.Fatal("copy lost its original program")
+			}
+		}
+	}
+	offer(v.ID, 0)
+	var n int
+	if err := pool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM work_units w JOIN work_unit_assignment_history h ON h.work_unit_id = w.id
+		WHERE w.id = ANY($1::uuid[]) AND w.pinned_execution_config IS NOT NULL AND h.outcome IS NULL`, ids).Scan(&n); err != nil || n != 2 {
+		t.Fatalf("first copies with committed programs = %d, err %v", n, err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE leafs SET execution_config = jsonb_set(execution_config, '{max_memory_mb}', '768')`); err != nil {
+		t.Fatal(err)
+	}
+	offer(other.ID, 2)
 }
