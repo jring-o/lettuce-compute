@@ -38,7 +38,7 @@ The flow you'll follow:
 5. activate it                       POST .../activate
 6. generate work units               POST .../work-units/generate
 7. volunteers compute                (they run the lettuce-volunteer CLI)
-8. collect / aggregate results       GET .../results  /  POST .../aggregate
+8. export or aggregate results       see "Export validated results" below
 ```
 
 ---
@@ -467,6 +467,8 @@ curl -s -X POST $HEAD/api/v1/leafs/$LEAF_ID/aggregate \
 You should see a `mean` close to **3.14159** with a tight confidence interval. That's your
 first leaf, computed by volunteers and aggregated by your head.
 
+To keep the individual trials, [export validated results](#export-validated-results).
+
 ---
 
 ## Path 2 — Container leaf
@@ -644,12 +646,54 @@ curl -s -X POST $HEAD/api/v1/leafs/$LEAF_ID/work-units/generate \
   -H "Content-Type: application/json" -H "Authorization: Bearer $ADMIN_KEY" \
   -d '{"parameter_space": {"num_trials": 50}}'
 
-# Collect validated results
-curl -s "$HEAD/api/v1/leafs/$LEAF_ID/results" \
-  -H "Authorization: Bearer $ADMIN_KEY" | python3 -m json.tool
+```
 
-# Archive when you're done (after collecting results)
-curl -s -X POST $HEAD/api/v1/leafs/$LEAF_ID/archive -H "Authorization: Bearer $ADMIN_KEY"
+### Export validated results
+
+Each work unit can have several volunteer submissions. A plain `GET .../results`
+returns just the first 50 submissions by default, including any pending or
+disagreed copies. Use the [export script](examples/export-results/export_results.py)
+to keep one result per validated unit.
+
+Wait for all planned batches to finish. Pause an active leaf before the final
+export and leave it unchanged until you check the file. The API reads one page
+at a time, so the pages need a stable set of work units and submissions.
+
+Run this from the repository root with Python 3.9 or later. Use the total
+number of work units you planned across **all** batches. The Monte Carlo
+example starts with 100. The container example starts with 2. Include any
+extra units you added. Choose a private output path outside the repository.
+
+```bash
+ADMIN_KEY="$ADMIN_KEY" python3 guides/examples/export-results/export_results.py \
+  "$HEAD" "$LEAF_ID" "$HOME/$LEAF_ID.jsonl" --expected-units 100
+```
+
+The script follows each `pagination.next_cursor` while `has_more` is true. It
+checks the full work-unit list against the planned total and the head's counts
+before and after collection. It also compares the agreed submission IDs from
+two scans, one of all submissions and one with `validation_status=AGREED`.
+
+For each `VALIDATED` unit, the script takes its newest `AGREED` submission,
+breaking timestamp ties by greatest result UUID. This matches the head's
+aggregator. When numeric tolerance allows slightly different answers, you
+get that copy's actual value. Each JSON line carries the unit ID, parameters,
+agreed copy count, selected result ID, submission time, artifact version when
+available, source checksum, and inline output. The checksum refers to the
+original submission bytes. Reformatting JSON can change those bytes.
+
+**If the command fails, keep the leaf.** Check the reported counts and IDs for
+missing submissions, unfinished units, or flags for review. Resolve those
+issues and rerun. A failed check leaves any earlier export in place. This
+example requires inline outputs. It never follows redirects or downloads
+external output references.
+
+After a successful export, check the file and keep a backup. To archive a
+paused or completed leaf, run the following command separately. Archiving is
+permanent.
+
+```bash
+curl -fsS -X POST "$HEAD/api/v1/leafs/$LEAF_ID/archive" -H "Authorization: Bearer $ADMIN_KEY"
 ```
 
 ### Making a leaf's visualization public (`results_visibility`)
