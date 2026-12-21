@@ -352,9 +352,13 @@ work files.
   still be using the GPU. It keeps that GPU reserved until it can confirm
   the process or container has stopped. If the saved task does not
   identify the card, all new GPU tasks wait for that check.
-  For container tasks, Lettuce needs the original Docker or Podman
-  engine to check whether the container stopped. If that engine is
-  offline, start it so Lettuce can retry cleanup automatically.
+  A restart can also leave a container without a slot if you lowered
+  the slot limit, withdrew trust, or lost the task's work directory.
+  Lettuce keeps the affected card reserved until the original Docker
+  or Podman engine confirms the container stopped. If that engine is
+  offline, start it so Lettuce can retry cleanup automatically. When
+  shutdown already confirmed removal, the task can restart on another
+  compatible engine.
 
   Some older records omit the name of the original engine. Lettuce then
   looks for a container with labels matching the task and your data
@@ -1214,6 +1218,12 @@ below and restart the daemon.
 ```bash
 ./lettuce-volunteer update     # downloads + verifies the latest release, then restart the daemon
 ```
+
+If the desktop app and CLI share a data directory, update both before
+switching between them. An older build can lose the file list when it
+opens a saved task. The head checks that list against the assigned
+program on every start and resume. It refuses the start if the files
+differ. Finish buffered and running tasks before downgrading.
 
 If you hit a problem this guide doesn't cover, run `lettuce-volunteer doctor`,
 then attach `~/.lettuce/logs/volunteer.log` when you report it.

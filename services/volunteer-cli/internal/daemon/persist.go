@@ -48,6 +48,9 @@ type PersistedTask struct {
 	GPUEngine        *runtime.ContainerEngineID `json:"gpu_engine,omitempty"`
 	RetireGPU        *gpuRetirement            `json:"retire_gpu,omitempty"`
 	missingGPUFields bool
+	// A clean shutdown confirmed removal. Consume this before starting
+	// another worker, which may use a different engine.
+	GPUContainerStopped bool `json:"gpu_container_stopped,omitempty"`
 	// ContainerID is the engine id of a container unit's container, recorded so
 	// the next launch can unpause and adopt it (a container has no PID to
 	// resume by). Empty for native units and before the container exists. A
@@ -116,15 +119,33 @@ func activeTasksPath(dataDir string) string {
 // SaveActiveState writes the current in-progress tasks to disk so they can be
 // resumed on the next daemon startup.
 func SaveActiveState(dataDir string, tasks []PersistedTask) error {
-	state := PersistedState{
+	return saveActiveState(dataDir, &PersistedState{
 		SavedAt: time.Now().UTC(),
 		Tasks:   tasks,
-	}
+	})
+}
+
+func saveActiveState(dataDir string, state *PersistedState) error {
 	data, err := json.MarshalIndent(state, "", "  ")
 	if err != nil {
 		return fmt.Errorf("marshaling active tasks: %w", err)
 	}
-	return os.WriteFile(activeTasksPath(dataDir), data, 0600)
+	// Never truncate another worker's record when publishing a replacement
+	// before launch. A failed write must leave the previous snapshot intact.
+	f, err := os.CreateTemp(dataDir, ".active-tasks-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	_, writeErr := f.Write(data)
+	closeErr := f.Close()
+	if writeErr != nil {
+		return writeErr
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return os.Rename(f.Name(), activeTasksPath(dataDir))
 }
 
 // LoadActiveState reads previously saved in-progress tasks from disk.

@@ -1066,11 +1066,16 @@ func (x *SubmitResultResponse) GetMessage() string {
 // clears the reservation column, writes the active assignment history row, and
 // starts the deadline clock (assigned_at = now).
 type StartWorkRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	WorkUnitId    string                 `protobuf:"bytes,1,opt,name=work_unit_id,json=workUnitId,proto3" json:"work_unit_id,omitempty"`
-	VolunteerId   string                 `protobuf:"bytes,2,opt,name=volunteer_id,json=volunteerId,proto3" json:"volunteer_id,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state       protoimpl.MessageState `protogen:"open.v1"`
+	WorkUnitId  string                 `protobuf:"bytes,1,opt,name=work_unit_id,json=workUnitId,proto3" json:"work_unit_id,omitempty"`
+	VolunteerId string                 `protobuf:"bytes,2,opt,name=volunteer_id,json=volunteerId,proto3" json:"volunteer_id,omitempty"`
+	// Omit for no files. Otherwise send the raw SHA-256 of the local file
+	// count followed, in assignment order, by each name, URL, lowercase
+	// sha256 string, and size_bytes. Prefix each UTF-8 string with its
+	// byte length. Encode count, lengths, and sizes as big-endian uint64.
+	SharedArtifactsSha256 []byte `protobuf:"bytes,3,opt,name=shared_artifacts_sha256,json=sharedArtifactsSha256,proto3" json:"shared_artifacts_sha256,omitempty"`
+	unknownFields         protoimpl.UnknownFields
+	sizeCache             protoimpl.SizeCache
 }
 
 func (x *StartWorkRequest) Reset() {
@@ -1115,6 +1120,13 @@ func (x *StartWorkRequest) GetVolunteerId() string {
 		return x.VolunteerId
 	}
 	return ""
+}
+
+func (x *StartWorkRequest) GetSharedArtifactsSha256() []byte {
+	if x != nil {
+		return x.SharedArtifactsSha256
+	}
+	return nil
 }
 
 type StartWorkResponse struct {
@@ -3462,11 +3474,12 @@ const file_proto_lettuce_v1_volunteer_proto_rawDesc = "" +
 	"\x14SubmitResultResponse\x12\x1b\n" +
 	"\tresult_id\x18\x01 \x01(\tR\bresultId\x12\x1a\n" +
 	"\baccepted\x18\x02 \x01(\bR\baccepted\x12\x18\n" +
-	"\amessage\x18\x03 \x01(\tR\amessage\"W\n" +
+	"\amessage\x18\x03 \x01(\tR\amessage\"\x8f\x01\n" +
 	"\x10StartWorkRequest\x12 \n" +
 	"\fwork_unit_id\x18\x01 \x01(\tR\n" +
 	"workUnitId\x12!\n" +
-	"\fvolunteer_id\x18\x02 \x01(\tR\vvolunteerId\"=\n" +
+	"\fvolunteer_id\x18\x02 \x01(\tR\vvolunteerId\x126\n" +
+	"\x17shared_artifacts_sha256\x18\x03 \x01(\fR\x15sharedArtifactsSha256\"=\n" +
 	"\x11StartWorkResponse\x12\x0e\n" +
 	"\x02ok\x18\x01 \x01(\bR\x02ok\x12\x18\n" +
 	"\amessage\x18\x02 \x01(\tR\amessage\"\xd5\x01\n" +

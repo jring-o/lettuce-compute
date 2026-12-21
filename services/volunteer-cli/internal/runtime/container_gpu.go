@@ -38,6 +38,15 @@ type gpuDevice struct {
 // UseGPUReservations wires a daemon's reservations before publishing a runtime.
 func (c *ContainerRuntime) UseGPUReservations(pool *GPUReservations) { c.gpuPool = pool }
 
+// GPUDeviceID identifies the card to protect if the engine is unavailable
+// when a saved container is recovered.
+func (c *ContainerRuntime) GPUDeviceID(unit string) string {
+	if d := c.gpuPool.assigned(unit); d.card != nil {
+		return d.card.DeviceID
+	}
+	return ""
+}
+
 var pciBusPattern = regexp.MustCompile("^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}[.][0-7]$")
 var renderNodePattern = regexp.MustCompile("^renderD[0-9]+$")
 
@@ -285,12 +294,22 @@ func (p *GPUReservations) HoldForRecovery(unit, deviceID string) {
 	if p.held == nil {
 		p.held = make(map[string]gpuDevice)
 	}
-	if _, held := p.held[unit]; !held {
+	if device, held := p.held[unit]; !held || (device.card.DeviceID == "" && deviceID != "") {
 		p.held[unit] = gpuDevice{card: &GpuDetectionResult{DeviceID: deviceID}}
+		p.notify()
 	}
 }
 
 func (p *GPUReservations) ReleaseAfterRecovery(unit string) { p.release(unit) }
+
+func (p *GPUReservations) updateRecoveryDevice(unit, id string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if old, held := p.held[unit]; held && old.card.DeviceID != id {
+		p.held[unit] = gpuDevice{card: &GpuDetectionResult{DeviceID: id}}
+		p.notify()
+	}
+}
 
 // PendingGPUCleanup identifies an unresolved container after supervision.
 func (p *GPUReservations) PendingGPUCleanup(unit string) (string, bool) {

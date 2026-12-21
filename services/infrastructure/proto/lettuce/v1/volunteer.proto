@@ -273,6 +273,11 @@ message SubmitResultResponse {
 message StartWorkRequest {
   string work_unit_id = 1;
   string volunteer_id = 2;
+  // Omit for no files. Otherwise send the raw SHA-256 of the local file
+  // count followed, in assignment order, by each name, URL, lowercase
+  // sha256 string, and size_bytes. Prefix each UTF-8 string with its
+  // byte length. Encode count, lengths, and sizes as big-endian uint64.
+  bytes shared_artifacts_sha256 = 3;
 }
 
 message StartWorkResponse {

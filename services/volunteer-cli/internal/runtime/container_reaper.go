@@ -126,6 +126,20 @@ func (c *ContainerRuntime) OwnsSavedContainer(ctx context.Context, unit, id stri
 	return false
 }
 
+// SavedGPUWorker checks the whole unit. Only a single worker can be
+// adopted by ID. Multiple workers require cleanup and a hold on all
+// cards until their devices can be distinguished.
+func (c *ContainerRuntime) SavedGPUWorker(ctx context.Context, unit string) (container, device string, present bool, err error) {
+	containers, err := c.workUnitContainers(ctx, unit)
+	if err != nil {
+		return "", "", false, err
+	}
+	if len(containers) != 1 {
+		return "", "", len(containers) != 0, nil
+	}
+	return containers[0].ID, containers[0].Labels[gpuDeviceLabel], true, nil
+}
+
 // RemoveWorkUnitContainers force-removes every container this volunteer holds
 // for the work unit except keep (empty keeps none) and reports how many it
 // removed. Execute calls it before creating a unit's container — a twin left by
@@ -148,6 +162,10 @@ func (c *ContainerRuntime) retireContainers(ctx context.Context, workUnitID, kee
 		c.logger.Debug("RemoveWorkUnitContainers: list failed, skipping", "work_unit_id", workUnitID, "error", err)
 		return 0, false
 	}
+	return c.retireListedContainers(ctx, workUnitID, keep, containers)
+}
+
+func (c *ContainerRuntime) retireListedContainers(ctx context.Context, workUnitID, keep string, containers []ContainerSummary) (int, bool) {
 	removed := 0
 	stopped := true
 	for _, ct := range containers {
@@ -218,7 +236,7 @@ func (c *ContainerRuntime) RestoreContainer(ctx context.Context, wu *WorkUnit, c
 			c.deferGPUCleanup(wu.ID)
 		}
 	}()
-	if wu.ExecutionSpec.GPURequired && containerID == "" {
+	if wu.ExecutionSpec.GPURequired && (containerID == "" || len(wu.ExecutionSpec.SharedArtifacts) > 0) {
 		// A worker can start after the slot snapshot. Without its exact
 		// ID, retire any owned workers before requesting a new start.
 		if _, stopped := c.retireContainers(ctx, wu.ID, ""); !stopped {
@@ -336,10 +354,21 @@ func (c *ContainerRuntime) discard(ctx context.Context, unit string) bool {
 	if pending && owner != c.EngineID() {
 		return false
 	}
-	_, stopped := c.retireContainers(ctx, unit, "")
+	containers, err := c.workUnitContainers(ctx, unit)
+	stopped := false
+	if err == nil {
+		_, stopped = c.retireListedContainers(ctx, unit, "", containers)
+	}
 	if !stopped {
 		if p.assigned(unit).card != nil {
 			c.deferGPUCleanup(unit)
+			// An unavailable list may have left only the previous
+			// snapshot's device. Prefer a fresh, owned worker label.
+			if len(containers) > 1 {
+				p.updateRecoveryDevice(unit, "")
+			} else if len(containers) == 1 && containers[0].Labels[gpuDeviceLabel] != "" {
+				p.updateRecoveryDevice(unit, containers[0].Labels[gpuDeviceLabel])
+			}
 		}
 		return false
 	}
