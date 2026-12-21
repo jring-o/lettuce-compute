@@ -829,9 +829,11 @@ To size your machine:
    deadline is not fetched, and the notice says what would bring it back — usually more
    cores for its tasks. Settings that stretch a run (a lower CPU time limit, a narrower
    schedule) count against the deadline too.
-4. **Changes apply to tasks started afterwards.** When you save a CPU setting while tasks
-   are running, the app says so and offers to restart them with the new settings (see
-   [Restarting a task](#restarting-a-task)).
+4. **Changes apply to tasks started afterwards.** After you change a core setting,
+   the app offers to restart tasks that were already running with a core count
+   outside their new range. Check each task's progress, elapsed time, and deadline
+   before choosing which to [restart](#restarting-a-task). A lower running task
+   limit takes effect as tasks finish. You can leave those tasks running.
 
 ### Network bandwidth
 

@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { render, screen, fireEvent, waitFor, renderHook } from "@testing-library/react";
+import { render, screen, fireEvent, waitFor, renderHook, act } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { SettingsPage, cpuTimeCaption } from "./settings";
 import { defaultCommandResult, invoke, mockManagementApi } from "@tauri-apps/api/core";
@@ -48,13 +48,9 @@ vi.mock("@/components/container-runtime-status", () => ({
   ),
 }));
 
-// The preview of what runs together and the running-tasks note are tested
-// on their own; here they show what the page hands them.
+// The preview of what runs together is tested on its own.
 vi.mock("@/components/run-preview-card", () => ({
   RunPreviewCard: (props: any) => <div data-testid="run-preview-probe" data-refresh={String(props.refreshKey)} />,
-}));
-vi.mock("@/components/restart-running-tasks-note", () => ({
-  RestartRunningTasksNote: (props: any) => <div data-testid="restart-note-probe" data-show={String(props.show)} />,
 }));
 
 import { useConfig } from "@/hooks/use-config";
@@ -1649,16 +1645,41 @@ describe("CPU time setting", () => {
 });
 
 describe("CPU setting saved", () => {
-  it("asks the preview again and offers to restart running tasks once the CPU limit is saved", async () => {
-    const updateConfig = vi.fn(() => Promise.resolve());
+  beforeEach(() => {
+    mockUseMetrics.mockReturnValue({ metrics: null });
+    mockUseSystemMetrics.mockReturnValue({ system: null });
+    mockManagementApi({
+      "GET /api/v1/status": { active_tasks: [
+        { work_unit_id: "running", leaf_id: "leaf-1", leaf_name: "Alpha", cpu_cores: 4, elapsed_seconds: 10 },
+      ] },
+      "GET /api/v1/heads": {
+        machine: noGpuMachine,
+        heads: [{ name: "server", leafs: [{ id: "leaf-1", cpu: { task_cores_min: 1, task_cores_max: 2 } }] }],
+      },
+    });
+  });
+
+  it("refreshes the preview without offering to restart after a running task limit change", async () => {
+    const updateConfig = vi.fn().mockResolvedValue(true);
     mockUseConfig.mockReturnValue({ config: makeConfig(), isLoading: false, updateConfig, toast: null });
-    render(<SettingsPage />);
-    expect(screen.getByTestId("restart-note-probe")).toHaveAttribute("data-show", "false");
+    await act(async () => { render(<SettingsPage />); });
+    const slider = screen.getByText("Running task limit")
+      .parentElement!.parentElement!.querySelector("input[type='range']") as HTMLInputElement;
+    fireEvent.change(slider, { target: { value: "2" } });
+    await waitFor(() => expect(screen.getByTestId("run-preview-probe")).toHaveAttribute("data-refresh", "1"));
+    expect(screen.queryByTestId("restart-running-note")).toBeNull();
+  });
+
+  it("asks the preview again and offers to restart running tasks once the CPU limit is saved", async () => {
+    const updateConfig = vi.fn().mockResolvedValue(true);
+    mockUseConfig.mockReturnValue({ config: makeConfig(), isLoading: false, updateConfig, toast: null });
+    await act(async () => { render(<SettingsPage />); });
+    expect(screen.queryByTestId("restart-running-note")).toBeNull();
     const slider = screen
       .getByText("CPU Cores — for all running tasks together")
       .parentElement!.parentElement!.querySelector("input[type='range']") as HTMLInputElement;
     fireEvent.change(slider, { target: { value: "2" } });
-    await waitFor(() => expect(screen.getByTestId("restart-note-probe")).toHaveAttribute("data-show", "true"));
+    await screen.findByTestId("restart-running-note");
     expect(screen.getByTestId("run-preview-probe")).toHaveAttribute("data-refresh", "1");
     expect(updateConfig).toHaveBeenCalledWith({ resource_limits: expect.objectContaining({ max_cpu_cores: 2 }) });
   });
