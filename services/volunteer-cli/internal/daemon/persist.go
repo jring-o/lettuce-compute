@@ -130,7 +130,22 @@ func saveActiveState(dataDir string, state *PersistedState) error {
 	if err != nil {
 		return fmt.Errorf("marshaling active tasks: %w", err)
 	}
-	return os.WriteFile(activeTasksPath(dataDir), data, 0600)
+	// Never truncate another worker's record when publishing a replacement
+	// before launch. A failed write must leave the previous snapshot intact.
+	f, err := os.CreateTemp(dataDir, ".active-tasks-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	_, writeErr := f.Write(data)
+	closeErr := f.Close()
+	if writeErr != nil {
+		return writeErr
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return os.Rename(f.Name(), activeTasksPath(dataDir))
 }
 
 // LoadActiveState reads previously saved in-progress tasks from disk.

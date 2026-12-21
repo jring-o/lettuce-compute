@@ -168,9 +168,23 @@ func NewSlotManager(maxSlots int, logger *slog.Logger) *SlotManager {
 // The slot goroutine handles: checkpoint restore, run-start (StartWork), execution,
 // cleanup.
 func (sm *SlotManager) StartSlot(ctx context.Context, slotID int, item *PreFetchItem, d *Daemon) error {
+	return sm.startSlot(ctx, slotID, item, d, nil)
+}
+
+// Restarting a saved GPU task needs a durable record of its new device
+// between reservation and launch. Never start if that write failed.
+func (sm *SlotManager) startSlot(ctx context.Context, slotID int, item *PreFetchItem, d *Daemon, beforeLaunch func() error) error {
 	releaseGPU, err := runtime.ReserveGPU(ctx, item.Runtime, item.WU, item.Prep)
 	if err != nil {
 		return err
+	}
+	if beforeLaunch != nil {
+		if err := beforeLaunch(); err != nil {
+			if releaseGPU != nil {
+				releaseGPU()
+			}
+			return err
+		}
 	}
 	slot := sm.slots[slotID]
 	slot.mu.Lock()

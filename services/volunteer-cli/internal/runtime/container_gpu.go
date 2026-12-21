@@ -294,12 +294,22 @@ func (p *GPUReservations) HoldForRecovery(unit, deviceID string) {
 	if p.held == nil {
 		p.held = make(map[string]gpuDevice)
 	}
-	if _, held := p.held[unit]; !held {
+	if device, held := p.held[unit]; !held || (device.card.DeviceID == "" && deviceID != "") {
 		p.held[unit] = gpuDevice{card: &GpuDetectionResult{DeviceID: deviceID}}
+		p.notify()
 	}
 }
 
 func (p *GPUReservations) ReleaseAfterRecovery(unit string) { p.release(unit) }
+
+func (p *GPUReservations) updateRecoveryDevice(unit, id string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if old, held := p.held[unit]; held && old.card.DeviceID != id {
+		p.held[unit] = gpuDevice{card: &GpuDetectionResult{DeviceID: id}}
+		p.notify()
+	}
+}
 
 // PendingGPUCleanup identifies an unresolved container after supervision.
 func (p *GPUReservations) PendingGPUCleanup(unit string) (string, bool) {

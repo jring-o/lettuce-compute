@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"slices"
 	"time"
 
 	"github.com/lettuce-compute/volunteer-cli/internal/runtime"
@@ -27,48 +28,54 @@ func (d *Daemon) keepFailedGPUAdoption(pt PersistedTask, savedAt time.Time, cr *
 	owner := cr.EngineID()
 	pt.GPUEngine = &owner
 	pt.RetireGPU = &gpuRetirement{SavedAt: savedAt}
+	// The engine may have stopped answering between the startup
+	// inventory and adoption. Keep the last known device in that case.
+	d.gpuReservations.HoldForRecovery(pt.WorkUnitID, pt.GPUDeviceID)
 	pt.GPUDeviceID, _ = d.gpuReservations.PendingGPUCleanup(pt.WorkUnitID)
 	d.keepGPUWorker(pt)
 }
 
-// A shutdown snapshot can safely restart on a different engine. Bind the
-// next run to its engine on disk before any slot can create a container.
-// Otherwise a crash during startup could replay the old proof of removal.
-func (d *Daemon) bindStoppedGPUContainers(state *PersistedState) {
-	if d.runtimeRegistry == nil {
-		return
+// A replacement can choose a different card or engine. Record them before
+// launch, retaining the original timestamp and every unvisited worker.
+func (d *Daemon) bindGPUReplacement(state *PersistedState, index int, cr *runtime.ContainerRuntime) error {
+	task := state.Tasks[index]
+	owner := cr.EngineID()
+	task.GPUEngine, task.GPUDeviceID = &owner, cr.GPUDeviceID(task.WorkUnitID)
+	task.ContainerID, task.GPUContainerStopped = "", false
+	snapshot := *state
+	snapshot.Tasks = slices.Clone(state.Tasks)
+	snapshot.Tasks[index] = task
+	snapshot.Tasks = d.withGPURetirements(snapshot.Tasks)
+	if err := saveActiveState(d.cfg.DataDir, &snapshot); err != nil {
+		return err
 	}
-	cr, _ := d.runtimeRegistry.GetRuntime(runtime.RuntimeContainer).(*runtime.ContainerRuntime)
+	state.Tasks[index] = task
+	return nil
+}
+
+// Establish a hold before any restored slot can select a device. Only
+// an empty listing or a previously confirmed stop permits a fresh run.
+func (d *Daemon) protectGPUContainer(ctx context.Context, pt *PersistedTask) bool {
+	cr := d.savedGPUEngine(ctx, *pt)
 	if cr == nil {
-		return
+		return false
+	}
+	container, device, present, err := cr.SavedGPUWorker(ctx, pt.WorkUnitID)
+	if err != nil {
+		return false
 	}
 	owner := cr.EngineID()
-	var launching []int
-	for i := range state.Tasks {
-		pt := &state.Tasks[i]
-		if !pt.GPUContainerStopped || pt.missingGPUFields || pt.RetireGPU != nil {
-			continue
-		}
-		pt.GPUEngine, pt.ContainerID, pt.GPUContainerStopped = &owner, "", false
-		launching = append(launching, i)
+	pt.GPUEngine, pt.GPUDeviceID = &owner, device
+	// An absent or mismatched ID, or a set of twins, cannot be adopted.
+	// RestoreContainer with no ID requires removal of every owned worker.
+	if pt.GPUContainerStopped || container != pt.ContainerID {
+		pt.ContainerID = ""
 	}
-	if len(launching) == 0 {
-		return
+	pt.GPUContainerStopped = !present
+	if present {
+		d.gpuReservations.HoldForRecovery(pt.WorkUnitID, device)
 	}
-	// Preserve the original timestamp for native process identity and
-	// prevent rewriting an incomplete legacy spec as a complete one.
-	for i := range state.Tasks {
-		pt := &state.Tasks[i]
-		if pt.missingGPUFields && pt.RetireGPU == nil {
-			pt.RetireGPU = &gpuRetirement{SavedAt: state.SavedAt}
-		}
-	}
-	if err := saveActiveState(d.cfg.DataDir, state); err != nil {
-		d.logger.Warn("cannot record GPU engine before restart", "error", err)
-		for _, i := range launching {
-			state.Tasks[i].GPUContainerStopped = true
-		}
-	}
+	return true
 }
 
 // A shutdown snapshot can race the final slot cleanup. The cleanup record
@@ -100,6 +107,9 @@ func (d *Daemon) savedGPUEngine(ctx context.Context, pt PersistedTask) *runtime.
 	cr, _ := d.runtimeRegistry.GetRuntime(runtime.RuntimeContainer).(*runtime.ContainerRuntime)
 	if cr == nil {
 		return nil
+	}
+	if pt.GPUContainerStopped && pt.RetireGPU == nil {
+		return cr
 	}
 	if pt.GPUEngine != nil {
 		if *pt.GPUEngine != cr.EngineID() {
@@ -136,6 +146,10 @@ func (d *Daemon) retireSavedGPU(ctx context.Context, pt PersistedTask, savedAt t
 				changed = true
 			}
 			stopped = cr.DiscardResumedUnit(ctx, pt.WorkUnitID)
+			if device, pending := d.gpuReservations.PendingGPUCleanup(pt.WorkUnitID); pending && device != pt.GPUDeviceID {
+				pt.GPUDeviceID = device
+				changed = true
+			}
 		}
 	}
 	if !stopped {
