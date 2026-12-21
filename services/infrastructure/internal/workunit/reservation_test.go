@@ -542,8 +542,9 @@ func TestFindNextAssignable_PlanUsesIndexNoSort(t *testing.T) {
 	for i := 0; i < 500; i++ {
 		mustQueuedWU(t, ctx, repo, leafID)
 	}
-	// ANALYZE so the planner has fresh stats and prefers the index walk.
-	if _, err := pool.Exec(ctx, "ANALYZE work_units"); err != nil {
+	// Earlier tests can leave statistics for hundreds of deleted leaves.
+	// Refresh both sides of the join so the plan reflects this fixture.
+	if _, err := pool.Exec(ctx, "ANALYZE work_units, leafs"); err != nil {
 		t.Fatalf("ANALYZE: %v", err)
 	}
 
