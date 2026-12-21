@@ -5,8 +5,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
-	"strings"
 	"testing"
 	"time"
 
@@ -45,37 +43,62 @@ func startSpinChild(t *testing.T) *spinChild {
 	return sc
 }
 
-func (sc *spinChild) read() (int, bool) {
-	b, err := os.ReadFile(sc.spinFile)
-	if err != nil {
-		return 0, false
+// Wait for a readable sample. An absent or unreadable file is never a
+// baseline from which a stationary counter can appear to advance.
+func (sc *spinChild) read(deadline time.Time) (int64, bool) {
+	for {
+		if fi, err := os.Stat(sc.spinFile); err == nil && fi.Size() > 0 {
+			return fi.Size(), true
+		}
+		if !time.Now().Before(deadline) {
+			return 0, false
+		}
+		time.Sleep(15 * time.Millisecond)
 	}
-	n, err := strconv.Atoi(strings.TrimSpace(string(b)))
-	if err != nil {
-		return 0, false
-	}
-	return n, true
 }
 
 // advanced reports whether the counter strictly increases within timeout.
 func (sc *spinChild) advanced(timeout time.Duration) bool {
-	start, _ := sc.read()
 	deadline := time.Now().Add(timeout)
+	start, ok := sc.read(deadline)
+	if !ok {
+		return false
+	}
 	for time.Now().Before(deadline) {
 		time.Sleep(15 * time.Millisecond)
-		if n, ok := sc.read(); ok && n > start {
+		if n, ok := sc.read(deadline); ok && n > start {
 			return true
 		}
 	}
 	return false
 }
 
-// frozen reports whether the counter fails to advance across the window.
+// Give SIGSTOP time to take effect before starting the full observation
+// window. Never reset the baseline if the child advances during the window.
 func (sc *spinChild) frozen(window time.Duration) bool {
-	a, _ := sc.read()
+	if sc.pid <= 0 || !waitSpinStop(sc.pid, 2*time.Second) {
+		return false
+	}
+	a, ok := sc.read(time.Now().Add(2 * time.Second))
+	if !ok {
+		return false
+	}
 	time.Sleep(window)
-	b, _ := sc.read()
-	return a == b && a != 0
+	b, ok := sc.read(time.Now().Add(2 * time.Second))
+	return ok && a == b && waitSpinStop(sc.pid, 0)
+}
+
+func TestSpinChildFrozenRejectsExitedProcess(t *testing.T) {
+	child := startSpinChild(t)
+	if err := child.cmd.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := child.cmd.Process.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	if child.frozen(150 * time.Millisecond) {
+		t.Fatal("stale counter from an exited child passed the suspension check")
+	}
 }
 
 // daemonForOrphan builds a daemon wired enough to drive resumePersistedTasks against
@@ -167,6 +190,9 @@ func TestResumedOrphan_CoveredBySuspendAll(t *testing.T) {
 	}
 
 	d.slotManager.ResumeAll()
+	if !child.advanced(2 * time.Second) {
+		t.Error("resumed orphan did not advance after ResumeAll")
+	}
 }
 
 // TestResumedOrphan_SuspendedByScheduleGate covers the real defect behind the report:

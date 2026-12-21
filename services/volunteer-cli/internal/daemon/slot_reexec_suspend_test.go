@@ -147,6 +147,7 @@ func TestResumedReexec_SuspendedByScheduleGate(t *testing.T) {
 	var marked bool
 	for time.Now().Before(deadline) {
 		if task, ok := currentTaskByWU(d, "wu-reexec"); ok && task.Suspended {
+			sc.pid = task.ProcessID
 			marked = true
 			break
 		}
