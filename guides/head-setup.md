@@ -788,9 +788,9 @@ asynchronously in batches. For grouped work, it confirms each reservation
 before replying, so two replicas cannot both send related units to one
 contributor. For leaves that require homogeneous redundancy, the head
 records the hardware class in the transaction that commits the first
-successful reservation. It confirms each later copy against that class
-before sending it. Several copies of one unit can run at once (see
-*Redundancy and the dispatch cache* below).
+successful reservation. Before sending each later copy, the head checks
+for a match with that hardware class. Several copies of one unit can
+run at once (see *Redundancy and the dispatch cache* below).
 
 The program for each copy depends on the version the head saved for that
 unit. For new units on a leaf with published versions, the catalog and
