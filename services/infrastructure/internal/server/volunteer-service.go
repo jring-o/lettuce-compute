@@ -2308,6 +2308,26 @@ func (s *volunteerService) StartWork(ctx context.Context, req *lettucev1.StartWo
 		}
 	}
 
+	// The flush above commits both the copy and its program pin. A different
+	// client may now be opening the same profile, even for a running copy.
+	// Check the actual saved declarations before the idempotent Assign.
+	if s.pool != nil {
+		files, held, err := workunit.NewPgxWorkUnitRepository(s.pool).LiveCopySharedArtifacts(ctx, workUnitID, volunteerID)
+		if err != nil {
+			s.logger.Error("failed to check shared files", "method", "StartWork", "error", err)
+			return nil, status.Error(codes.Internal, "failed to check shared files")
+		}
+		if !held {
+			s.logger.Info("StartWork refused: work unit no longer reserved for this volunteer",
+				"work_unit_id", workUnitID, "volunteer_id", volunteerID, "leaf_id", wu.LeafID)
+			return &lettucev1.StartWorkResponse{Ok: false, Message: "work unit no longer reserved for this volunteer"}, nil
+		}
+		if !matchesSharedFiles(files, req.GetSharedArtifacts()) {
+			return nil, status.Error(codes.FailedPrecondition,
+				"saved work is missing or has different shared files. If your build is outdated, run 'lettuce-volunteer update'")
+		}
+	}
+
 	// Run-start: flip THIS volunteer's reserved copy to RUNNING (started_at = NOW),
 	// starting the per-copy deadline clock. Idempotent (Assign uses COALESCE), so a
 	// retried StartWork is a no-op success. The WORK UNIT stays QUEUED so its other
@@ -2337,6 +2357,19 @@ func (s *volunteerService) StartWork(ctx context.Context, req *lettucev1.StartWo
 	s.logger.Info("run-start", "work_unit_id", workUnitID, "volunteer_id", volunteerID, "leaf_id", wu.LeafID)
 
 	return &lettucev1.StartWorkResponse{Ok: true}, nil
+}
+
+func matchesSharedFiles(want []leaf.SharedArtifact, got []*lettucev1.SharedArtifact) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	for i, file := range want {
+		if got[i].GetName() != file.Name || got[i].GetSha256() != file.SHA256 ||
+			got[i].GetSizeBytes() != file.SizeBytes || got[i].GetUrl() != file.URL {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *volunteerService) SaveCheckpoint(ctx context.Context, req *lettucev1.SaveCheckpointRequest) (*lettucev1.SaveCheckpointResponse, error) {

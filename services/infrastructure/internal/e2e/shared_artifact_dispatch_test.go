@@ -13,6 +13,115 @@ import (
 	"google.golang.org/grpc/status"
 )
 
+// The client that opens a saved assignment can be older than the one
+// that fetched it. A release that predates shared files sends only IDs.
+func TestStartWorkRequiresPinnedSharedFiles(t *testing.T) {
+	for _, mode := range []string{"direct", "cached"} {
+		for _, pin := range []string{"snapshot", "version"} {
+			t.Run(mode+"/"+pin, func(t *testing.T) {
+				t.Chdir(t.TempDir())
+				setup := setupHeadsLeafsServer
+				if mode == "cached" {
+					setup = setupHeadsLeafsServerWithCache
+				}
+				env, cleanup := setup(t)
+				defer cleanup()
+				ctx := t.Context()
+				opts := hlDefaultLeafOpts("Pinned files")
+				opts.ExecConfig.SharedArtifacts = []leaf.SharedArtifact{
+					{Name: "mesh", URL: "https://example.org/mesh", SHA256: wasmTestChecksum, SizeBytes: 4096},
+					{Name: "index", URL: "https://example.org/index", SHA256: strings.Repeat("b", 64), SizeBytes: 128},
+				}
+				lf := createHLLeaf(t, env, ctx, createTestUser(t, env.pool, ctx, "pin-owner"), opts)
+				repo := leaf.NewPgxRepository(env.pool)
+				publish := func(label string, config leaf.ExecutionConfig) {
+					t.Helper()
+					v := &leaf.ArtifactVersion{LeafID: lf.ID, VersionLabel: label, RuntimeType: config.Runtime, ExecutionConfig: config}
+					if err := repo.PublishVersion(ctx, v); err != nil {
+						t.Fatal(err)
+					}
+					if err := repo.SetCurrentVersion(ctx, lf.ID, v.ID); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if pin == "version" {
+					publish("files", lf.ExecutionConfig)
+				}
+				generateLeafWUs(t, env, lf.ID, 1)
+				pub := genVolunteerKey(t)
+				vol := registerHLVolunteer(t, env, ctx, pub, "holder")
+				req := &lettucev1.RequestWorkUnitRequest{
+					VolunteerId: vol, PublicKey: pub, LeafIds: []string{lf.ID.String()}, SupportsSharedArtifacts: true,
+				}
+				var unit *lettucev1.WorkUnitAssignment
+				until := time.Now().Add(6 * time.Second)
+				for unit == nil && time.Now().Before(until) {
+					resp, err := env.grpc.RequestWorkUnit(signFor(t, ctx, pub), req)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if len(resp.Assignments) > 0 {
+						unit = resp.Assignments[0]
+						break
+					}
+					time.Sleep(100 * time.Millisecond)
+				}
+				if len(unit.GetExecutionSpec().GetSharedArtifacts()) != 2 {
+					t.Fatalf("expected a reservation with two files, got %v", unit)
+				}
+				old := &lettucev1.StartWorkRequest{WorkUnitId: unit.WorkUnitId, VolunteerId: vol}
+				reject := func(req *lettucev1.StartWorkRequest) {
+					t.Helper()
+					sw, err := env.grpc.StartWork(signFor(t, ctx, pub), req)
+					if sw.GetOk() || status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "lettuce-volunteer update") {
+						t.Errorf("start without pinned files: ok=%v err=%v, want refusal with update hint", sw.GetOk(), err)
+					}
+				}
+				reject(old)
+				// Even a subsequent publication without files cannot change this unit.
+				publish("plain", defaultExecConfig())
+				reject(old)
+				files := unit.GetExecutionSpec().GetSharedArtifacts()
+				start := &lettucev1.StartWorkRequest{WorkUnitId: unit.WorkUnitId, VolunteerId: vol, SharedArtifacts: files[:1]}
+				reject(start)
+				start.SharedArtifacts = []*lettucev1.SharedArtifact{files[0], files[0]}
+				reject(start)
+				start.SharedArtifacts = files
+				digest := files[1].Sha256
+				files[1].Sha256 = strings.Repeat("c", 64)
+				reject(start)
+				files[1].Sha256 = digest
+				clock := func() *time.Time {
+					t.Helper()
+					var started *time.Time
+					if err := env.pool.QueryRow(ctx, `SELECT started_at FROM work_unit_assignment_history
+						WHERE work_unit_id=$1 AND volunteer_id=$2 AND outcome IS NULL`, unit.WorkUnitId, vol).Scan(&started); err != nil {
+						t.Fatal(err)
+					}
+					return started
+				}
+				if clock() != nil {
+					t.Error("refusal started the deadline clock")
+				}
+				accept := func() {
+					t.Helper()
+					sw, err := env.grpc.StartWork(signFor(t, ctx, pub), start)
+					if err != nil || !sw.GetOk() {
+						t.Fatalf("start with original files: %v, %v", sw, err)
+					}
+				}
+				accept()
+				first := clock()
+				reject(old)
+				accept()
+				if again := clock(); first == nil || again == nil || !again.Equal(*first) {
+					t.Errorf("resume changed first start time from %v to %v", first, again)
+				}
+			})
+		}
+	}
+}
+
 func TestSharedArtifactDispatch(t *testing.T) {
 	for _, mode := range []string{"direct", "cached"} {
 		t.Run(mode, func(t *testing.T) {
@@ -104,6 +213,12 @@ func TestSharedArtifactDispatch(t *testing.T) {
 			resp, err = poll(old)
 			if err != nil || len(resp.GetAssignments()) != 1 || resp.Assignments[0].LeafId != plain.ID.String() {
 				t.Fatalf("mixed request: %v, %v, want only the ordinary job", resp, err)
+			}
+			started, err := env.grpc.StartWork(signFor(t, ctx, key), &lettucev1.StartWorkRequest{
+				WorkUnitId: resp.Assignments[0].WorkUnitId, VolunteerId: old.VolunteerId,
+			})
+			if err != nil || !started.GetOk() {
+				t.Fatalf("ordinary job with old client: %v, %v", started, err)
 			}
 
 			old.SupportsSharedArtifacts = true

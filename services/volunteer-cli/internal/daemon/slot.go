@@ -424,15 +424,21 @@ func (sm *SlotManager) runSlot(ctx context.Context, slot *ExecutionSlot, item *P
 	// terminally, the head has already re-staged it (its reservation lapsed while
 	// it sat in the buffer, or it was reassigned). We DROP it instead of wasting an
 	// execution: cancel the (unused) exec context and return errStartWorkDropped so
-	// handleSlotResult skips submission. This relocates the removed Heartbeat
-	// fast-path's #20 reassigned-out drop to run-start. Signing is handled by the
-	// client's signing interceptor, so the request carries only the IDs.
+	// handleSlotResult skips submission. A saved task can also be missing files
+	// after a change of client. Report the declarations this slot actually has,
+	// including on resume when the original assignment message is gone.
 	if d != nil && conn != nil && conn.Client != nil {
-		swCtx, swCancel := context.WithTimeout(execCtx, startWorkTimeout)
-		swResp, swErr := conn.Client.StartWork(swCtx, &lettucev1.StartWorkRequest{
+		req := &lettucev1.StartWorkRequest{
 			WorkUnitId:  wu.ID,
 			VolunteerId: conn.VolunteerID,
-		})
+		}
+		for _, file := range wu.ExecutionSpec.SharedArtifacts {
+			req.SharedArtifacts = append(req.SharedArtifacts, &lettucev1.SharedArtifact{
+				Name: file.Name, Url: file.URL, Sha256: file.SHA256, SizeBytes: file.SizeBytes,
+			})
+		}
+		swCtx, swCancel := context.WithTimeout(execCtx, startWorkTimeout)
+		swResp, swErr := conn.Client.StartWork(swCtx, req)
 		swCancel()
 		if swErr != nil {
 			// A terminal rejection (NotFound/FailedPrecondition/PermissionDenied/

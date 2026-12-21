@@ -1273,6 +1273,24 @@ func assignableFromSQL() string {
 		  `
 }
 
+// LiveCopySharedArtifacts reads just the files from the program selected by
+// dispatch. A start can follow a new publication or a change of client.
+// Only a holder can learn whether the program needs files.
+func (r *PgxWorkUnitRepository) LiveCopySharedArtifacts(ctx context.Context, unitID, volunteerID types.ID) ([]leaf.SharedArtifact, bool, error) {
+	var files []leaf.SharedArtifact
+	err := r.db.QueryRow(ctx, `
+		SELECT (`+effectiveProgramSQL+`)->'shared_artifacts'
+		FROM work_units wu
+		JOIN leafs l ON l.id = wu.leaf_id
+		JOIN work_unit_assignment_history h ON h.work_unit_id = wu.id
+		WHERE wu.id = $1 AND h.volunteer_id = $2 AND h.outcome IS NULL`,
+		unitID, volunteerID).Scan(&files)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, false, nil
+	}
+	return files, err == nil, err
+}
+
 // NeedsSharedArtifactUpdate checks an empty reply without locking or claiming
 // any work. Older clients stop polling the whole head on an update error,
 // even when they asked for just one leaf. Keep them polling while any public

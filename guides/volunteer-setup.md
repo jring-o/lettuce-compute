@@ -1215,5 +1215,11 @@ below and restart the daemon.
 ./lettuce-volunteer update     # downloads + verifies the latest release, then restart the daemon
 ```
 
+If the desktop app and CLI share a data directory, update both before
+switching between them. An older build can lose the file list when it
+opens a saved task. The head checks that list against the assigned
+program on every start and resume. It refuses the start if the files
+differ. Finish buffered and running tasks before downgrading.
+
 If you hit a problem this guide doesn't cover, run `lettuce-volunteer doctor`,
 then attach `~/.lettuce/logs/volunteer.log` when you report it.

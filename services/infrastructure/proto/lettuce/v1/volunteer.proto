@@ -273,6 +273,9 @@ message SubmitResultResponse {
 message StartWorkRequest {
   string work_unit_id = 1;
   string volunteer_id = 2;
+  // Echo the files in the local execution spec, in assignment order, on
+  // every start and resume. A different build may have saved the task.
+  repeated SharedArtifact shared_artifacts = 3;
 }
 
 message StartWorkResponse {
