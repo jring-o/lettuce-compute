@@ -37,6 +37,7 @@ describe("ActiveTaskTable", () => {
   let onRowClick: ReturnType<typeof vi.fn>;
 
   beforeEach(() => {
+    localStorage.removeItem("lettuce-task-sort");
     actions = makeActions();
     onRowClick = vi.fn();
   });

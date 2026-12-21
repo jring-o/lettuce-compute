@@ -1,5 +1,6 @@
 import { useState, useMemo } from "react";
 import { TaskContextMenu, type TaskActions } from "./task-context-menu";
+import { useTaskPreference } from "./use-task-preference";
 import { STATUS_DOT_COLOR, STATUS_TEXT_SHORT } from "./task-status";
 import { cn, formatDuration } from "@/lib/utils";
 import type { ActiveTaskInfo } from "@/api/client";
@@ -56,10 +57,11 @@ export function ActiveTaskTable({
   actions: TaskActions;
   onRowClick: (task: ActiveTaskInfo) => void;
 }) {
-  const [sort, setSort] = useState<{ column: SortColumn; direction: SortDirection }>({
-    column: "leaf_name",
-    direction: "asc",
-  });
+  const [sort, setSort] = useTaskPreference<{ column: SortColumn; direction: SortDirection }>(
+    "lettuce-task-sort",
+    { column: "leaf_name", direction: "asc" },
+    (s) => COLUMNS.some((c) => c.key === s.column) && (s.direction === "asc" || s.direction === "desc"),
+  );
   const [contextMenu, setContextMenu] = useState<{ task: ActiveTaskInfo; x: number; y: number } | null>(null);
 
   const sorted = useMemo(() => {

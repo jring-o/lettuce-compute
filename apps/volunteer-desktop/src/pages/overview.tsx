@@ -14,6 +14,8 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { TaskContextMenu, type TaskActions } from "@/components/tasks/task-context-menu";
 import { ActiveTaskTable } from "@/components/tasks/active-task-table";
+import { useTaskPreference } from "@/components/tasks/use-task-preference";
+import { isLeafFailing } from "@/lib/leaf-failures";
 import { TaskDetailPanel } from "@/components/tasks/task-detail-panel";
 import { TaskFilters, applyTaskFilters, isQueuedTask, type TaskFilterState } from "@/components/tasks/task-filters";
 import { STATUS_DOT_COLOR, STATUS_TEXT, RUNTIME_BADGE } from "@/components/tasks/task-status";
@@ -325,7 +327,8 @@ function CreditBreakdownSection({ credit }: { credit: CreditSummary }) {
 }
 
 /** Leaves whose work units keep failing here, from `status.failing_leafs`. */
-function FailingLeafsSection({ failing }: { failing: FailingLeaf[] }) {
+function FailingLeafsSection({ history }: { history: FailingLeaf[] }) {
+  const failing = history.filter(isLeafFailing);
   if (failing.length === 0) return null;
   return (
     <section className="space-y-2" aria-label="Failing on this machine">
@@ -426,11 +429,19 @@ export function OverviewPage() {
   const clientVersion = status?.client_version ?? cliVersion;
 
   const [detailTaskId, setDetailTaskId] = useState<string | null>(null);
-  const [filters, setFilters] = useState<TaskFilterState>({
-    leafName: null,
-    status: "all",
-    showQueued: false,
-  });
+  const [filters, setFilters] = useTaskPreference<TaskFilterState>(
+    "lettuce-task-filters",
+    { leafName: null, status: "all", showQueued: false },
+    (f) => (f.leafName === null || typeof f.leafName === "string")
+      && ["all", "running", "suspended", "error"].includes(f.status)
+      && typeof f.showQueued === "boolean",
+  );
+  useEffect(() => {
+    // Wait for the first real snapshot before dropping a saved leaf.
+    if (status && filters.leafName && !status.active_tasks?.some((t) => t.leaf_name === filters.leafName)) {
+      setFilters({ ...filters, leafName: null });
+    }
+  }, [status, filters, setFilters]);
 
   const [viewMode, setViewMode] = useState<ViewMode>(() => {
     const stored = localStorage.getItem(VIEW_MODE_KEY);
@@ -631,7 +642,7 @@ export function OverviewPage() {
 
       <NoticesPanel />
 
-      <FailingLeafsSection failing={status?.failing_leafs ?? []} />
+      <FailingLeafsSection history={status?.failing_leafs ?? []} />
 
       {/* Active tasks */}
       <div className="space-y-3">

@@ -615,6 +615,17 @@ describe("LeafCard", () => {
     );
   });
 
+  it("clears a recovered leaf's warning but keeps a paused leaf visible", () => {
+    const failures = {
+      leaf_id: "leaf-1", leaf_name: "Prime Gap Study",
+      consecutive_failures: 0, total_failures: 1, paused: false,
+    };
+    const { rerender } = render(<LeafCard leaf={makeLeaf({ failures })} {...defaultProps} />);
+    expect(screen.queryByText(/Failing on this machine/)).not.toBeInTheDocument();
+    rerender(<LeafCard leaf={makeLeaf({ failures: { ...failures, paused: true } })} {...defaultProps} />);
+    expect(screen.getByText(/Failing on this machine/)).toHaveTextContent("Paused here");
+  });
+
   it("shows failures that have not paused the leaf without a pause time", () => {
     render(
       <LeafCard

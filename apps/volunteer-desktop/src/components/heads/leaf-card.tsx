@@ -2,6 +2,7 @@ import { useState } from "react";
 import { emit } from "@tauri-apps/api/event";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { cn, formatExactMb } from "@/lib/utils";
+import { isLeafFailing } from "@/lib/leaf-failures";
 import { WeightSlider } from "./weight-slider";
 import type { LeafInfo, ContainerRuntimeStatus, MachineCapabilities } from "@/api/client";
 import {
@@ -279,7 +280,7 @@ export function LeafCard({
             </div>
           )}
 
-          {failures && failures.total_failures > 0 && (
+          {failures && isLeafFailing(failures) && (
             <p className="text-xs text-red-600 dark:text-red-400 mt-0.5">
               Failing on this machine: {failures.consecutive_failures} in a row,{" "}
               {failures.total_failures} total
