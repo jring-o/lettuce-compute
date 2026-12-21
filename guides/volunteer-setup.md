@@ -285,11 +285,6 @@ work files.
   and partial transfers once toward disk usage. Before using a complete
   file, the client checks the digest.
 
-  Older clients can still receive jobs without shared files. To receive
-  jobs that require them, run `lettuce-volunteer update` on each machine.
-  Restart the daemon to begin using the updated client. Desktop users can update the app
-  to get the bundled client.
-
   The daemon stays idle when no enabled leaf has enough disk space.
   It logs one warning with the numbers and an example leaf. With enough
   space for only some leaves, the daemon runs those that fit.
@@ -1187,6 +1182,12 @@ own weight.
 > you're eligible for.
 
 ## Updating
+
+Older clients can still receive jobs without shared files. If the head
+reports that your build is outdated for work requiring shared files,
+update the client on each machine. Desktop users can update the app
+to get the bundled client. For the standalone CLI, run the command
+below and restart the daemon.
 
 ```bash
 ./lettuce-volunteer update     # downloads + verifies the latest release, then restart the daemon
