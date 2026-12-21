@@ -131,14 +131,14 @@ describe("volunteer-worker", () => {
   });
 
   // Wait for the worker's reply rather than timing an asynchronous digest.
-  function execute(workUnit: WorkUnitResponse): Promise<WorkerToMainMessage> {
+  function execute(workUnit: WorkUnitResponse, gpuEnabled = false): Promise<WorkerToMainMessage> {
     return new Promise((resolve) => {
       (self.postMessage as jest.Mock).mockImplementationOnce((msg: WorkerToMainMessage) => {
         postedMessages.push(msg);
         resolve(msg);
       });
       onMessageHandler!({
-        data: { type: "execute", workUnit, gpuEnabled: false },
+        data: { type: "execute", workUnit, gpuEnabled },
       } as MessageEvent<MainToWorkerMessage>);
     });
   }
@@ -174,6 +174,78 @@ describe("volunteer-worker", () => {
     expect(await execute(makeWorkUnit())).toMatchObject({ type: "error", fatal: true, message: expect.stringMatching(/checksum/i) });
     expect(mockWasmInstance.exports._start).toHaveBeenCalledTimes(2);
     expect(WebAssembly.compile).toHaveBeenCalledTimes(1);
+  });
+
+  describe("external WebGPU results", () => {
+    const dispatchGPUCompute = jest.fn();
+    const gpuUnit = () => {
+      const unit = makeWorkUnit();
+      unit.execution_spec.gpu_required = true;
+      unit.execution_spec.binaries.wgsl = "https://example.org/compute.wgsl";
+      return unit;
+    };
+
+    let gpuInput: Uint8Array | null;
+    beforeEach(async () => {
+      dispatchGPUCompute.mockReset();
+      jest.doMock("../webgpu-dispatch", () => ({ dispatchGPUCompute }));
+      await loadWorker();
+      gpuInput = Uint8Array.of(3);
+      const { BrowserWASI } = await import("../wasi-shim");
+      jest.spyOn(BrowserWASI.prototype, "getFileContents").mockImplementation((path) => {
+        if (path === "/work/gpu_input.bin") return gpuInput;
+        if (path === "/work/output.dat") return Uint8Array.of(7);
+        return null;
+      });
+      jest.spyOn(BrowserWASI.prototype, "getStdout").mockReturnValue(Uint8Array.of(5));
+    });
+
+    afterEach(() => {
+      jest.restoreAllMocks();
+      jest.dontMock("../webgpu-dispatch");
+    });
+
+    it("hashes and submits only the exact JSON encoded shader answers", async () => {
+      for (const answer of [41, 99]) {
+        const bytes = Uint8Array.of(answer);
+        dispatchGPUCompute.mockResolvedValueOnce(bytes);
+        const unit = gpuUnit();
+        unit.execution_spec.binaries.wgsl = "https://example.org/" + answer + ".wgsl";
+        const msg = await execute(unit, true);
+        if (msg.type !== "result") throw new Error(JSON.stringify(msg));
+        const expected = Buffer.from(JSON.stringify({ gpu_output_base64: Buffer.from(bytes).toString("base64") }));
+        expect(Buffer.from(msg.output)).toEqual(expected);
+        expect(msg.checksum).toBe(createHash("sha256").update(expected).digest("hex"));
+      }
+      expect(dispatchGPUCompute).toHaveBeenCalledTimes(2);
+      expect(mockWasmInstance.exports._start).toHaveBeenCalledTimes(2);
+    });
+
+    it("never falls back to CPU output if GPU work is disabled or has no input", async () => {
+      expect(await execute(gpuUnit())).toMatchObject({ type: "error", fatal: true });
+      gpuInput = null;
+      expect(await execute(gpuUnit(), true)).toMatchObject({ type: "error", fatal: true });
+      gpuInput = new Uint8Array(0);
+      expect(await execute(gpuUnit(), true)).toMatchObject({ type: "error", fatal: true });
+      expect(dispatchGPUCompute).not.toHaveBeenCalled();
+    });
+
+    it("rejects a blank shader or a failed dispatch", async () => {
+      const unit = gpuUnit();
+      unit.execution_spec.binaries.wgsl = "";
+      expect(await execute(unit, true)).toMatchObject({ type: "error", fatal: true });
+      expect(dispatchGPUCompute).not.toHaveBeenCalled();
+      dispatchGPUCompute.mockRejectedValueOnce(new Error("invalid shader"));
+      expect(await execute(gpuUnit(), true)).toMatchObject({ type: "error", fatal: true, message: expect.stringMatching(/invalid shader/) });
+    });
+
+    it("keeps the CPU file and checksum on a CPU job even with GPU enabled", async () => {
+      const msg = await execute(makeWorkUnit(), true);
+      if (msg.type !== "result") throw new Error(JSON.stringify(msg));
+      expect(Buffer.from(msg.output)).toEqual(Buffer.from([7]));
+      expect(msg.checksum).toBe(createHash("sha256").update(Buffer.from([7])).digest("hex"));
+      expect(dispatchGPUCompute).not.toHaveBeenCalled();
+    });
   });
 
   it("posts error when work unit has no WASM binary URL", async () => {

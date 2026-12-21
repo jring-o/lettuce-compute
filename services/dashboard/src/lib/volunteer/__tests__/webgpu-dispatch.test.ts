@@ -125,7 +125,11 @@ describe("WebGPU Dispatch", () => {
       ).rejects.toThrow("No WebGPU adapter found");
     });
 
-    it("runs full GPU pipeline with mocked device", async () => {
+    it.each([
+      { outputSize: 4, validationError: null },
+      { outputSize: 3, validationError: null },
+      { outputSize: 4, validationError: { message: "invalid WGSL" } },
+    ])("checks WebGPU validation and returns only logical bytes: %j", async ({ outputSize, validationError }) => {
       const mockResultData = new Uint8Array([10, 20, 30, 40]);
 
       const mockStagingBuffer = {
@@ -160,6 +164,8 @@ describe("WebGPU Dispatch", () => {
 
       const mockShaderModule = {};
       const mockDevice = {
+        pushErrorScope: jest.fn(),
+        popErrorScope: jest.fn().mockResolvedValue(validationError),
         createShaderModule: jest.fn().mockReturnValue(mockShaderModule),
         createComputePipeline: jest.fn().mockReturnValue(mockPipeline),
         createBuffer: jest
@@ -215,13 +221,27 @@ describe("WebGPU Dispatch", () => {
       global.fetch = mockFetch;
 
       const inputData = new Uint8Array([1, 2, 3]);
-      const result = await dispatchGPUCompute({
+      const dispatch = dispatchGPUCompute({
         wgslShaderUrl: "http://example.com/shader.wgsl",
         inputData,
-        outputSize: 4,
+        outputSize,
       });
 
-      expect(result).toEqual(mockResultData);
+      if (validationError) {
+        await expect(dispatch).rejects.toThrow(validationError.message);
+        expect(mockStagingBuffer.mapAsync).not.toHaveBeenCalled();
+        expect(mockDevice.destroy).toHaveBeenCalled();
+        return;
+      }
+      expect(await dispatch).toEqual(mockResultData.slice(0, outputSize));
+      expect(mockDevice.queue.writeBuffer).toHaveBeenCalledWith(
+        mockInputBuffer, 0, Uint8Array.of(1, 2, 3, 0)
+      );
+      expect(mockEncoder.copyBufferToBuffer).toHaveBeenCalledWith(
+        mockOutputBuffer, 0, mockStagingBuffer, 0, 4
+      );
+      expect(mockDevice.pushErrorScope).toHaveBeenCalledWith("validation");
+      expect(mockDevice.popErrorScope).toHaveBeenCalled();
 
       // Verify GPU pipeline was correctly orchestrated.
       expect(mockDevice.createShaderModule).toHaveBeenCalledWith({
