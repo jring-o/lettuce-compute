@@ -58,7 +58,7 @@ export function useConfig() {
 
   const updateConfig = useCallback(
     async (partial: ConfigUpdate) => {
-      if (!client) return;
+      if (!client) return false;
       setSaving(true);
       try {
         const resp = await client.updateConfig(partial);
@@ -70,11 +70,13 @@ export function useConfig() {
         refetch();
         setToast("Saved");
         setTimeout(() => setToast(null), 2000);
+        return true;
       } catch (err) {
         setToast(
           err instanceof Error ? `Error: ${err.message}` : "Save failed"
         );
         setTimeout(() => setToast(null), 3000);
+        return false;
       } finally {
         setSaving(false);
       }

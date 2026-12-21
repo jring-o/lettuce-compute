@@ -51,6 +51,8 @@ export type RuntimeType = "native" | "container" | "wasm";
 
 export interface ActiveTaskInfo {
   work_unit_id: string;
+  /** Stable even if two heads publish leaves with the same name. */
+  leaf_id?: string;
   leaf_name: string;
   progress_pct: number;
   /** Seconds actually run under a live daemon (excludes time the daemon was stopped). */

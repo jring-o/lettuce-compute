@@ -172,6 +172,7 @@ type QueuedTaskInfo struct {
 // ActiveTaskInfo describes an in-progress work unit.
 type ActiveTaskInfo struct {
 	WorkUnitID            string  `json:"work_unit_id"`
+	LeafID                string  `json:"leaf_id"`
 	LeafName              string  `json:"leaf_name"`
 	ProgressPct           int     `json:"progress_pct"`
 	ElapsedSeconds        int     `json:"elapsed_seconds"`
@@ -269,6 +270,7 @@ func (b *DaemonBridge) buildActiveTaskInfoUnder(t daemon.CurrentTask, pauseReaso
 
 	info := ActiveTaskInfo{
 		WorkUnitID:            t.WorkUnitID,
+		LeafID:                t.LeafID,
 		LeafName:              b.resolveLeafName(t.LeafID),
 		WorkDir:               t.WorkDir,
 		CheckpointSequence:    t.CheckpointSequence,
