@@ -379,6 +379,14 @@ func (sm *SlotManager) runSlot(ctx context.Context, slot *ExecutionSlot, item *P
 		}()
 	}
 
+	// A resumed native process reserved its physical device before being
+	// unfrozen. Release on normal completion and a refused start alike.
+	if prep != nil && prep.OrphanPID > 0 && wu.ExecutionSpec.GPURequired {
+		if nr, ok := rt.(*runtime.NativeRuntime); ok {
+			defer nr.ReleaseGPU(wu.ID)
+		}
+	}
+
 	// Run-start: the slot is now actually executing a unit pulled from the work
 	// buffer. With per-task heartbeats removed, the head's QUEUED -> ASSIGNED
 	// transition (and the deadline clock start) is performed by an explicit
@@ -956,6 +964,9 @@ func (sm *SlotManager) GetActivePersistableTasks() []PersistedTask {
 			}
 			if slot.processHandle != nil {
 				pt.PID = slot.processHandle.PID()
+				if nr, ok := slot.rt.(*runtime.NativeRuntime); ok && pt.PID > 0 && slot.wu.ExecutionSpec.GPURequired {
+					pt.GPUDeviceID, pt.GPUGrantMB = nr.GPUGrant(slot.wu.ID)
+				}
 				if h, ok := slot.processHandle.(*containerProcessHandle); ok {
 					pt.ContainerID = h.ContainerID()
 				}

@@ -349,6 +349,9 @@ message GpuInfo {
   int32 vram_mb = 3;
   int32 max_vram_pct = 4;
   string compute_capability = 5;
+  // Runtimes that can bind this specific enabled device. No entries means
+  // the client cannot guarantee placement. Runtime trust is checked separately.
+  repeated string supported_runtimes = 6;
 }
 
 message ExecutionMetadata {
@@ -380,6 +383,20 @@ message ExecutionSpec {
   // runtime leafs a checksum is REQUIRED for every binaries entry; for
   // wasm/viz/container it is optional but verified when present.
   map<string, string> binary_checksums = 8;
+  // Immutable named inputs shared across work units. The client verifies
+  // the size and SHA-256 before exposing each file read-only.
+  repeated SharedArtifact shared_artifacts = 9;
+  // Match the same physical card at dispatch, local admission and resume.
+  // Its configured VRAM allowance must cover the minimum.
+  int32 min_gpu_vram_mb = 10;
+  string gpu_compute_capability = 11;
+}
+
+message SharedArtifact {
+  string name = 1;       // safe, single-segment file name
+  string url = 2;        // HTTPS download URL
+  string sha256 = 3;     // required 64-char lowercase hex SHA-256 digest
+  int64 size_bytes = 4;  // optional expected byte size (0 = bounded by DefaultMaxSharedArtifactBytes)
 }
 
 // LeafResourceRequirements is what a leaf demands of a MACHINE, as distinct from

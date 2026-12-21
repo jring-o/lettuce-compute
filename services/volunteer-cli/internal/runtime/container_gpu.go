@@ -12,37 +12,26 @@ import (
 )
 
 const gpuDeviceLabel = "lettuce.gpu-device"
+const gpuGrantLabel = "lettuce.gpu-vram-mb"
 
-// A container owns a physical device until supervision (including removal)
+// A native process or container owns its physical device until supervision
 // finishes. Reservations survive both a settings refresh and reconnection
-// to the engine. Only the local container label uses the device identity.
-type ContainerGPUs struct {
-	mu      sync.Mutex
-	cards   []containerGPU
-	held    map[string]containerGPU // work unit ID -> physical device
-	changed chan struct{}
+// to the engine. Device identities never travel to a head.
+type GPUReservations struct {
+	mu          sync.Mutex
+	cards       []gpuDevice
+	nativeCards []gpuDevice
+	held        map[string]gpuDevice // work unit ID -> physical device
+	changed     chan struct{}
 }
 
-type containerGPU struct {
+type gpuDevice struct {
 	card       *GpuDetectionResult
 	renderNode string
 }
 
-// UseContainerGPUs wires a daemon's reservations before publishing a runtime.
-func (c *ContainerRuntime) UseContainerGPUs(pool *ContainerGPUs) { c.gpuPool = pool }
-
-// ContainerBackendSupportsGPU is independent of detection. Detecting a card
-// such as an Apple GPU does not imply it is visible inside a Linux VM.
-func ContainerBackendSupportsGPU(goos string, backend ContainerBackend, engine, vendor string) bool {
-	switch goos {
-	case "linux":
-		return vendor == "nvidia" || vendor == "amd"
-	case "windows":
-		return backend == BackendDocker && !strings.EqualFold(engine, "podman") && vendor == "nvidia"
-	default:
-		return false
-	}
-}
+// UseGPUReservations wires a daemon's reservations before publishing a runtime.
+func (c *ContainerRuntime) UseGPUReservations(pool *GPUReservations) { c.gpuPool = pool }
 
 var pciBusPattern = regexp.MustCompile("^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}[.][0-7]$")
 var renderNodePattern = regexp.MustCompile("^renderD[0-9]+$")
@@ -78,13 +67,13 @@ func (c *ContainerRuntime) SetGPUs(gpus []*GpuDetectionResult) {
 	if c.gpuReadlink != nil {
 		readlink = c.gpuReadlink
 	}
-	var cards []containerGPU
+	var cards []gpuDevice
 	for _, g := range IndexedGPUs(gpus) {
 		if !ContainerBackendSupportsGPU(goos, c.backend, c.engine, g.Vendor) {
 			c.logger.Warn("GPU passthrough unavailable on this container backend", "vendor", g.Vendor, "platform", goos, "backend", c.backend, "engine", c.engine)
 			continue
 		}
-		device := containerGPU{card: g}
+		device := gpuDevice{card: g}
 		if g.Vendor == "amd" {
 			render, err := amdRenderNode(g.PCIBus, readlink)
 			if err != nil {
@@ -102,19 +91,39 @@ func (c *ContainerRuntime) SetGPUs(gpus []*GpuDetectionResult) {
 	p.notify()
 }
 
-func (p *ContainerGPUs) notify() {
+func (p *GPUReservations) notify() {
 	if p.changed != nil {
 		close(p.changed)
 		p.changed = nil
 	}
 }
 
-// find returns a free device and whether a suitable device exists at all.
-// Callers hold mu. A resume requires the exact device on the container label.
-func (p *ContainerGPUs) find(vendor, id string) (containerGPU, bool) {
-	vendor = strings.TrimSpace(vendor)
+func (g *GpuDetectionResult) allowedVRAMMB() int64 {
+	if g.MaxVRAMPct <= 0 || g.MaxVRAMPct > 100 || g.VRAMMB <= 0 {
+		return 0
+	}
+	return int64(g.VRAMMB) * int64(g.MaxVRAMPct) / 100
+}
+
+// find returns a free device and whether any card satisfies all constraints.
+// Callers hold mu. A resume also requires the exact original device.
+func (p *GPUReservations) find(kind string, spec ExecutionSpec, id string) (gpuDevice, bool) {
+	vendor := strings.TrimSpace(spec.GPUType)
+	if strings.EqualFold(vendor, "metal") {
+		vendor = "apple"
+	}
+	cards := p.cards
+	if kind == RuntimeNative {
+		cards = p.nativeCards
+	}
 	matched := false
-	for _, d := range p.cards {
+	for _, d := range cards {
+		if spec.MinGPUVRAMMB < 0 || d.card.allowedVRAMMB() < int64(spec.MinGPUVRAMMB) {
+			continue
+		}
+		if spec.GPUComputeCapability != "" && d.card.ComputeCapability != spec.GPUComputeCapability {
+			continue
+		}
 		if id != "" && d.card.DeviceID != id {
 			continue
 		}
@@ -133,44 +142,55 @@ func (p *ContainerGPUs) find(vendor, id string) (containerGPU, bool) {
 			return d, true
 		}
 	}
-	return containerGPU{}, matched
+	return gpuDevice{}, matched
 }
 
 // CanPassGPU ignores current occupancy at fetch time. Admission can additionally
 // require a free card, e.g. when only the machine's other vendor is idle.
 func (c *ContainerRuntime) CanPassGPU(vendor string, requireFree bool) bool {
-	p := c.gpuPool
+	return c.CanRunGPU(ExecutionSpec{GPUType: vendor}, requireFree)
+}
+
+func (c *ContainerRuntime) CanRunGPU(spec ExecutionSpec, requireFree bool) bool {
+	return c.gpuPool.canRun(RuntimeContainer, spec, "", requireFree)
+}
+
+func (c *ContainerRuntime) SupportsGPU(id string) bool {
+	return c.gpuPool.canRun(RuntimeContainer, ExecutionSpec{}, id, false)
+}
+
+func (p *GPUReservations) canRun(kind string, spec ExecutionSpec, id string, requireFree bool) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	device, matched := p.find(vendor, "")
+	device, matched := p.find(kind, spec, id)
 	return matched && (!requireFree || device.card != nil)
 }
 
 // acquire serializes selection with reservation. Two slots can pass admission
 // together, so wait for a matching card rather than failing the second unit.
-func (p *ContainerGPUs) acquire(ctx context.Context, unit, vendor, id string) (containerGPU, error) {
+func (p *GPUReservations) acquire(ctx context.Context, unit, kind string, spec ExecutionSpec, id string) (gpuDevice, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for {
 		if err := ctx.Err(); err != nil {
-			return containerGPU{}, err
+			return gpuDevice{}, err
 		}
 		if _, ok := p.held[unit]; ok {
-			return containerGPU{}, fmt.Errorf("GPU already assigned to this work unit")
+			return gpuDevice{}, fmt.Errorf("GPU already assigned to this work unit")
 		}
-		device, matched := p.find(vendor, id)
+		device, matched := p.find(kind, spec, id)
 		if device.card != nil {
 			if p.held == nil {
-				p.held = make(map[string]containerGPU)
+				p.held = make(map[string]gpuDevice)
 			}
 			p.held[unit] = device
 			return device, nil
 		}
 		if !matched {
-			return containerGPU{}, fmt.Errorf("work unit requires GPU but no matching GPU found with container passthrough (type %q)", vendor)
+			return gpuDevice{}, fmt.Errorf("work unit requires GPU but no matching GPU found for %s (type %q, minimum %d MB, capability %q)", kind, spec.GPUType, spec.MinGPUVRAMMB, spec.GPUComputeCapability)
 		}
 		if id != "" {
-			return containerGPU{}, fmt.Errorf("persisted GPU is already in use")
+			return gpuDevice{}, fmt.Errorf("persisted GPU is already in use")
 		}
 		if p.changed == nil {
 			p.changed = make(chan struct{})
@@ -185,13 +205,13 @@ func (p *ContainerGPUs) acquire(ctx context.Context, unit, vendor, id string) (c
 	}
 }
 
-func (p *ContainerGPUs) assigned(unit string) containerGPU {
+func (p *GPUReservations) assigned(unit string) gpuDevice {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.held[unit]
 }
 
-func (p *ContainerGPUs) release(unit string) {
+func (p *GPUReservations) release(unit string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if _, ok := p.held[unit]; ok {

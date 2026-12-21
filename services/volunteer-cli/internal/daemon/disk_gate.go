@@ -52,6 +52,28 @@ const DiskFloorMB = 2048
 // this, never the full allowance.
 const cachedImageWorkspaceHeadroomMB = 10 * 1024 // 10 GB
 
+// cachedArtifactWorkspaceFloorMB is the minimum per-unit workspace headroom kept
+// after deducting already-cached shared_artifacts from a leaf's declared disk
+// need. Shared artifacts live under {dataDir}/cache/artifacts/<sha256> and are
+// already counted inside DirSizeMB(dataDir), so re-counting them in incremental
+// need would double-bill large shared files on every subsequent unit.
+const cachedArtifactWorkspaceFloorMB int64 = 1024 // 1 GB
+
+func adjustNeedForCachedArtifacts(needMB, cachedArtifactMB int64) int64 {
+	if cachedArtifactMB <= 0 {
+		return needMB
+	}
+	floor := cachedArtifactWorkspaceFloorMB
+	if needMB < floor {
+		floor = needMB
+	}
+	rem := needMB - cachedArtifactMB
+	if rem < floor {
+		return floor
+	}
+	return rem
+}
+
 // imageCacheCheckTTL bounds how often the disk gate probes the container
 // backend for image presence, so a disk-gated daemon doesn't spawn an "image
 // exists" call on every loop iteration.
@@ -101,29 +123,41 @@ func leafDiskNeedMB(leaf CachedLeafInfo) int64 {
 // container image-store volume (0 = the store is not gated, i.e. no fresh pull
 // is needed). Shared with doctor (TODO #24).
 func LeafDiskThresholds(needMB int64, isContainer, imageCached bool) (dataDirMB, storeMB int64) {
+	return LeafDiskThresholdsWithCachedArtifacts(needMB, isContainer, imageCached, 0)
+}
+
+// LeafDiskThresholdsWithCachedArtifacts computes free-space thresholds after
+// crediting shared_artifacts bytes already cached in {dataDir}/cache/artifacts.
+func LeafDiskThresholdsWithCachedArtifacts(needMB int64, isContainer, imageCached bool, cachedArtifactMB int64) (dataDirMB, storeMB int64) {
+	effNeed := adjustNeedForCachedArtifacts(needMB, cachedArtifactMB)
 	if isContainer && imageCached {
-		ws := needMB
+		ws := effNeed
 		if ws > cachedImageWorkspaceHeadroomMB {
 			ws = cachedImageWorkspaceHeadroomMB
 		}
 		return ws + DiskFloorMB, 0
 	}
 	if isContainer {
-		return needMB + DiskFloorMB, needMB + DiskFloorMB
+		return effNeed + DiskFloorMB, effNeed + DiskFloorMB
 	}
-	return needMB + DiskFloorMB, 0
+	return effNeed + DiskFloorMB, 0
 }
 
 // leafIncrementalNeedMB is the budget-side counterpart of LeafDiskThresholds:
 // how much NEW space running this leaf can consume. A cached image is already
 // counted inside the measured usage, so only the workspace is incremental.
 func leafIncrementalNeedMB(needMB int64, isContainer, imageCached bool) int64 {
+	return leafIncrementalNeedWithCachedArtifacts(needMB, isContainer, imageCached, 0)
+}
+
+func leafIncrementalNeedWithCachedArtifacts(needMB int64, isContainer, imageCached bool, cachedArtifactMB int64) int64 {
+	effNeed := adjustNeedForCachedArtifacts(needMB, cachedArtifactMB)
 	if isContainer && imageCached {
-		if needMB > cachedImageWorkspaceHeadroomMB {
+		if effNeed > cachedImageWorkspaceHeadroomMB {
 			return cachedImageWorkspaceHeadroomMB
 		}
 	}
-	return needMB
+	return effNeed
 }
 
 // DiskBudgetVerdict applies the allowance budget: Lettuce's measured usage plus
@@ -133,13 +167,19 @@ func leafIncrementalNeedMB(needMB int64, isContainer, imageCached bool) int64 {
 // confusion outlives the fix — TB-24's prior-art lesson; a refusal without the
 // covering value sent a tester on a raise-and-chase, TB-41).
 func DiskBudgetVerdict(needMB int64, isContainer, imageCached bool, usedMB, allowanceMB int64) (bool, string) {
-	incr := leafIncrementalNeedMB(needMB, isContainer, imageCached)
+	return DiskBudgetVerdictWithCachedArtifacts(needMB, isContainer, imageCached, 0, usedMB, allowanceMB)
+}
+
+// DiskBudgetVerdictWithCachedArtifacts applies DiskBudgetVerdict while crediting
+// already-cached shared_artifacts under {dataDir}/cache/artifacts.
+func DiskBudgetVerdictWithCachedArtifacts(needMB int64, isContainer, imageCached bool, cachedArtifactMB, usedMB, allowanceMB int64) (bool, string) {
+	incr := leafIncrementalNeedWithCachedArtifacts(needMB, isContainer, imageCached, cachedArtifactMB)
 	if usedMB+incr <= allowanceMB {
 		return true, ""
 	}
 	return false, fmt.Sprintf(
 		"disk budget: Lettuce already uses %d MB (work folders + cached images) and this leaf needs %d MB more, exceeding the %d MB max_disk_gb allowance — free space (superseded images are reclaimed automatically), disable an unused leaf, or raise resource_limits.max_disk_gb to %d",
-		usedMB, incr, allowanceMB, DiskAllowanceGBToCover(needMB, isContainer, imageCached, usedMB))
+		usedMB, incr, allowanceMB, DiskAllowanceGBToCoverWithCachedArtifacts(needMB, isContainer, imageCached, cachedArtifactMB, usedMB))
 }
 
 // DiskAllowanceGBToCover returns the whole max_disk_gb value that clears BOTH
@@ -150,8 +190,15 @@ func DiskBudgetVerdict(needMB int64, isContainer, imageCached bool, usedMB, allo
 // alone leaves the volunteer still gated after pasting it — the observed
 // 20 → 27 → 43 → 53 GB chase (TB-41).
 func DiskAllowanceGBToCover(needMB int64, isContainer, imageCached bool, usedMB int64) int {
+	return DiskAllowanceGBToCoverWithCachedArtifacts(needMB, isContainer, imageCached, 0, usedMB)
+}
+
+// DiskAllowanceGBToCoverWithCachedArtifacts computes the covering max_disk_gb
+// preserving raw needMB for the head's dispatch gate while crediting cached
+// shared_artifacts on the local incremental budget side.
+func DiskAllowanceGBToCoverWithCachedArtifacts(needMB int64, isContainer, imageCached bool, cachedArtifactMB, usedMB int64) int {
 	cover := needMB
-	if withUsage := usedMB + leafIncrementalNeedMB(needMB, isContainer, imageCached); withUsage > cover {
+	if withUsage := usedMB + leafIncrementalNeedWithCachedArtifacts(needMB, isContainer, imageCached, cachedArtifactMB); withUsage > cover {
 		cover = withUsage
 	}
 	return int((cover + 1023) / 1024)
@@ -207,16 +254,69 @@ func (d *Daemon) LeafDiskGateStatus(leaf CachedLeafInfo) LeafDiskGateStatus {
 	}
 }
 
+// LocalDiskNeedMB separates known file bytes from the combined leaf estimate.
+// A hot container image can reduce the image estimate only. The workspace and
+// every missing file must still fit, even if the leaf understated min_disk_mb.
+func LocalDiskNeedMB(dataDir string, need int64, container, imageCached bool, files []runtime.SharedArtifact, workspace int32, allowanceMB int64) (data, store int64) {
+	if len(files) == 0 {
+		return LeafDiskThresholds(need, container, imageCached)
+	}
+	cached, missing := runtime.SharedArtifactSpace(dataDir, files)
+	data, store = LeafDiskThresholdsWithCachedArtifacts(need, container, imageCached, cached>>20)
+	return max(data, artifactSpaceMB(missing, workspace, allowanceMB)+DiskFloorMB), store
+}
+
+func artifactSpaceMB(missing int64, workspace int32, allowanceMB int64) int64 {
+	return (missing+(1<<20)-1)>>20 + int64(runtime.BookedDiskMB(int(workspace), int(allowanceMB)))
+}
+
+func (d *Daemon) localDiskNeed(leaf CachedLeafInfo, need int64, container, cached bool) (int64, int64) {
+	if spec := leaf.ExecutionSpec; spec != nil && len(spec.SharedArtifacts) > 0 {
+		return LocalDiskNeedMB(d.cfg.DataDir, need, container, cached, spec.SharedArtifacts, spec.MaxDiskMB, int64(d.cfg.ResourceLimits.MaxDiskGB)*1024)
+	}
+	return LeafDiskThresholds(need, container, cached)
+}
+
+// WireArtifactBudget installs the same final check for daemon jobs and audits.
+// It runs after the image pull on the actual assigned version. The scheduler's
+// cached usage can predate a concurrent download, so measure again here.
+func WireArtifactBudget(rt runtime.Runtime, registry *RuntimeRegistry, limiter resource.Limiter, dir string, maxGB func() int) {
+	target, ok := rt.(interface{ SetArtifactBudget(runtime.ArtifactBudget) })
+	if !ok {
+		return
+	}
+	target.SetArtifactBudget(func(missing int64, workspace int32, image string) error {
+		allowance := int64(maxGB()) * 1024
+		extra := artifactSpaceMB(missing, workspace, allowance)
+		if err := limiter.CheckDiskSpace(dir, int(extra+DiskFloorMB)); err != nil {
+			return err
+		}
+		used, ok := measureStorageMB(dir, registry, image, true)
+		if !ok {
+			return errors.New("cannot measure local file usage")
+		}
+		if fits, reason := DiskBudgetVerdict(extra, false, false, used, allowance); !fits {
+			return errors.New(reason)
+		}
+		return nil
+	})
+}
+
+func (d *Daemon) wireArtifactBudget(rt runtime.Runtime) {
+	WireArtifactBudget(rt, d.runtimeRegistry, d.limiter, d.cfg.DataDir, func() int { return d.GetConfig().ResourceLimits.MaxDiskGB })
+}
+
 // leafRaiseToGB is the max_disk_gb that would cover this leaf on this machine
 // today (see DiskAllowanceGBToCover), computed from the gate's own inputs so
 // the API verdict and the disk-gate notice quote the same figure.
 func (d *Daemon) leafRaiseToGB(leaf CachedLeafInfo) int {
 	need, isContainer, cached := d.leafDiskGateInputs(leaf)
+	dataDirMB, _ := d.localDiskNeed(leaf, need, isContainer, cached)
 	var usedMB int64
 	if mb, measured := d.lettuceDiskUsageMB(); measured {
 		usedMB = mb
 	}
-	return DiskAllowanceGBToCover(need, isContainer, cached, usedMB)
+	return int((max(need, usedMB+dataDirMB-DiskFloorMB) + 1023) / 1024)
 }
 
 // leafDiskGate is the live per-leaf disk gate: whether fetching work for this
@@ -229,15 +329,14 @@ func (d *Daemon) leafDiskGate(leaf CachedLeafInfo) (bool, string) {
 	}
 
 	need, isContainer, cached := d.leafDiskGateInputs(leaf)
-
-	dataDirMB, storeMB := LeafDiskThresholds(need, isContainer, cached)
+	dataDirMB, storeMB := d.localDiskNeed(leaf, need, isContainer, cached)
 
 	if err := d.limiter.CheckDiskSpace(d.cfg.DataDir, int(dataDirMB)); err != nil {
-		return false, fmt.Sprintf("data dir %s: %v (leaf needs %d MB + %d MB floor)", d.cfg.DataDir, err, need, DiskFloorMB)
+		return false, fmt.Sprintf("data dir %s: %v (leaf needs %d MB + %d MB floor)", d.cfg.DataDir, err, dataDirMB-DiskFloorMB, DiskFloorMB)
 	}
 
 	if usedMB, ok := d.lettuceDiskUsageMB(); ok {
-		if ok, reason := DiskBudgetVerdict(need, isContainer, cached, usedMB, int64(d.cfg.ResourceLimits.MaxDiskGB)*1024); !ok {
+		if ok, reason := DiskBudgetVerdict(dataDirMB-DiskFloorMB, false, false, usedMB, int64(d.cfg.ResourceLimits.MaxDiskGB)*1024); !ok {
 			return false, reason
 		}
 	}
@@ -343,17 +442,32 @@ func (d *Daemon) lettuceDiskUsageMB() (int64, bool) {
 }
 
 func (d *Daemon) measureDiskUsageMB() (int64, bool) {
-	wsMB, err := DirSizeMB(d.cfg.DataDir)
+	return measureStorageMB(d.cfg.DataDir, d.runtimeRegistry, "", false)
+}
+
+func measureStorageMB(dir string, registry *RuntimeRegistry, image string, beforeDownload bool) (int64, bool) {
+	wsBytes, err := uniqueStorageBytes(dir)
 	if err != nil {
 		return 0, false
 	}
-	total := wsMB
-	if d.runtimeRegistry != nil {
-		if cr, ok := d.runtimeRegistry.GetRuntime("container").(*runtime.ContainerRuntime); ok && cr != nil {
+	// Keep whole-MiB reporting for the existing diagnostic. Round up
+	// before an actual transfer, where every occupied byte matters.
+	total := wsBytes >> 20
+	if beforeDownload && wsBytes%(1<<20) != 0 {
+		total++
+	}
+	if registry != nil {
+		if cr, ok := registry.GetRuntime("container").(*runtime.ContainerRuntime); ok && cr != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			if bytes, ok := cr.WantedImageBytes(ctx); ok {
-				total += bytes / (1024 * 1024)
+			if bytes, ok := cr.WantedImageBytesIncluding(ctx, image); ok {
+				total += bytes >> 20
+				if bytes%(1<<20) != 0 {
+					total++
+				}
+			} else if image != "" {
+				// A just-pulled image must be included in the final allowance.
+				return 0, false
 			}
 			// Image bytes unknown (engine unreachable): report the workspace part
 			// alone — an underestimate fails open, matching unknown-is-not-full.
@@ -370,11 +484,19 @@ func (d *Daemon) DiskUsage() (usedMB, allowanceMB int64, ok bool) {
 	return usedMB, int64(d.cfg.ResourceLimits.MaxDiskGB) * 1024, ok
 }
 
-// DirSizeMB sums the sizes of all regular files under root, in MB. Unreadable
+// DirSizeMB counts each regular file once, including a cached artifact
+// linked into several work directories. If identity lookup fails, count
+// the path so independent copies never disappear from the budget. Unreadable
 // entries are skipped rather than failing the whole walk — a work dir being
 // deleted mid-walk must not turn the measurement into an error.
 func DirSizeMB(root string) (int64, error) {
+	bytes, err := uniqueStorageBytes(root)
+	return bytes >> 20, err
+}
+
+func uniqueStorageBytes(root string) (int64, error) {
 	var bytes int64
+	seen := make(map[[2]uint64]struct{}) // filesystem and file index, only for hard links
 	err := filepath.WalkDir(root, func(path string, de fs.DirEntry, err error) error {
 		if err != nil {
 			if path == root {
@@ -384,6 +506,15 @@ func DirSizeMB(root string) (int64, error) {
 		}
 		if de.Type().IsRegular() {
 			if info, ierr := de.Info(); ierr == nil {
+				if info.Size() == 0 {
+					return nil
+				}
+				if id, linked := linkedFileID(path, info); linked {
+					if _, counted := seen[id]; counted {
+						return nil
+					}
+					seen[id] = struct{}{}
+				}
 				bytes += info.Size()
 			}
 		}
@@ -392,5 +523,5 @@ func DirSizeMB(root string) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	return bytes / (1024 * 1024), nil
+	return bytes, nil
 }

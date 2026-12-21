@@ -85,13 +85,18 @@ func newRealEngineRuntime(t *testing.T, logBuf *bytes.Buffer) *ContainerRuntime 
 // harness plumbing, not product surface.
 func buildRealEngineImage(t *testing.T, cmd string) string {
 	t.Helper()
+	return buildRealEngineImageWithVolumes(t, cmd, "")
+}
+
+func buildRealEngineImageWithVolumes(t *testing.T, cmd, volumes string) string {
+	t.Helper()
 	engineBin := "docker"
 	if backend := DetectContainerBackend(BundledPodmanPath()); backend.Backend == BackendPodman {
 		engineBin = backend.BinaryPath
 	}
 
 	dir := t.TempDir()
-	dockerfile := "FROM docker.io/library/alpine:3.20\nCMD [\"/bin/sh\", \"-c\", " + fmt.Sprintf("%q", cmd) + "]\n"
+	dockerfile := "FROM docker.io/library/alpine:3.20\n" + volumes + "CMD [\"/bin/sh\", \"-c\", " + fmt.Sprintf("%q", cmd) + "]\n"
 	if err := os.WriteFile(filepath.Join(dir, "Dockerfile"), []byte(dockerfile), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -185,5 +190,42 @@ func TestRealEngine_NonZeroExitSurfacesLogTail(t *testing.T) {
 	}
 	if !strings.Contains(logBuf.String(), "pb23-stderr-marker") {
 		t.Fatalf("container stderr not surfaced in the daemon log on non-zero exit; log:\n%s", logBuf.String())
+	}
+}
+
+// Include an image-declared parent and sibling volume. Both must become
+// bounded tmpfs mounts, while the actual read-only input stays visible.
+func TestRealEngine_SharedFileAndVolumeLimits(t *testing.T) {
+	cr := newRealEngineRuntime(t, nil)
+	image := buildRealEngineImageWithVolumes(t, `set -e; test -n "$LETTUCE_ARTIFACTS_JSON"; grep -q ' /artifacts tmpfs ' /proc/mounts; grep -q ' /artifacts/scratch tmpfs ' /proc/mounts; if echo overwrite > /artifacts/mesh; then exit 2; fi; cat "$LETTUCE_ARTIFACTS_DIR/mesh" > "$LETTUCE_OUTPUT_DIR/output.json"`, "VOLUME [\"/artifacts\",\"/artifacts/scratch\"]\n")
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
+	defer cancel()
+	contents := []byte(`{"count":42}`)
+	a := SharedArtifact{Name: "mesh", URL: "https://example.org/mesh", SHA256: sha256HexBytes(contents), SizeBytes: int64(len(contents))}
+	dir := SharedArtifactCacheDir(cr.dataDir)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, a.SHA256), contents, 0444); err != nil {
+		t.Fatal(err)
+	}
+	wu := &WorkUnit{ID: "7d4a2f10-9a1b-4c3d-8e5f-aa0102030407", LeafID: "7d4a2f10-9a1b-4c3d-8e5f-aa0102030406", Runtime: RuntimeContainer, ExecutionSpec: ExecutionSpec{Image: image, SharedArtifacts: []SharedArtifact{a}}}
+	cr.SetArtifactBudget(func(missing int64, workspace int32, ref string) error {
+		if used, ok := cr.WantedImageBytesIncluding(ctx, ref); !ok || used <= 0 || missing != 0 {
+			return fmt.Errorf("image size=%d known=%v missing=%d", used, ok, missing)
+		}
+		return nil
+	})
+	prep, err := cr.Prepare(ctx, wu)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cr.Cleanup(prep)
+	result, err := cr.Execute(ctx, wu, prep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.ExitCode != 0 || !bytes.Contains(result.OutputData, []byte("42")) {
+		t.Fatalf("exit %d output=%q log=%s", result.ExitCode, result.OutputData, ExecutionLogTail(prep.WorkDir))
 	}
 }

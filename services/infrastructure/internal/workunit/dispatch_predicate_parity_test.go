@@ -49,6 +49,7 @@ const parityTrustedScore = 1000000
 // pool-exhausted fallback grace (PB-9) is pinned to the production constant here:
 // a drift fails compilation.
 var _ = [1]struct{}{}[BenchPoolExhaustedGraceSeconds-dispatchparity.FallbackGraceSeconds]
+var _ = [1]struct{}{}[ReturnedReofferCooldownSeconds-dispatchparity.ReturnedCooldownSeconds]
 
 // seededParity identifies the freshly seeded rows a single scenario needs.
 type seededParity struct {
@@ -216,6 +217,10 @@ func seedParity(t *testing.T, pool *pgxpool.Pool, repo *PgxWorkUnitRepository, s
 	wu := newTestWorkUnit(leafID, nil)
 	wu.State = WorkUnitStateQueued
 	wu.DeadlineSeconds = s.DeadlineSeconds
+	if s.UnitCorrelationGroup != "" {
+		cg := s.UnitCorrelationGroup
+		wu.CorrelationGroup = &cg
+	}
 	if err := repo.Create(ctx, wu); err != nil {
 		t.Fatalf("create target unit: %v", err)
 	}
@@ -304,6 +309,8 @@ func seedParity(t *testing.T, pool *pgxpool.Pool, repo *PgxWorkUnitRepository, s
 		insertCooldownCopy(t, pool, wu.ID, requester, "ABANDONED", true, s.CooldownOutcomeAgoSeconds())
 	case dispatchparity.CooldownUnstartedAbandon:
 		insertCooldownCopy(t, pool, wu.ID, requester, "ABANDONED", false, s.CooldownOutcomeAgoSeconds())
+	case dispatchparity.CooldownReturnedRecent, dispatchparity.CooldownReturnedStale, dispatchparity.CooldownReturnedExhausted:
+		insertCooldownCopy(t, pool, wu.ID, requester, "RETURNED", false, s.CooldownOutcomeAgoSeconds())
 	}
 
 	// Subject (DID) distinctness. Mint ONE DID per scenario and reuse it for the
@@ -362,6 +369,66 @@ func seedParity(t *testing.T, pool *pgxpool.Pool, repo *PgxWorkUnitRepository, s
 				// COALESCE(host_id, vol) = the requester's account id.
 				insertLiveCopy(t, pool, fu.ID, requester, nil)
 			}
+		}
+	}
+
+	// Cross-unit correlation_group sibling unit on a separate leaf.
+	if s.SiblingCorrelationGroup != "" || s.SiblingSelfLiveCopy || s.SiblingSelfCompletedCopy ||
+		s.SiblingSelfAgreedResult || s.SiblingSameDIDLiveCopy ||
+		s.SiblingSameHostOtherAccountLiveCopy || s.SiblingSameHostOtherAccountCompletedCopy ||
+		s.SiblingSelfAbandonedCopy {
+		siblingLeaf := createActiveTestLeaf(t, pool, &userID, "", "", "")
+		su := newTestWorkUnit(siblingLeaf, nil)
+		su.State = WorkUnitStateQueued
+		if s.SiblingCorrelationGroup != "" {
+			cg := s.SiblingCorrelationGroup
+			su.CorrelationGroup = &cg
+		}
+		if err := repo.Create(ctx, su); err != nil {
+			t.Fatalf("create sibling unit: %v", err)
+		}
+		if s.SiblingSelfLiveCopy {
+			insertLiveCopy(t, pool, su.ID, requester, hostPtr)
+		}
+		if s.SiblingSelfCompletedCopy {
+			if _, err := pool.Exec(ctx, `
+				INSERT INTO work_unit_assignment_history
+					(work_unit_id, volunteer_id, host_id, assigned_at, started_at, outcome, outcome_at)
+				VALUES ($1, $2, $3, NOW(), NOW(), 'COMPLETED', NOW())`,
+				su.ID, requester, hostPtr); err != nil {
+				t.Fatalf("insert completed sibling copy: %v", err)
+			}
+		}
+		if s.SiblingSelfAgreedResult {
+			insertPendingResult(t, pool, su.ID, requester)
+			if _, err := pool.Exec(ctx, `
+				UPDATE results SET validation_status = 'AGREED', host_id = $3
+				WHERE work_unit_id = $1 AND volunteer_id = $2`,
+				su.ID, requester, hostPtr); err != nil {
+				t.Fatalf("mark sibling result AGREED: %v", err)
+			}
+		}
+		if s.SiblingSameDIDLiveCopy {
+			other := createTestVolunteer(t, pool)
+			setVolunteerDID(t, pool, other, scenarioDID, dispatchparity.BindingOK)
+			insertLiveCopy(t, pool, su.ID, other, nil)
+		}
+		if s.SiblingSameHostOtherAccountLiveCopy {
+			other := createTestVolunteer(t, pool)
+			insertLiveCopy(t, pool, su.ID, other, hostPtr)
+		}
+		if s.SiblingSameHostOtherAccountCompletedCopy {
+			other := createTestVolunteer(t, pool)
+			if _, err := pool.Exec(ctx, `
+				INSERT INTO work_unit_assignment_history
+					(work_unit_id, volunteer_id, host_id, assigned_at, started_at, outcome, outcome_at)
+				VALUES ($1, $2, $3, NOW(), NOW(), 'COMPLETED', NOW())`,
+				su.ID, other, hostPtr); err != nil {
+				t.Fatalf("insert same-host completed sibling copy: %v", err)
+			}
+		}
+		if s.SiblingSelfAbandonedCopy {
+			insertCooldownCopy(t, pool, su.ID, requester, "ABANDONED", true, 0)
 		}
 	}
 

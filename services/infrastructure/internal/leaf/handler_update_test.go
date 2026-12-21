@@ -62,6 +62,15 @@ func doUpdate(t *testing.T, h *LeafHandler, id types.ID, body string) *httptest.
 // TestHandleUpdate_MergesValidationConfig verifies the #41 fix: sending ONLY ignore_fields
 // in validation_config overlays that one field and PRESERVES the rest (redundancy,
 // comparison_mode, threshold) instead of zeroing them via whole-block replace.
+func TestHandleUpdateRejectsRetiredFileField(t *testing.T) {
+	lf := newUpdateTestLeaf()
+	h := &LeafHandler{repo: &mockUpdateRepo{leaf: lf}, logger: slog.Default()}
+	rec := doUpdate(t, h, lf.ID, `{"execution_config":{"model_artifacts":[]}}`)
+	if rec.Code < 400 || rec.Code >= 500 {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
 func TestHandleUpdate_MergesValidationConfig(t *testing.T) {
 	lf := newUpdateTestLeaf()
 	h := &LeafHandler{repo: &mockUpdateRepo{leaf: lf}, logger: slog.Default()}

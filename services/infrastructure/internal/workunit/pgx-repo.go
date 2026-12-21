@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/lettuce-compute/infrastructure/internal/apierror"
+	"github.com/lettuce-compute/infrastructure/internal/leaf"
 	"github.com/lettuce-compute/infrastructure/internal/types"
 )
 
@@ -44,7 +45,8 @@ const workUnitColumns = `id, leaf_id, batch_id, state, priority,
 	assigned_volunteer_id, assigned_at, started_at, completed_at, validated_at,
 	reassignment_count, max_reassignments, max_total_copies, last_heartbeat_at,
 	flagged_for_review, spot_check, last_checkpoint_at, last_checkpoint_sequence,
-	created_at, updated_at, hr_class,
+	created_at, updated_at, hr_class, correlation_group, correlation_campaign,
+	CASE WHEN correlation_group IS NOT NULL THEN correlation_owner(leaf_id) ELSE '' END AS owner_key,
 	target_copies, min_quorum, max_error_copies`
 
 // scanWorkUnit scans a work unit row into a WorkUnit struct.
@@ -80,6 +82,7 @@ func scanWorkUnit(row pgx.Row) (*WorkUnit, error) {
 		&wu.CreatedAt,
 		&wu.UpdatedAt,
 		&wu.HRClass,
+		&wu.CorrelationGroup, &wu.CorrelationCampaign, &wu.CorrelationOwner,
 		&wu.TargetCopies,
 		&wu.MinQuorum,
 		&wu.MaxErrorCopies,
@@ -110,8 +113,9 @@ func scanBatch(row pgx.Row) (*Batch, error) {
 
 // PgxWorkUnitRepository implements WorkUnitRepository using pgx.
 type PgxWorkUnitRepository struct {
-	db            DBTX
-	trustDispatch TrustDispatchPolicy
+	db                  DBTX
+	trustDispatch       TrustDispatchPolicy
+	dispatchShuffleSeed string
 }
 
 // NewPgxWorkUnitRepository creates a new PgxWorkUnitRepository.
@@ -151,9 +155,22 @@ func (r *PgxWorkUnitRepository) WithTrustDispatch(p TrustDispatchPolicy) *PgxWor
 	return r
 }
 
+// WithDispatchShuffleSeed configures deterministic seeded hash ordering within each
+// priority band for dispatch selection (FindNextAssignable, FindAssignableBatch,
+// FindDispatchableBatch, ClaimDispatchableBatch). Empty string (the default) keeps
+// FIFO created_at order backed directly by idx_work_units_queue_order.
+func (r *PgxWorkUnitRepository) WithDispatchShuffleSeed(seed string) *PgxWorkUnitRepository {
+	r.dispatchShuffleSeed = seed
+	return r
+}
+
 // Create inserts a new work unit. On return, wu is populated with DB-generated
 // id and timestamps.
 func (r *PgxWorkUnitRepository) Create(ctx context.Context, wu *WorkUnit) error {
+	if err := wu.normalizeCorrelation(); err != nil {
+		return apierror.ValidationError(err.Error(), nil)
+	}
+
 	row := r.db.QueryRow(ctx, `
 		INSERT INTO work_units (
 			leaf_id, batch_id, state, priority,
@@ -162,7 +179,7 @@ func (r *PgxWorkUnitRepository) Create(ctx context.Context, wu *WorkUnit) error 
 			assigned_volunteer_id, assigned_at, started_at, completed_at, validated_at,
 			reassignment_count, max_reassignments, max_total_copies, last_heartbeat_at,
 			flagged_for_review, spot_check,
-			target_copies, min_quorum, max_error_copies
+			target_copies, min_quorum, max_error_copies, correlation_group, correlation_campaign
 		) VALUES (
 			$1, $2, $3, $4,
 			$5, $6, $7, $8,
@@ -170,7 +187,7 @@ func (r *PgxWorkUnitRepository) Create(ctx context.Context, wu *WorkUnit) error 
 			$12, $13, $14, $15, $16,
 			$17, $18, $19, $20,
 			$21, $22,
-			$23, $24, $25
+			$23, $24, $25, $26, $27
 		) RETURNING `+workUnitColumns,
 		wu.LeafID, wu.BatchID, wu.State, wu.Priority,
 		wu.InputData, wu.InputDataRef, wu.CodeArtifactRef, wu.Parameters,
@@ -178,7 +195,7 @@ func (r *PgxWorkUnitRepository) Create(ctx context.Context, wu *WorkUnit) error 
 		wu.AssignedVolunteerID, wu.AssignedAt, wu.StartedAt, wu.CompletedAt, wu.ValidatedAt,
 		wu.ReassignmentCount, wu.MaxReassignments, wu.MaxTotalCopies, wu.LastHeartbeatAt,
 		wu.FlaggedForReview, wu.SpotCheck,
-		wu.TargetCopies, wu.MinQuorum, wu.MaxErrorCopies,
+		wu.TargetCopies, wu.MinQuorum, wu.MaxErrorCopies, wu.CorrelationGroup, wu.CorrelationCampaign,
 	)
 
 	result, err := scanWorkUnit(row)
@@ -251,6 +268,16 @@ func (r *PgxWorkUnitRepository) List(ctx context.Context, filters WorkUnitListFi
 	if filters.FlaggedForReview != nil {
 		conditions = append(conditions, fmt.Sprintf("flagged_for_review = $%d", argIdx))
 		args = append(args, *filters.FlaggedForReview)
+		argIdx++
+	}
+	if filters.CorrelationCampaign != nil {
+		conditions = append(conditions, fmt.Sprintf("correlation_campaign = $%d", argIdx))
+		args = append(args, *filters.CorrelationCampaign)
+		argIdx++
+	}
+	if filters.CorrelationGroup != nil && *filters.CorrelationGroup != "" {
+		conditions = append(conditions, fmt.Sprintf("correlation_group = $%d", argIdx))
+		args = append(args, *filters.CorrelationGroup)
 		argIdx++
 	}
 
@@ -420,11 +447,14 @@ func (r *PgxWorkUnitRepository) BulkCreate(ctx context.Context, wus []*WorkUnit)
 		"assigned_volunteer_id", "assigned_at", "started_at", "completed_at", "validated_at",
 		"reassignment_count", "max_reassignments", "max_total_copies", "last_heartbeat_at",
 		"flagged_for_review", "spot_check",
-		"target_copies", "min_quorum", "max_error_copies",
+		"target_copies", "min_quorum", "max_error_copies", "correlation_group", "correlation_campaign",
 	}
 
 	rows := make([][]any, len(wus))
 	for i, wu := range wus {
+		if err := wu.normalizeCorrelation(); err != nil {
+			return apierror.ValidationError(err.Error(), nil)
+		}
 		if wu.ID == types.NilID() {
 			wu.ID = types.NewID()
 		}
@@ -436,7 +466,7 @@ func (r *PgxWorkUnitRepository) BulkCreate(ctx context.Context, wus []*WorkUnit)
 			wu.AssignedVolunteerID, wu.AssignedAt, wu.StartedAt, wu.CompletedAt, wu.ValidatedAt,
 			wu.ReassignmentCount, wu.MaxReassignments, wu.MaxTotalCopies, wu.LastHeartbeatAt,
 			wu.FlaggedForReview, wu.SpotCheck,
-			wu.TargetCopies, wu.MinQuorum, wu.MaxErrorCopies,
+			wu.TargetCopies, wu.MinQuorum, wu.MaxErrorCopies, wu.CorrelationGroup, wu.CorrelationCampaign,
 		}
 	}
 
@@ -490,12 +520,13 @@ const prefixedWorkUnitColumns = `wu.id, wu.leaf_id, wu.batch_id, wu.state, wu.pr
 	wu.assigned_volunteer_id, wu.assigned_at, wu.started_at, wu.completed_at, wu.validated_at,
 	wu.reassignment_count, wu.max_reassignments, wu.max_total_copies, wu.last_heartbeat_at,
 	wu.flagged_for_review, wu.spot_check, wu.last_checkpoint_at, wu.last_checkpoint_sequence,
-	wu.created_at, wu.updated_at, wu.hr_class,
+	wu.created_at, wu.updated_at, wu.hr_class, wu.correlation_group, wu.correlation_campaign,
+	CASE WHEN wu.correlation_group IS NOT NULL THEN correlation_owner(wu.leaf_id) ELSE '' END AS owner_key,
 	wu.target_copies, wu.min_quorum, wu.max_error_copies`
 
 // scanDispatchCandidate scans the prefixedWorkUnitColumns set (column order matching
 // the const above) into a WorkUnit. Shared by FindDispatchableBatch /
-// ClaimDispatchableBatch which append three extra trailing columns.
+// ClaimDispatchableBatch which append extra trailing columns.
 func scanDispatchWorkUnit(rows pgx.Rows, wu *WorkUnit, extra ...any) error {
 	dst := []any{
 		&wu.ID, &wu.LeafID, &wu.BatchID, &wu.State, &wu.Priority,
@@ -504,7 +535,7 @@ func scanDispatchWorkUnit(rows pgx.Rows, wu *WorkUnit, extra ...any) error {
 		&wu.AssignedVolunteerID, &wu.AssignedAt, &wu.StartedAt, &wu.CompletedAt, &wu.ValidatedAt,
 		&wu.ReassignmentCount, &wu.MaxReassignments, &wu.MaxTotalCopies, &wu.LastHeartbeatAt,
 		&wu.FlaggedForReview, &wu.SpotCheck, &wu.LastCheckpointAt, &wu.LastCheckpointSequence,
-		&wu.CreatedAt, &wu.UpdatedAt, &wu.HRClass,
+		&wu.CreatedAt, &wu.UpdatedAt, &wu.HRClass, &wu.CorrelationGroup, &wu.CorrelationCampaign, &wu.CorrelationOwner,
 		&wu.TargetCopies, &wu.MinQuorum, &wu.MaxErrorCopies,
 	}
 	dst = append(dst, extra...)
@@ -761,6 +792,7 @@ func parseLiveContributorTexts(texts []string) []LiveContributor {
 //     CURRENT volunteer_trust score is at or above floorExpr, OR
 //   - it authored a PENDING result whose STAMPED submission-time score
 //     (results.trust_score_at_submit) is at or above floorExpr.
+//
 // The pending arm reads the STAMP, not the current score — deliberately the exact number
 // the validation verdict will count (a device re-scored or suppressed after submit does not
 // change a pending result's corroborating power). The live arm reads the CURRENT score
@@ -834,12 +866,122 @@ func trustedContributorSubjectsSQL(floorExpr string) string {
 	)`
 }
 
+// CorrelationLiveCopy is one live copy (history row, outcome IS NULL) on ANOTHER
+// work unit sharing a candidate's non-empty correlation_group at refill time.
+// Keyed with both WorkUnitID and VolunteerID so a copy close without a result
+// (closeCopyLocked) removes that sibling copy from staged candidates in memory,
+// allowing that volunteer to take a different unit in the same group.
+type CorrelationLiveCopy struct {
+	WorkUnitID  types.ID
+	VolunteerID types.ID
+	HostKey     types.ID
+	Subject     string
+}
+
+// All dispatch paths use the same definition of a related contribution.
+// Keep the expensive lookup out of ordinary, ungrouped assignments.
+func correlationArgsSQL(wu string) string {
+	return wu + ".id, correlation_owner(" + wu + ".leaf_id), " + wu + ".correlation_campaign, " + wu + ".correlation_group"
+}
+
+func correlationGroupGuardSQL(wu, account, subject, host string) string {
+	return `(CASE WHEN ` + wu + `.correlation_group IS NULL THEN TRUE ELSE NOT EXISTS (
+		SELECT 1 FROM correlation_participants(` + correlationArgsSQL(wu) + `) p
+		WHERE p.account_id = ` + account + ` OR p.principal = ` + subject + ` OR p.host_key = ` + host + `
+	) END)`
+}
+
+// The read predicate alone is insufficient when siblings are reserved in
+// independent transactions. Both reservation writes take the same locks and
+// recheck committed participants before they can return a copy.
+func reserveCorrelationSQL(wu, account, subject, host string) string {
+	return `(CASE WHEN ` + wu + `.correlation_group IS NULL THEN TRUE ELSE
+		try_reserve_correlation(` + correlationArgsSQL(wu) + `, ` + account + `, ` + subject + `, ` + host + `)
+	END)`
+}
+
+func correlationDurableSubjectsSQL(wu string) string {
+	return `(CASE WHEN ` + wu + `.correlation_group IS NULL THEN ARRAY[]::text[] ELSE ARRAY(
+		SELECT DISTINCT principal FROM correlation_participants(` + correlationArgsSQL(wu) + `) WHERE NOT live
+	) END)`
+}
+
+func correlationDurableHostsSQL(wu string) string {
+	return `(CASE WHEN ` + wu + `.correlation_group IS NULL THEN ARRAY[]::text[] ELSE ARRAY(
+		SELECT DISTINCT host_key::text FROM correlation_participants(` + correlationArgsSQL(wu) + `) WHERE NOT live
+	) END)`
+}
+
+func correlationLiveCopiesSQL(wu string) string {
+	return `(CASE WHEN ` + wu + `.correlation_group IS NULL THEN ARRAY[]::text[] ELSE ARRAY(
+		SELECT unit_id::text || '|' || account_id::text || '|' || host_key::text || '|' || principal
+		FROM correlation_participants(` + correlationArgsSQL(wu) + `) WHERE live
+	) END)`
+}
+
+func parseCorrelationLiveCopies(texts []string) []CorrelationLiveCopy {
+	if len(texts) == 0 {
+		return nil
+	}
+	out := make([]CorrelationLiveCopy, 0, len(texts))
+	for _, t := range texts {
+		wuPart, rest, ok := strings.Cut(t, "|")
+		if !ok {
+			continue
+		}
+		volPart, rest, ok := strings.Cut(rest, "|")
+		if !ok {
+			continue
+		}
+		hostPart, subj, ok := strings.Cut(rest, "|")
+		if !ok || subj == "" {
+			continue
+		}
+		wuID, err := types.ParseID(wuPart)
+		if err != nil {
+			continue
+		}
+		volID, err := types.ParseID(volPart)
+		if err != nil {
+			continue
+		}
+		hostID, err := types.ParseID(hostPart)
+		if err != nil {
+			continue
+		}
+		out = append(out, CorrelationLiveCopy{
+			WorkUnitID:  wuID,
+			VolunteerID: volID,
+			HostKey:     hostID,
+			Subject:     subj,
+		})
+	}
+	return out
+}
+
+// dispatchOrderBySQL returns the ORDER BY expressions for dispatch selection:
+// priority DESC, then FIFO created_at ASC when shuffleParam is empty (backed directly
+// by idx_work_units_queue_order), or deterministic SHA-256(seed:leaf_id:id) hex order
+// within each priority band when shuffleParam is a SQL parameter placeholder (e.g. "$21").
+func dispatchOrderBySQL(wuAlias, shuffleParam string) string {
+	if shuffleParam == "" {
+		return wuAlias + `.priority DESC, ` + wuAlias + `.created_at ASC`
+	}
+	return wuAlias + `.priority DESC, encode(sha256((` + shuffleParam + `::text || ':' || ` + wuAlias + `.leaf_id::text || ':' || ` + wuAlias + `.id::text)::bytea), 'hex') ASC, ` + wuAlias + `.created_at ASC`
+}
+
 // FindNextAssignable finds the highest-priority QUEUED work unit from active projects
 // that matches the volunteer's capabilities and has fewer active assignments than
 // the project's redundancy_factor. Uses FOR UPDATE SKIP LOCKED to prevent
 // concurrent assignment of the same work unit. Returns nil, nil if no work available.
 func (r *PgxWorkUnitRepository) FindNextAssignable(ctx context.Context, opts AssignmentOptions) (*WorkUnit, error) {
-	row := r.db.QueryRow(ctx, assignableSelectSQL(prefixedWorkUnitColumns, "", "1"), r.assignableArgs(opts)...)
+	args := r.assignableArgs(opts)
+	shuffleParam := ""
+	if r.dispatchShuffleSeed != "" {
+		args = append(args, r.dispatchShuffleSeed)
+		shuffleParam = fmt.Sprintf("$%d", len(args))
+	}
+	row := r.db.QueryRow(ctx, assignableSelectSQLWithOrder(prefixedWorkUnitColumns, "", "1", shuffleParam), args...)
 
 	wu, err := scanWorkUnit(row)
 	if err != nil {
@@ -853,16 +995,41 @@ func (r *PgxWorkUnitRepository) FindNextAssignable(ctx context.Context, opts Ass
 
 // assignableSelectSQL is the per-requester dispatch predicate shared by FindNextAssignable and
 // its batch form, FindAssignableBatch: every capability, visibility, redundancy, copy-budget,
-// trusted-corroborator, distinctness, standing, cooldown, in-flight, hardware-class and
-// feasibility rule for ONE requester, written once so the two cannot drift. selectList is what
-// the query returns, extraWhere is appended to the WHERE clause (it must start with AND, or be
-// empty), and limit is the LIMIT expression. Its parameters are $1-$20 (assignableArgs); a
-// caller's extraWhere and limit may use $21 onward.
+// trusted-corroborator, distinctness, correlation-group, standing, cooldown, in-flight,
+// hardware-class and feasibility rule for ONE requester, written once so the two cannot drift.
 func assignableSelectSQL(selectList, extraWhere, limit string) string {
+	return assignableSelectSQLWithOrder(selectList, extraWhere, limit, "")
+}
+
+// effectiveProgramSQL matches PinExecutionConfigTx. A snapshot taken before
+// the first publication wins over every later version. Otherwise the unit's
+// version wins over the leaf's current publication and its editable config.
+const effectiveProgramSQL = `COALESCE(wu.pinned_execution_config, (
+	SELECT av.execution_config FROM leaf_artifact_versions av
+	WHERE av.id = COALESCE(wu.pinned_artifact_version_id, l.current_artifact_version_id)
+), l.execution_config)`
+
+// Evaluate the effective program once per unit. Keep binaries, environment
+// variables and other payload data out of the ready pool.
+const programJoinSQL = ` CROSS JOIN LATERAL (SELECT ` + effectiveProgramSQL + ` AS config OFFSET 0) program `
+
+// Only a pinned program is durable. Until the first dispatch the cache
+// follows the leaf metadata, including publications made since refill.
+const programRequirementsSQL = `CASE WHEN wu.pinned_execution_config IS NULL AND wu.pinned_artifact_version_id IS NULL
+	THEN NULL ELSE (SELECT jsonb_build_object(
+	'runtime', COALESCE(NULLIF(config->>'runtime', ''), 'NATIVE'),
+	'max_memory_mb', config->'max_memory_mb',
+	'gpu_required', config->'gpu_required',
+	'gpu_type', config->'gpu_type',
+	'rsc_fpops_est', config->'rsc_fpops_est')
+	FROM (SELECT ` + effectiveProgramSQL + ` AS config OFFSET 0) program) END`
+
+func assignableSelectSQLWithOrder(selectList, extraWhere, limit, shuffleParam string) string {
 	return `
 		SELECT ` + selectList + `
 		FROM work_units wu
 		JOIN leafs l ON wu.leaf_id = l.id
+		` + programJoinSQL + `
 		-- Requester's account-level trust subject (trust.SubjectForVolunteer's SQL
 		-- twin) AND its CURRENT effective account standing (volunteer.EffectiveStanding's
 		-- SQL twin, standingExprSQL), both computed ONCE per query. subject: the bound DID
@@ -900,37 +1067,33 @@ func assignableSelectSQL(selectList, extraWhere, limit string) string {
 		  -- client clips to its container engine's VM.
 		  AND COALESCE((l.resource_requirements->>'min_cpu_cores')::int, 0) <=
 		      CASE WHEN $19::int > 0
-		            AND COALESCE(NULLIF(l.execution_config->>'runtime', ''), 'NATIVE') IN ('NATIVE', 'WASM')
+		            AND COALESCE(NULLIF(program.config->>'runtime', ''), 'NATIVE') IN ('NATIVE', 'WASM')
 		           THEN $19::int ELSE $3::int END
 		  -- Memory matches on the container limit (execution_config.max_memory_mb),
 		  -- the single source of truth: the volunteer's budget must cover the cap,
 		  -- identical to the client's canAccommodateWU admission check. Matching on a
 		  -- separate min_memory_mb let the two drift (matched-but-can't-run).
-		  AND COALESCE((l.execution_config->>'max_memory_mb')::int, 0) <=
+		  AND COALESCE((program.config->>'max_memory_mb')::int, 0) <=
 		      CASE WHEN $20::int > 0
-		            AND COALESCE(NULLIF(l.execution_config->>'runtime', ''), 'NATIVE') IN ('NATIVE', 'WASM')
+		            AND COALESCE(NULLIF(program.config->>'runtime', ''), 'NATIVE') IN ('NATIVE', 'WASM')
 		           THEN $20::int ELSE $4::int END
 		  AND COALESCE((l.resource_requirements->>'min_disk_mb')::bigint, 0) <= $5
-		  -- GPU presence: a leaf needs a GPU if EITHER gpu_required flag is set
-		  -- (execution_config.gpu_required is the natural author-set flag;
-		  -- resource_requirements.gpu_required is the parallel matching field). The two were
-		  -- historically unsynced, so gating presence on resource_requirements alone let a
-		  -- leaf that set only the execution_config flag reach GPU-less volunteers (#30).
+		  AND (program.config->>'runtime') = ANY($8::text[])
+		  -- Zip the four dimensions by device/runtime offer. The cache
+		  -- matches the same tuple in leafMatchesCapabilities.
 		  AND (
 		    (NOT COALESCE((l.resource_requirements->>'gpu_required')::boolean, false)
-		     AND NOT COALESCE((l.execution_config->>'gpu_required')::boolean, false))
-		    OR ($6::boolean AND COALESCE((l.resource_requirements->>'min_gpu_vram_mb')::int, 0) <= $7)
-		  )
-		  AND (l.execution_config->>'runtime') = ANY($8::text[])
-		  AND (
-		    NOT COALESCE((l.execution_config->>'gpu_required')::boolean, false)
-		    OR COALESCE(l.execution_config->>'gpu_type', 'ANY') = 'ANY'
-		    OR UPPER(COALESCE(l.execution_config->>'gpu_type', 'ANY')) = ANY($10::text[])
-		  )
-		  AND (
-		    NOT COALESCE((l.resource_requirements->>'gpu_required')::boolean, false)
-		    OR (l.resource_requirements->>'gpu_compute_capability') IS NULL
-		    OR (l.resource_requirements->>'gpu_compute_capability') = ANY($11::text[])
+		     AND NOT COALESCE((program.config->>'gpu_required')::boolean, false))
+		    OR EXISTS (
+		      SELECT 1
+		      FROM unnest($6::text[], $7::int[], $10::text[], $11::text[])
+		           AS gpu(runtime, allowed_mb, vendor, capability)
+		      WHERE gpu.runtime = program.config->>'runtime'
+		        AND gpu.allowed_mb >= COALESCE((l.resource_requirements->>'min_gpu_vram_mb')::int, 0)
+		        AND (UPPER(BTRIM(COALESCE(program.config->>'gpu_type', ''))) IN ('', 'ANY', gpu.vendor)
+		             OR (UPPER(BTRIM(program.config->>'gpu_type')) = 'METAL' AND gpu.vendor = 'APPLE'))
+		        AND COALESCE(l.resource_requirements->>'gpu_compute_capability','') IN ('',gpu.capability)
+		    )
 		  )
 		  -- Per-copy redundancy (migration 00006): a unit is dispatchable while the
 		  -- copies already COUNTABLY covering its redundancy need are below the leaf's
@@ -1016,6 +1179,10 @@ func assignableSelectSQL(selectList, extraWhere, limit string) string {
 		      AND res3.validation_status = 'PENDING'
 		      AND ` + subjectExprSQL("hv3") + ` = req.subject
 		  )
+		  -- Cross-unit correlation_group separation (TI-36 widened): exclude any volunteer
+		  -- subject OR effective host holding an active or completed copy (or pending/agreed
+		  -- result) on another unit in the same non-empty correlation_group.
+		  AND ` + correlationGroupGuardSQL("wu", "$9", "req.subject", "COALESCE($14::uuid, $9)") + `
 		  -- BENCHED requester (account standing, BG-24b): an account the head has BENCHED
 		  -- gets NO dispatch at all until its bench lapses — the per-ACCOUNT standing twin of
 		  -- the per-unit post-failure cooldown just below, enforced beside it because both
@@ -1060,31 +1227,39 @@ func assignableSelectSQL(selectList, extraWhere, limit string) string {
 		  -- Mirrors workunit.FeasibleByDeadline and the FlushReservations/ReserveCopy gates.
 		  AND (
 		    $15::float8 <= 0
-		    OR COALESCE((l.execution_config->>'rsc_fpops_est')::float8, 0) <= 0
+		    OR COALESCE((program.config->>'rsc_fpops_est')::float8, 0) <= 0
 		    OR wu.deadline_seconds <= 0
-		    OR (COALESCE((l.execution_config->>'rsc_fpops_est')::float8, 0)
+		    OR (COALESCE((program.config->>'rsc_fpops_est')::float8, 0)
 		        / NULLIF($15::float8, 0)) <= wu.deadline_seconds
 		  )
 		  ` + extraWhere + `
-		ORDER BY wu.priority DESC, wu.created_at ASC
+		ORDER BY ` + dispatchOrderBySQL("wu", shuffleParam) + `
 		LIMIT ` + limit + `
 		FOR UPDATE OF wu SKIP LOCKED`
 }
 
 // assignableArgs returns the $1-$20 parameters of assignableSelectSQL for one request.
 func (r *PgxWorkUnitRepository) assignableArgs(opts AssignmentOptions) []any {
+	var runtimes, vendors, capabilities []string
+	var budgets []int
+	for _, card := range opts.GPUOffers {
+		runtimes = append(runtimes, card.Runtime)
+		budgets = append(budgets, card.AllowedVRAMMB)
+		vendors = append(vendors, card.Vendor)
+		capabilities = append(capabilities, card.ComputeCapability)
+	}
 	return []any{
 		opts.LeafIDs,
 		opts.BlockedLeafIDs,
 		opts.MaxCPUCores,
 		opts.MaxMemoryMB,
 		opts.MaxDiskMB,
-		opts.HasGPU,
-		opts.MaxGPUVRAMMB,
+		runtimes,
+		budgets,
 		opts.AvailableRuntimes,
 		opts.VolunteerID,
-		opts.GPUVendors,
-		opts.GPUComputeCapabilities,
+		vendors,
+		capabilities,
 		opts.MaxInflightPerVolunteer,
 		opts.HRClass,
 		opts.HostID,
@@ -1132,22 +1307,52 @@ func (r *PgxWorkUnitRepository) FindAssignableBatch(ctx context.Context, opts As
 			SELECT COUNT(*) FROM work_unit_assignment_history cap_h
 			WHERE COALESCE(cap_h.host_id, cap_h.volunteer_id) = COALESCE($14::uuid, $9)
 			  AND cap_h.outcome IS NULL))::int END)`
-	query := assignableSelectSQL(prefixedWorkUnitColumns, extraWhere, limitSQL)
-	if headID != (types.ID{}) {
-		leaseSecs := claimLease.Seconds()
-		if leaseSecs <= 0 {
-			leaseSecs = float64(defaultClaimLeaseSeconds)
+	if headID == (types.ID{}) {
+		shuffleParam := ""
+		if r.dispatchShuffleSeed != "" {
+			args = append(args, r.dispatchShuffleSeed)
+			shuffleParam = fmt.Sprintf("$%d", len(args))
 		}
-		// $23 is this head, $24 the claim lease in seconds.
-		args = append(args, headID, leaseSecs)
-		extraWhere += `
+		query := assignableSelectSQLWithOrder(prefixedWorkUnitColumns, extraWhere, limitSQL, shuffleParam)
+		rows, err := r.db.Query(ctx, query, args...)
+		if err != nil {
+			return nil, apierror.Internal("failed to find assignable batch", err)
+		}
+		defer rows.Close()
+
+		var out []*WorkUnit
+		for rows.Next() {
+			wu, err := scanWorkUnit(rows)
+			if err != nil {
+				return nil, apierror.Internal("failed to scan assignable work unit", err)
+			}
+			out = append(out, wu)
+		}
+		if err := rows.Err(); err != nil {
+			return nil, apierror.Internal("failed to iterate assignable work units", err)
+		}
+		return out, nil
+	}
+
+	leaseSecs := claimLease.Seconds()
+	if leaseSecs <= 0 {
+		leaseSecs = float64(defaultClaimLeaseSeconds)
+	}
+	// $23 is this head, $24 the claim lease in seconds.
+	args = append(args, headID, leaseSecs)
+	shuffleParam := ""
+	if r.dispatchShuffleSeed != "" {
+		args = append(args, r.dispatchShuffleSeed)
+		shuffleParam = fmt.Sprintf("$%d", len(args))
+	}
+	extraWhere += `
 		  -- CLAIM EXCLUDE: another replica's LIVE claim hides the unit; a NULL claim, an
 		  -- expired claim, or THIS head's own claim is claimable.
 		  AND (wu.dispatch_claimed_by IS NULL
 		       OR wu.dispatch_claim_expires_at < NOW()
 		       OR wu.dispatch_claimed_by = $23)`
-		query = `
-		WITH picked AS (` + assignableSelectSQL("wu.id", extraWhere, limitSQL) + `
+	query := `
+		WITH picked AS (` + assignableSelectSQLWithOrder("wu.id", extraWhere, limitSQL, shuffleParam) + `
 		), claimed AS (
 			UPDATE work_units wu SET
 				dispatch_claimed_by = $23,
@@ -1156,8 +1361,7 @@ func (r *PgxWorkUnitRepository) FindAssignableBatch(ctx context.Context, opts As
 			WHERE wu.id = picked.id
 			RETURNING ` + prefixedWorkUnitColumns + `
 		)
-		SELECT * FROM claimed ORDER BY priority DESC, created_at ASC`
-	}
+		SELECT * FROM claimed ORDER BY ` + dispatchOrderBySQL("claimed", shuffleParam)
 	rows, err := r.db.Query(ctx, query, args...)
 	if err != nil {
 		return nil, apierror.Internal("failed to find assignable batch", err)
@@ -1202,9 +1406,10 @@ type DispatchCandidate struct {
 	// enforces in the SQL headroom — forcing full replication around neutralized
 	// copies/results. 0 for an all-OK population, so the cache arithmetic is unchanged.
 	ProbationCoverage int
-	// Runtime is the leaf's execution_config.runtime (for capability matching at
-	// hand-out; WASM stages like every other runtime since PB-11).
-	Runtime string
+	// ProgramRequirements holds pinned matching fields, nil before dispatch.
+	// Runtime is its runtime, including for copies pinned to an older version.
+	ProgramRequirements *leaf.ExecutionConfig
+	Runtime             string
 	// LiveContributors and PendingContributorSubjects together are the trust
 	// SUBJECTS (a live-bound DID, else the per-keypair "vol:<uuid>" sentinel —
 	// trust.SubjectForVolunteer's SQL twin) that ALREADY count toward this unit's
@@ -1258,6 +1463,14 @@ type DispatchCandidate struct {
 	// leaf override (validation_config.trust_floor) when > 0, else the head
 	// default. Resolved regardless of the gate switch, mirroring ResolveTrust.
 	EffectiveTrustFloor int
+	// CorrelationDurableSubjects / CorrelationDurableHosts / CorrelationLiveCopies
+	// snapshot sibling-unit exclusions at refill time when WorkUnit.CorrelationGroup
+	// is non-empty: subjects and effective host keys with COMPLETED copies or
+	// PENDING/AGREED results on other units in the same correlation_group, plus
+	// live copies (outcome IS NULL) on other units in the same correlation_group.
+	CorrelationDurableSubjects []string
+	CorrelationDurableHosts    []types.ID
+	CorrelationLiveCopies      []CorrelationLiveCopy
 }
 
 // FindDispatchableBatch bulk-selects up to `limit` QUEUED, dispatch-eligible work
@@ -1304,6 +1517,19 @@ func (r *PgxWorkUnitRepository) FindDispatchableBatch(ctx context.Context, limit
 	if limit <= 0 {
 		return nil, nil
 	}
+	args := []any{
+		limit, excludeIDs, leafIDs,
+		// $4-$6: the head trust-gate policy (TrustDispatchPolicy) feeding the resolved
+		// (K, floor) of the per-row reservation fields.
+		r.trustDispatch.GateEnabled,
+		r.trustDispatch.DefaultMinCorroborators,
+		r.trustDispatch.DefaultFloor,
+	}
+	shuffleParam := ""
+	if r.dispatchShuffleSeed != "" {
+		args = append(args, r.dispatchShuffleSeed)
+		shuffleParam = fmt.Sprintf("$%d", len(args))
+	}
 	rows, err := r.db.Query(ctx, `
 		SELECT `+prefixedWorkUnitColumns+`,
 			`+effTargetWuL+` AS effective_redundancy,
@@ -1313,93 +1539,31 @@ func (r *PgxWorkUnitRepository) FindDispatchableBatch(ctx context.Context, limit
 				+ (SELECT COUNT(*) FROM results res2
 				   WHERE res2.work_unit_id = wu.id AND res2.validation_status = 'PENDING')
 			) AS active_assignments,
-			-- Non-countable portion of active_assignments (account standing, BG-24b): live
-			-- copies held by a non-OK account + PENDING results stamped non-OK. The cache
-			-- subtracts it from the raw seed above so its in-memory redundancy headroom counts
-			-- only COUNTABLE coverage, matching the SQL headroom below (forced replication).
 			`+nonCountableCoverageSQL("wu.id")+` AS probation_coverage,
 			COALESCE(l.execution_config->>'runtime', 'NATIVE') AS runtime,
-			-- Trust SUBJECTS already counting toward redundancy: live-copy holders (with
-			-- their account and whether the copy counts) and PENDING-result authors, each
-			-- mapped through the subject expression (a live-bound DID, else the
-			-- "vol:<uuid>" sentinel). The hand-out excludes any requester whose subject is
-			-- in either, so each redundant result comes from a DISTINCT principal — two
-			-- devices bound to one live DID are one subject (the volunteer-agnostic refill
-			-- cannot express the per-requester guard; it is re-checked in memory). The two
-			-- stay apart so the cache can stop counting a holder whose copy is closed
-			-- without a result while the unit stays staged.
+			`+programRequirementsSQL+` AS program_requirements,
 			`+liveContributorsSQL("wu")+` AS live_contributors,
 			`+pendingContributorSubjectsSQL("wu")+` AS pending_contributor_subjects,
-			-- Volunteers benched by a recent timeout / mid-run abandon of this unit
-			-- (~one deadline cooldown), each with its latest benching-outcome time so the
-			-- cache can seed TIMED bench entries (PB-9). Only a STARTED copy benches; a
-			-- graceful return of UN-STARTED buffered work (ABANDONED, started_at NULL) is
-			-- not unreliable (#59).
 			`+benchedSnapshotSQL("wu")+` AS benched_ids,
-			-- Trusted contributor subjects: the subset of the live and pending contributors
-			-- that counts TRUSTED for the reservation at refill — live-copy holders by their CURRENT
-			-- volunteer_trust score, PENDING-result authors by the STAMPED submission-time
-			-- score, both against this leaf's resolved floor. The in-memory hand-out unions
-			-- this snapshot with the trusted holds it stages to size how many remaining copies
-			-- stay reserved for trusted subjects (this volunteer-agnostic refill cannot run the
-			-- per-requester reservation itself; the authoritative gate is FlushReservations).
 			`+trustedContributorSubjectsSQL(effTrustFloorSQL("l", "$6"))+` AS trusted_contributor_subjects,
-			-- Resolved trusted-corroborator K and floor (SQL twins of
-			-- transition.TrustPolicy.ResolveTrust): K = 0 when the head gate is off, so the
-			-- in-memory reservation is inert. Carried out per row so the cache reserves exactly
-			-- the slots the SQL landing gate (FlushReservations) will later enforce.
 			`+effTrustKSQL("wu", "l", "$4", "$5")+` AS effective_trust_k,
-			`+effTrustFloorSQL("l", "$6")+` AS effective_trust_floor
+			`+effTrustFloorSQL("l", "$6")+` AS effective_trust_floor,
+			`+correlationDurableSubjectsSQL("wu")+` AS corr_durable_subjects,
+			`+correlationDurableHostsSQL("wu")+` AS corr_durable_hosts,
+			`+correlationLiveCopiesSQL("wu")+` AS corr_live_copies
 		FROM work_units wu
 		JOIN leafs l ON wu.leaf_id = l.id
 		WHERE wu.state = 'QUEUED'
 		  AND l.state = 'ACTIVE'
-		  -- All runtimes stage, WASM included (PB-11): the CLI's WASI runtime is served
-		  -- from the cache like every other gRPC dispatch; the browser immediate-assign
-		  -- path independently dispatches WASM via FindNextAssignable (see the function
-		  -- comment for the arbitration rationale).
-		  -- DB-level backstop: never re-stage a unit the cache already holds in memory.
-		  -- Guard the NULL/empty exclude set explicitly: id = ANY(NULL::uuid[]) is NULL
-		  -- (not FALSE), so a bare NOT (id = ANY($2)) would filter out EVERY row whenever
-		  -- excludeIDs is nil (e.g. a cold-cache refill) — the array-length guard makes an
-		  -- empty/absent exclude set a no-op instead.
 		  AND (array_length($2::uuid[], 1) IS NULL OR NOT (wu.id = ANY($2::uuid[])))
-		  -- Optional leaf scope (the on-demand leaf-scoped refill): when $3 is empty the
-		  -- select spans all ACTIVE leafs; otherwise it is confined to those
-		  -- leafs so a leaf-filtered requester can be served even when the ready pool is
-		  -- monopolized by a higher-priority/older leaf.
 		  AND (array_length($3::uuid[], 1) IS NULL OR wu.leaf_id = ANY($3::uuid[]))
-		  -- Visibility gate (PB-38): the GLOBAL refill ($3 empty) stages PUBLIC leafs
-		  -- only, so an UNLISTED/PRIVATE leaf's units never enter the shared ready pool
-		  -- through discovery-driven dispatch; a LEAF-SCOPED refill (triggered by a
-		  -- requester that named the leaf id — the pin-by-id opt-in) still stages it.
-		  -- The in-memory hand-out mirrors this per-requester (eligibleLocked), so a
-		  -- pinned-leaf unit staged here is still refused to any-leaf requesters.
 		  AND (l.visibility = 'PUBLIC' OR wu.leaf_id = ANY($3::uuid[]))
-		  -- Per-copy redundancy (volunteer-agnostic at refill): COUNTABLE live copies +
-		  -- COUNTABLE PENDING results must be below the leaf's effective redundancy
-		  -- (countableCoverageSQL — account standing, BG-24b: a copy held or a result
-		  -- submitted by a non-OK account does not count, so full replication is forced
-		  -- around it). A unit with one countable live copy but unmet redundancy stays
-		  -- stageable so a SECOND distinct volunteer gets a parallel copy; the per-requester
-		  -- distinctness is re-checked in memory at hand-out. Reduces to the raw live+pending
-		  -- count for an all-OK population.
 		  AND `+countableCoverageSQL("wu.id")+` < `+effTargetWuL+`
-		  -- Copy budget not exhausted (capsNotExhaustedSQL — TB-35): a unit whose budget is
-		  -- spent can never mint another copy row, so staging it would only produce claimless
-		  -- zombie hand-outs; it stays out of the pool until the dead-letter sweep parks it.
 		  AND `+capsNotExhaustedWuL+`
-		ORDER BY wu.priority DESC, wu.created_at ASC
+		ORDER BY `+dispatchOrderBySQL("wu", shuffleParam)+`
 		LIMIT $1
 		FOR UPDATE OF wu SKIP LOCKED`,
-		limit, excludeIDs, leafIDs,
-		// $4-$6: the head trust-gate policy (TrustDispatchPolicy) feeding the resolved
-		// (K, floor) of the per-row reservation fields. The zero policy resolves K = 0, so
-		// the trusted-contributor / K / floor columns are inert (K 0, all subjects "trusted"
-		// is irrelevant), and the cache reserves nothing — behavior unchanged with gate off.
-		r.trustDispatch.GateEnabled,
-		r.trustDispatch.DefaultMinCorroborators,
-		r.trustDispatch.DefaultFloor,
+		args...,
 	)
 	if err != nil {
 		return nil, apierror.Internal("failed to find dispatchable batch", err)
@@ -1411,10 +1575,15 @@ func (r *PgxWorkUnitRepository) FindDispatchableBatch(ctx context.Context, limit
 		var wu WorkUnit
 		var redundancy, active, probationCoverage int
 		var runtime string
+		var program *leaf.ExecutionConfig
 		var liveTexts, pendingTexts, benchedTexts, trustedContribTexts []string
+		var corrSubjTexts, corrHostTexts, corrLiveTexts []string
 		var trustK, trustFloor int
-		if err := scanDispatchWorkUnit(rows, &wu, &redundancy, &active, &probationCoverage, &runtime, &liveTexts, &pendingTexts, &benchedTexts, &trustedContribTexts, &trustK, &trustFloor); err != nil {
+		if err := scanDispatchWorkUnit(rows, &wu, &redundancy, &active, &probationCoverage, &runtime, &program, &liveTexts, &pendingTexts, &benchedTexts, &trustedContribTexts, &trustK, &trustFloor, &corrSubjTexts, &corrHostTexts, &corrLiveTexts); err != nil {
 			return nil, apierror.Internal("failed to scan dispatchable work unit", err)
+		}
+		if program != nil {
+			runtime = program.Runtime
 		}
 		cand := wu
 		out = append(out, DispatchCandidate{
@@ -1424,12 +1593,16 @@ func (r *PgxWorkUnitRepository) FindDispatchableBatch(ctx context.Context, limit
 			ActiveAssignments:          active,
 			ProbationCoverage:          probationCoverage,
 			Runtime:                    runtime,
+			ProgramRequirements:        program,
 			LiveContributors:           parseLiveContributorTexts(liveTexts),
 			PendingContributorSubjects: pendingTexts,
 			Benched:                    parseBenchTexts(benchedTexts),
 			TrustedContributorSubjects: trustedContribTexts,
 			EffectiveTrustK:            trustK,
 			EffectiveTrustFloor:        trustFloor,
+			CorrelationDurableSubjects: corrSubjTexts,
+			CorrelationDurableHosts:    parseIDTexts(corrHostTexts),
+			CorrelationLiveCopies:      parseCorrelationLiveCopies(corrLiveTexts),
 		})
 	}
 	if err := rows.Err(); err != nil {
@@ -1490,6 +1663,18 @@ func (r *PgxWorkUnitRepository) ClaimDispatchableBatch(ctx context.Context, head
 	if leaseSecs <= 0 {
 		leaseSecs = float64(defaultClaimLeaseSeconds)
 	}
+	args := []any{
+		limit, excludeIDs, leafIDs, headID, leaseSecs,
+		// $6-$8: the head trust-gate policy (TrustDispatchPolicy).
+		r.trustDispatch.GateEnabled,
+		r.trustDispatch.DefaultMinCorroborators,
+		r.trustDispatch.DefaultFloor,
+	}
+	shuffleParam := ""
+	if r.dispatchShuffleSeed != "" {
+		args = append(args, r.dispatchShuffleSeed)
+		shuffleParam = fmt.Sprintf("$%d", len(args))
+	}
 	rows, err := r.db.Query(ctx, `
 		UPDATE work_units AS wu SET
 			dispatch_claimed_by = $4,
@@ -1501,32 +1686,15 @@ func (r *PgxWorkUnitRepository) ClaimDispatchableBatch(ctx context.Context, head
 			JOIN leafs l2 ON wu2.leaf_id = l2.id
 			WHERE wu2.state = 'QUEUED'
 			  AND l2.state = 'ACTIVE'
-			  -- All runtimes stage, WASM included (PB-11) — see FindDispatchableBatch. The
-			  -- claim stamped here does NOT hide the unit from the browser immediate-assign
-			  -- path (FindNextAssignable is claim-blind by design), so browser volunteers
-			  -- keep dispatching WASM alongside the cache.
-			  -- DB-level backstop: never re-stage a unit the cache already holds in memory.
 			  AND (array_length($2::uuid[], 1) IS NULL OR NOT (wu2.id = ANY($2::uuid[])))
-			  -- Optional leaf scope (the on-demand leaf-scoped refill).
 			  AND (array_length($3::uuid[], 1) IS NULL OR wu2.leaf_id = ANY($3::uuid[]))
-			  -- Visibility gate (PB-38), exactly as FindDispatchableBatch: the global
-			  -- refill claims PUBLIC only; a leaf-scoped (pin-by-id) refill still claims
-			  -- the named UNLISTED/PRIVATE leaf's units.
 			  AND (l2.visibility = 'PUBLIC' OR wu2.leaf_id = ANY($3::uuid[]))
-			  -- CLAIM EXCLUDE: another replica's LIVE claim hides the unit; a NULL claim,
-			  -- an expired claim, or THIS head's own claim is re-claimable.
 			  AND (wu2.dispatch_claimed_by IS NULL
 			       OR wu2.dispatch_claim_expires_at < NOW()
 			       OR wu2.dispatch_claimed_by = $4)
-			  -- Per-copy redundancy: COUNTABLE live copies + COUNTABLE PENDING results below
-			  -- the leaf's effective redundancy (countableCoverageSQL — account standing,
-			  -- BG-24b: a copy/result held or submitted by a non-OK account does not count, so
-			  -- full replication is forced around it; reduces to raw live+pending when all OK).
 			  AND `+countableCoverageSQL("wu2.id")+` < `+effTargetSQL("wu2", "l2")+`
-			  -- Copy budget not exhausted (capsNotExhaustedSQL — TB-35): never claim a unit
-			  -- for which no copy row can be minted (see FindDispatchableBatch).
 			  AND `+capsNotExhaustedSQL("wu2", "l2")+`
-			ORDER BY wu2.priority DESC, wu2.created_at ASC
+			ORDER BY `+dispatchOrderBySQL("wu2", shuffleParam)+`
 			LIMIT $1
 			FOR UPDATE OF wu2 SKIP LOCKED
 		)
@@ -1539,38 +1707,19 @@ func (r *PgxWorkUnitRepository) ClaimDispatchableBatch(ctx context.Context, head
 				+ (SELECT COUNT(*) FROM results res2
 				   WHERE res2.work_unit_id = wu.id AND res2.validation_status = 'PENDING')
 			) AS active_assignments,
-			-- Non-countable portion of active_assignments (account standing, BG-24b), exactly
-			-- as FindDispatchableBatch emits it: the cache subtracts it to count only COUNTABLE
-			-- coverage in its redundancy headroom (forced replication).
 			`+nonCountableCoverageSQL("wu.id")+` AS probation_coverage,
 			COALESCE(l.execution_config->>'runtime', 'NATIVE') AS runtime,
-			-- Trust SUBJECTS already covering redundancy, live-copy holders and
-			-- PENDING-result authors apart, exactly as FindDispatchableBatch emits them:
-			-- excluded at hand-out so each result comes from a distinct principal — two
-			-- devices of one live DID are one subject. Rows with NULL volunteer_id are
-			-- dropped by the joins.
+			`+programRequirementsSQL+` AS program_requirements,
 			`+liveContributorsSQL("wu")+` AS live_contributors,
 			`+pendingContributorSubjectsSQL("wu")+` AS pending_contributor_subjects,
-			-- Volunteers benched by a recent timeout / mid-run abandon of this unit (cooldown
-			-- ~1 deadline), each with its latest benching-outcome time so the cache can seed
-			-- TIMED bench entries (PB-9). Only a STARTED copy benches; a graceful return of
-			-- un-started buffered work (ABANDONED, started_at NULL) is not unreliable (#59).
 			`+benchedSnapshotSQL("wu")+` AS benched_ids,
-			-- Trusted contributor subjects + resolved K / floor, exactly as
-			-- FindDispatchableBatch computes them (the trusted subset of the contributors, and
-			-- the SQL twins of transition.TrustPolicy.ResolveTrust), carried out per claimed
-			-- row so the cache reserves the slots the FlushReservations landing gate enforces.
-			-- Inert when the head gate is off (K resolves to 0).
 			`+trustedContributorSubjectsSQL(effTrustFloorSQL("l", "$8"))+` AS trusted_contributor_subjects,
 			`+effTrustKSQL("wu", "l", "$6", "$7")+` AS effective_trust_k,
-			`+effTrustFloorSQL("l", "$8")+` AS effective_trust_floor`,
-		limit, excludeIDs, leafIDs, headID, leaseSecs,
-		// $6-$8: the head trust-gate policy (TrustDispatchPolicy) feeding the resolved
-		// (K, floor) of the per-row reservation fields. The zero policy resolves K = 0, so
-		// the carried fields are inert and the cache reserves nothing (gate-off behavior).
-		r.trustDispatch.GateEnabled,
-		r.trustDispatch.DefaultMinCorroborators,
-		r.trustDispatch.DefaultFloor,
+			`+effTrustFloorSQL("l", "$8")+` AS effective_trust_floor,
+			`+correlationDurableSubjectsSQL("wu")+` AS corr_durable_subjects,
+			`+correlationDurableHostsSQL("wu")+` AS corr_durable_hosts,
+			`+correlationLiveCopiesSQL("wu")+` AS corr_live_copies`,
+		args...,
 	)
 	if err != nil {
 		return nil, apierror.Internal("failed to claim dispatchable batch", err)
@@ -1582,10 +1731,15 @@ func (r *PgxWorkUnitRepository) ClaimDispatchableBatch(ctx context.Context, head
 		var wu WorkUnit
 		var redundancy, active, probationCoverage int
 		var runtime string
+		var program *leaf.ExecutionConfig
 		var liveTexts, pendingTexts, benchedTexts, trustedContribTexts []string
+		var corrSubjTexts, corrHostTexts, corrLiveTexts []string
 		var trustK, trustFloor int
-		if err := scanDispatchWorkUnit(rows, &wu, &redundancy, &active, &probationCoverage, &runtime, &liveTexts, &pendingTexts, &benchedTexts, &trustedContribTexts, &trustK, &trustFloor); err != nil {
+		if err := scanDispatchWorkUnit(rows, &wu, &redundancy, &active, &probationCoverage, &runtime, &program, &liveTexts, &pendingTexts, &benchedTexts, &trustedContribTexts, &trustK, &trustFloor, &corrSubjTexts, &corrHostTexts, &corrLiveTexts); err != nil {
 			return nil, apierror.Internal("failed to scan claimed work unit", err)
+		}
+		if program != nil {
+			runtime = program.Runtime
 		}
 		cand := wu
 		out = append(out, DispatchCandidate{
@@ -1595,12 +1749,16 @@ func (r *PgxWorkUnitRepository) ClaimDispatchableBatch(ctx context.Context, head
 			ActiveAssignments:          active,
 			ProbationCoverage:          probationCoverage,
 			Runtime:                    runtime,
+			ProgramRequirements:        program,
 			LiveContributors:           parseLiveContributorTexts(liveTexts),
 			PendingContributorSubjects: pendingTexts,
 			Benched:                    parseBenchTexts(benchedTexts),
 			TrustedContributorSubjects: trustedContribTexts,
 			EffectiveTrustK:            trustK,
 			EffectiveTrustFloor:        trustFloor,
+			CorrelationDurableSubjects: corrSubjTexts,
+			CorrelationDurableHosts:    parseIDTexts(corrHostTexts),
+			CorrelationLiveCopies:      parseCorrelationLiveCopies(corrLiveTexts),
 		})
 	}
 	if err := rows.Err(); err != nil {
@@ -1726,30 +1884,46 @@ func (r *PgxWorkUnitRepository) FlushReservations(ctx context.Context, recs []Fl
 			(work_unit_id, volunteer_id, host_id, assigned_at, reserved_until, deadline_seconds)
 		SELECT v.id, v.vol, v.host_id, NOW(), v.reserved_until, v.deadline_seconds
 		FROM (
-			-- Deduplicate the incoming holds per (work unit, trust subject) BEFORE the
-			-- guards run. All rows of this single INSERT..SELECT evaluate their NOT EXISTS
-			-- guards against the SAME pre-statement snapshot, so two holds for one unit by
-			-- two devices sharing one live DID (one subject) would BOTH pass the same-subject
-			-- guards below and both land — a redundant same-principal copy. Collapsing to one
-			-- row per (unit, subject) here (DISTINCT ON keeps the first) guarantees at most one
-			-- copy per principal per unit lands in a batch; the dropped hold is absent from
-			-- RETURNING, so the caller voids it. (The exact same-volunteer duplicate is also
-			-- caught by the ON CONFLICT below; this additionally closes the sibling-device case.)
-			SELECT DISTINCT ON (u.id, `+subjectExprSQL("dv")+`)
-			       u.id, u.vol, u.host_id, u.reserved_until, u.deadline_seconds
+			-- Deduplicate incoming holds BEFORE the pre-statement snapshot guards run:
+			--   1. At most one copy per (unit, trust subject) in a batch.
+			--   2. When correlation_group is non-empty, at most one copy per
+			--      (correlation_group, trust subject) AND per (correlation_group, eff_host)
+			--      in a single batch so two correlated units for one upstream item cannot both
+			--      land for the same principal or machine against the same snapshot.
+			SELECT vd.id, vd.vol, vd.host_id, vd.reserved_until, vd.deadline_seconds
 			FROM (
-				SELECT unnest($1::uuid[]) AS id,
-				       unnest($2::uuid[]) AS vol,
-				       unnest($5::uuid[]) AS host_id,
-				       unnest($3::timestamptz[]) AS reserved_until,
-				       unnest($4::int[]) AS deadline_seconds
-			) u
-			JOIN volunteers dv ON dv.id = u.vol
-			ORDER BY u.id, `+subjectExprSQL("dv")+`
+				SELECT u.id, u.vol, u.host_id, u.reserved_until, u.deadline_seconds, u.ord,
+				       ROW_NUMBER() OVER (
+				           PARTITION BY u.id, `+subjectExprSQL("dv")+`
+				           ORDER BY u.ord
+				       ) AS rn_unit_subj,
+				       CASE WHEN du.correlation_group IS NOT NULL AND du.correlation_group <> '' THEN
+				           ROW_NUMBER() OVER (
+				               PARTITION BY CASE WHEN du.correlation_group IS NOT NULL THEN correlation_owner(du.leaf_id) END,
+				                     du.correlation_campaign, du.correlation_group, `+subjectExprSQL("dv")+`
+				               ORDER BY u.ord
+				           )
+				       ELSE 1 END AS rn_corr_subj,
+				       CASE WHEN du.correlation_group IS NOT NULL AND du.correlation_group <> '' THEN
+				           ROW_NUMBER() OVER (
+				               PARTITION BY CASE WHEN du.correlation_group IS NOT NULL THEN correlation_owner(du.leaf_id) END,
+				                     du.correlation_campaign, du.correlation_group, COALESCE(u.host_id, u.vol)
+				               ORDER BY u.ord
+				           )
+				       ELSE 1 END AS rn_corr_host
+				FROM unnest($1::uuid[], $2::uuid[], $5::uuid[], $3::timestamptz[], $4::int[])
+				     WITH ORDINALITY AS u(id, vol, host_id, reserved_until, deadline_seconds, ord)
+				JOIN volunteers dv ON dv.id = u.vol
+				JOIN work_units du ON du.id = u.id
+			) vd
+			WHERE vd.rn_unit_subj = 1
+			  AND vd.rn_corr_subj = 1
+			  AND vd.rn_corr_host = 1
 		) AS v
 		JOIN work_units wu ON wu.id = v.id AND wu.state = 'QUEUED'
 		JOIN leafs l ON l.id = wu.leaf_id
 		JOIN volunteers vv ON vv.id = v.vol
+		`+programJoinSQL+`
 		WHERE `+countableCoverageSQL("v.id")+` < `+effTargetWuL+`
 		  -- Copy budget not exhausted (capsNotExhaustedSQL — TB-35): the landing twin of the
 		  -- refill gates. A stale staged candidate whose budget was exhausted after refill
@@ -1784,6 +1958,10 @@ func (r *PgxWorkUnitRepository) FlushReservations(ctx context.Context, recs []Fl
 		      AND lc.outcome IS NULL
 		      AND `+subjectExprSQL("lv")+` = `+subjectExprSQL("vv")+`
 		  )
+		  -- Cross-unit correlation_group separation (landing twin of FindNextAssignable):
+		  -- refuse when this principal OR effective host holds an active or completed copy
+		  -- (or pending/agreed result) on another unit in the same correlation_group.
+		  AND `+reserveCorrelationSQL("wu", "v.vol", subjectExprSQL("vv"), "COALESCE(v.host_id, v.vol)")+`
 		  -- BENCHED reserver (account standing, BG-24b): a benched account's reservation must
 		  -- NOT land — the landing-side twin of the FindNextAssignable BENCHED gate, enforced
 		  -- here beside the cooldown because both refuse a copy this reserver may not hold
@@ -1803,9 +1981,9 @@ func (r *PgxWorkUnitRepository) FlushReservations(ctx context.Context, recs []Fl
 		  -- workunit.FeasibleByDeadline and the FindNextAssignable / ReserveCopy gates.
 		  AND (
 		    COALESCE((vv.hardware_capabilities->>'benchmark_fpops')::float8, 0) <= 0
-		    OR COALESCE((l.execution_config->>'rsc_fpops_est')::float8, 0) <= 0
+		    OR COALESCE((program.config->>'rsc_fpops_est')::float8, 0) <= 0
 		    OR wu.deadline_seconds <= 0
-		    OR (COALESCE((l.execution_config->>'rsc_fpops_est')::float8, 0)
+		    OR (COALESCE((program.config->>'rsc_fpops_est')::float8, 0)
 		        / NULLIF((vv.hardware_capabilities->>'benchmark_fpops')::float8, 0)) <= wu.deadline_seconds
 		  )
 		  -- Trusted-corroborator reservation (trust gate): the authoritative LANDING-side twin
@@ -2053,6 +2231,10 @@ func (r *PgxWorkUnitRepository) ReserveNextAssignable(ctx context.Context, opts 
 	}
 	reservedUntil := time.Now().UTC().Add(hold)
 	if _, err := r.ReserveCopy(ctx, wu.ID, opts.VolunteerID, opts.HostID, reservedUntil, wu.DeadlineSeconds); err != nil {
+		if e, ok := err.(*apierror.APIError); ok && e.Code == "CONFLICT" && wu.CorrelationGroup != nil {
+			// Another replica won while this request was selecting its candidate.
+			return nil, nil
+		}
 		return nil, err
 	}
 	// Echo the reservation window on the returned unit (transient, for the proto
@@ -2090,6 +2272,7 @@ func (r *PgxWorkUnitRepository) ReserveCopy(ctx context.Context, workUnitID, vol
 		FROM work_units wu
 		JOIN leafs l ON l.id = wu.leaf_id
 		JOIN volunteers vv ON vv.id = $2
+		`+programJoinSQL+`
 		WHERE wu.id = $1 AND wu.state = 'QUEUED'
 		  -- Copy budget not exhausted (capsNotExhaustedSQL — TB-35): the spot-check landing
 		  -- twin of the FlushReservations gate — never mint a copy row past the ceiling.
@@ -2125,6 +2308,8 @@ func (r *PgxWorkUnitRepository) ReserveCopy(ctx context.Context, workUnitID, vol
 		      AND lc.outcome IS NULL
 		      AND `+subjectExprSQL("lv")+` = `+subjectExprSQL("vv")+`
 		  )
+		  -- Cross-unit correlation_group separation (single-copy / spot-check landing twin).
+		  AND `+reserveCorrelationSQL("wu", "$2", subjectExprSQL("vv"), "COALESCE($5::uuid, $2)")+`
 		  -- BENCHED reserver (account standing, BG-24b): a benched account may not create a
 		  -- copy — the spot-check landing twin of the FindNextAssignable / FlushReservations
 		  -- BENCHED gate, enforced beside the cooldown (both refuse a copy this reserver may
@@ -2143,9 +2328,9 @@ func (r *PgxWorkUnitRepository) ReserveCopy(ctx context.Context, workUnitID, vol
 		  -- benchmark / rsc_fpops_est / deadline is unknown. Mirrors workunit.FeasibleByDeadline.
 		  AND (
 		    COALESCE((vv.hardware_capabilities->>'benchmark_fpops')::float8, 0) <= 0
-		    OR COALESCE((l.execution_config->>'rsc_fpops_est')::float8, 0) <= 0
+		    OR COALESCE((program.config->>'rsc_fpops_est')::float8, 0) <= 0
 		    OR wu.deadline_seconds <= 0
-		    OR (COALESCE((l.execution_config->>'rsc_fpops_est')::float8, 0)
+		    OR (COALESCE((program.config->>'rsc_fpops_est')::float8, 0)
 		        / NULLIF((vv.hardware_capabilities->>'benchmark_fpops')::float8, 0)) <= wu.deadline_seconds
 		  )
 		ON CONFLICT (work_unit_id, volunteer_id) WHERE outcome IS NULL DO NOTHING

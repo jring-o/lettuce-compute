@@ -1,6 +1,7 @@
 package transition
 
 import (
+	"github.com/lettuce-compute/infrastructure/internal/leaf"
 	"github.com/lettuce-compute/infrastructure/internal/result"
 	"github.com/lettuce-compute/infrastructure/internal/trust"
 	"github.com/lettuce-compute/infrastructure/internal/types"
@@ -40,6 +41,32 @@ func ScoreForResult(r *result.Result) int {
 // row (nil stamp, created before the standing feature) counts as OK.
 func StandingCountable(r *result.Result) bool {
 	return r.StandingAtSubmit == nil || *r.StandingAtSubmit == volunteer.StandingOK
+}
+
+// DecisionResults selects the rows that enter the verdict and its winning set.
+// NONE accepts one eligible result. Other attempts, including a late return,
+// never count against it and are superseded atomically on acceptance. Keep
+// the complete pending set when there is no winner so coverage and retries
+// still follow the normal standing and copy-budget rules.
+func DecisionResults(mode string, policy RedundancyPolicy, pending, matched []*result.Result) ([]*result.Result, []*result.Result) {
+	if mode != leaf.ComparisonNone {
+		return pending, matched
+	}
+	var first *result.Result
+	for _, r := range matched {
+		if !StandingCountable(r) || (policy.MinTrustedCorroborators > 0 && ScoreForResult(r) < policy.TrustFloor) {
+			continue
+		}
+		if first == nil || r.SubmittedAt.Before(first.SubmittedAt) ||
+			(r.SubmittedAt.Equal(first.SubmittedAt) && r.ID.String() < first.ID.String()) {
+			first = r
+		}
+	}
+	if first == nil {
+		return pending, nil
+	}
+	selected := []*result.Result{first}
+	return selected, selected
 }
 
 // BuildComparisonVerdict computes the subject-level comparison verdict from the compared

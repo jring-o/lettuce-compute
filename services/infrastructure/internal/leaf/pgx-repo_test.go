@@ -874,3 +874,25 @@ func TestDeleteWithCreditHistory(t *testing.T) {
 		t.Errorf("HTTPStatus = %d, want 409", apiErr.HTTPStatus)
 	}
 }
+
+func TestCheckComparisonPolicy(t *testing.T) {
+	pool, cleanup := setupTestDB(t)
+	defer cleanup()
+	uid := createTestUser(t, pool, "comparison-policy")
+	repo := NewPgxRepository(pool)
+	lf := newTestLeaf(&uid)
+	lf.ValidationConfig.ComparisonMode = ComparisonNone
+	lf.ValidationConfig.RedundancyFactor = 1
+	if err := repo.Create(t.Context(), lf); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.CheckComparisonPolicy(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(t.Context(), "UPDATE leafs SET state='ACTIVE' WHERE id=$1", lf.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.CheckComparisonPolicy(t.Context()); err == nil {
+		t.Fatal("active leaf escaped policy")
+	}
+}

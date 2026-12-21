@@ -35,9 +35,13 @@ type PersistedTask struct {
 	// had accumulated under previous daemon sessions, persisted so displayed elapsed/
 	// CPU time does not count the wall-clock gap while the daemon was stopped. Both are
 	// additive (a file written by an older client simply omits them → treated as 0).
-	ElapsedAccruedSeconds   int64             `json:"elapsed_accrued_seconds,omitempty"`
-	PausedAccruedSeconds    int64             `json:"paused_accrued_seconds,omitempty"`
-	PID                     int               `json:"pid,omitempty"` // OS PID for resuming suspended orphans
+	ElapsedAccruedSeconds int64 `json:"elapsed_accrued_seconds,omitempty"`
+	PausedAccruedSeconds  int64 `json:"paused_accrued_seconds,omitempty"`
+	PID                   int   `json:"pid,omitempty"` // OS PID for resuming suspended orphans
+	// A frozen process already owns a device and retains its original
+	// allowance. Both must still fit before it can be woken.
+	GPUDeviceID string `json:"gpu_device_id,omitempty"`
+	GPUGrantMB  int64  `json:"gpu_grant_mb,omitempty"`
 	// ContainerID is the engine id of a container unit's container, recorded so
 	// the next launch can unpause and adopt it (a container has no PID to
 	// resume by). Empty for native units and before the container exists. A

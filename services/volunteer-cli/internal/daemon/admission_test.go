@@ -99,3 +99,24 @@ func TestCanAccommodateWU_GPUExclusivity(t *testing.T) {
 	// Let the slot goroutine drain.
 	time.Sleep(50 * time.Millisecond)
 }
+
+func TestNativeGPUExclusivityAcrossVendors(t *testing.T) {
+	d := newTestDaemon(&mockClient{}, &mockRuntime{canHandle: true})
+	d.slotManager = NewSlotManager(4, d.logger)
+	d.cachedHW = &lettucev1.HardwareCapabilities{Gpus: []*lettucev1.GpuInfo{{Vendor: "nvidia"}, {Vendor: "amd"}}}
+	d.cfg.ResourceLimits.MaxMemoryMB = 0
+	d.limiter = nil
+	old := freeSystemMemoryMB
+	freeSystemMemoryMB = func() (int, bool) { return 0, false }
+	t.Cleanup(func() { freeSystemMemoryMB = old })
+	wu := &runtime.WorkUnit{Runtime: "native", ExecutionSpec: runtime.ExecutionSpec{GPURequired: true, GPUType: "NVIDIA"}}
+	if ok, why := d.canAccommodateWU(wu); !ok {
+		t.Fatalf("free NVIDIA card blocked: %s", why)
+	}
+	// A native slot awaiting StartWork holds the only compatible card.
+	d.slotManager.slots[0].active = true
+	d.slotManager.slots[0].wu = wu
+	if ok, _ := d.canAccommodateWU(wu); ok {
+		t.Fatal("accepted another NVIDIA job while only AMD was free")
+	}
+}

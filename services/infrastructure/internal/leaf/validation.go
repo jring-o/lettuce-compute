@@ -129,6 +129,64 @@ func validateImageRegistryHost(imageRef string) error {
 // sha256HexRegex matches a lowercase hex SHA-256 digest (exactly 64 hex chars).
 var sha256HexRegex = regexp.MustCompile(`^[a-f0-9]{64}$`)
 
+// sharedArtifactNameRegex validates safe single-segment shared artifact filenames.
+var sharedArtifactNameRegex = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$`)
+
+func validateSharedArtifacts(c *ExecutionConfig) *apierror.APIError {
+	if len(c.SharedArtifacts) == 0 {
+		return nil
+	}
+	if c.Runtime == RuntimeWasm {
+		return apierror.ValidationError("shared_artifacts are not supported when runtime is WASM",
+			validationDetail{Field: "shared_artifacts", Reason: "not_applicable_for_wasm"})
+	}
+	if len(c.SharedArtifacts) > 16 {
+		return apierror.ValidationError("shared_artifacts may have at most 16 entries",
+			validationDetail{Field: "shared_artifacts", Reason: "too_many"})
+	}
+	seenNames := make(map[string]bool, len(c.SharedArtifacts))
+	sizes := map[string]int64{}
+	for i, art := range c.SharedArtifacts {
+		fieldPrefix := fmt.Sprintf("shared_artifacts[%d]", i)
+		if !sharedArtifactNameRegex.MatchString(art.Name) || strings.Contains(art.Name, "..") || strings.HasSuffix(art.Name, ".") {
+			return apierror.ValidationError(
+				fmt.Sprintf("%s.name must match %s and not contain '..'", fieldPrefix, sharedArtifactNameRegex.String()),
+				validationDetail{Field: fieldPrefix + ".name", Reason: "invalid_name"})
+		}
+		if seenNames[strings.ToLower(art.Name)] {
+			return apierror.ValidationError(
+				fmt.Sprintf("%s.name %q is duplicated", fieldPrefix, art.Name),
+				validationDetail{Field: fieldPrefix + ".name", Reason: "duplicate_name"})
+		}
+		seenNames[strings.ToLower(art.Name)] = true
+		if size, ok := sizes[art.SHA256]; ok && size != art.SizeBytes {
+			return apierror.ValidationError("shared files with the same digest must declare the same size", validationDetail{Field: fieldPrefix + ".size_bytes", Reason: "inconsistent_size"})
+		}
+		sizes[art.SHA256] = art.SizeBytes
+		if art.URL == "" {
+			return apierror.ValidationError(
+				fmt.Sprintf("%s.url is required", fieldPrefix),
+				validationDetail{Field: fieldPrefix + ".url", Reason: "required"})
+		}
+		if err := validateBinaryURL(art.URL); err != nil {
+			return apierror.ValidationError(
+				fmt.Sprintf("%s.url: %s", fieldPrefix, err),
+				validationDetail{Field: fieldPrefix + ".url", Reason: "invalid_url"})
+		}
+		if !isValidSHA256Hex(art.SHA256) {
+			return apierror.ValidationError(
+				fmt.Sprintf("%s.sha256 must be a 64-character lowercase hex SHA-256 digest", fieldPrefix),
+				validationDetail{Field: fieldPrefix + ".sha256", Reason: "invalid_sha256"})
+		}
+		if art.SizeBytes < 0 || art.SizeBytes > MaxSharedArtifactBytes {
+			return apierror.ValidationError(
+				fmt.Sprintf("%s.size_bytes must be between 0 and %d", fieldPrefix, MaxSharedArtifactBytes),
+				validationDetail{Field: fieldPrefix + ".size_bytes", Reason: "out_of_range"})
+		}
+	}
+	return nil
+}
+
 // isValidSHA256Hex reports whether s is a 64-character lowercase hex string.
 func isValidSHA256Hex(s string) bool {
 	return sha256HexRegex.MatchString(s)
@@ -383,6 +441,9 @@ func ValidateExecutionConfig(c *ExecutionConfig) *apierror.APIError {
 	if err := validateBinaryChecksums(c); err != nil {
 		return err
 	}
+	if err := validateSharedArtifacts(c); err != nil {
+		return err
+	}
 
 	// Container validation
 	if c.Runtime == RuntimeContainer {
@@ -478,10 +539,15 @@ func ValidateExecutionConfig(c *ExecutionConfig) *apierror.APIError {
 		}
 	}
 
-	// GPU tasks require container or WASM runtime (native binaries don't support GPU device passthrough)
+	// Native device support depends on the executable and device binding,
+	// independently of any auxiliary files the leaf declares.
 	if c.GPURequired && c.Runtime == RuntimeNative {
-		return apierror.ValidationError("GPU tasks require container or WASM runtime",
-			validationDetail{Field: "runtime", Reason: "gpu_requires_container_or_wasm"})
+		switch c.GPUType {
+		case "", GPUTypeAny, GPUTypeNvidia, GPUTypeMetal, GPUTypeApple:
+		default:
+			return apierror.ValidationError("native gpu_type must be ANY, NVIDIA, METAL, or APPLE",
+				validationDetail{Field: "gpu_type", Reason: "invalid_for_native"})
+		}
 	}
 
 	// Script validation (for future use)
@@ -509,11 +575,11 @@ func ValidateExecutionConfig(c *ExecutionConfig) *apierror.APIError {
 		switch c.GPUType {
 		case "":
 			// Empty gpu_type is valid — ApplyExecutionConfigDefaults will set it to ANY.
-		case GPUTypeAny, GPUTypeNvidia, GPUTypeAMD, GPUTypeWebGPU:
+		case GPUTypeAny, GPUTypeNvidia, GPUTypeAMD, GPUTypeApple, GPUTypeMetal, GPUTypeWebGPU:
 			// valid
 		default:
 			return apierror.ValidationError(
-				fmt.Sprintf("invalid gpu_type: %q; must be one of ANY, NVIDIA, AMD, WEBGPU", c.GPUType),
+				fmt.Sprintf("invalid gpu_type: %q; must be one of ANY, NVIDIA, AMD, APPLE, METAL, WEBGPU", c.GPUType),
 				validationDetail{Field: "gpu_type", Reason: "invalid_value"})
 		}
 	}
@@ -560,6 +626,14 @@ func RejectRemovedValidationConfigKeys(raw json.RawMessage) *apierror.APIError {
 	var keys map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &keys); err != nil {
 		return nil
+	}
+	// Older clients may send zero or null while clearing the retired cap.
+	if value, present := keys["max_output_bytes"]; present {
+		var limit int
+		if err := json.Unmarshal(value, &limit); err != nil || limit != 0 {
+			return apierror.ValidationError("max_output_bytes has been removed; set data_config.max_output_size_bytes instead",
+				validationDetail{Field: "max_output_bytes", Reason: "removed"})
+		}
 	}
 	if _, present := keys["max_success_copies"]; present {
 		return apierror.ValidationError(
@@ -665,16 +739,48 @@ func ValidateValidationConfig(c *ValidationConfig) *apierror.APIError {
 	// Comparison mode. CUSTOM is a recognized mode but has no runtime comparator (the engine
 	// errors on it and the unit would park forever), so it is rejected here until implemented.
 	switch c.ComparisonMode {
-	case ComparisonExact, ComparisonNumericTolerance:
+	case ComparisonExact, ComparisonNumericTolerance, ComparisonNone:
 		// valid
 	case ComparisonCustom:
 		return apierror.ValidationError(
-			"comparison_mode CUSTOM is not yet supported; use EXACT or NUMERIC_TOLERANCE",
+			"comparison_mode CUSTOM is not yet supported; use EXACT, NUMERIC_TOLERANCE, or NONE",
 			validationDetail{Field: "comparison_mode", Reason: "not_yet_supported"})
 	default:
 		return apierror.ValidationError(
-			fmt.Sprintf("invalid comparison_mode: %q; must be one of EXACT, NUMERIC_TOLERANCE, CUSTOM", c.ComparisonMode),
+			fmt.Sprintf("invalid comparison_mode: %q; must be one of EXACT, NUMERIC_TOLERANCE, NONE, CUSTOM", c.ComparisonMode),
 			validationDetail{Field: "comparison_mode", Reason: "invalid_value"})
+	}
+
+	if c.ComparisonMode == ComparisonNone {
+		if effTarget != 1 {
+			return apierror.ValidationError(
+				"NONE requires target_copies = 1 (single-copy acceptance cannot be combined with multi-copy consensus)",
+				validationDetail{Field: "target_copies", Reason: "must_be_1_for_none"})
+		}
+		if c.SpotCheckEnabled {
+			return apierror.ValidationError(
+				"spot_check_enabled is not permitted with comparison_mode NONE (spot-checks force 2-of-2 multi-copy consensus)",
+				validationDetail{Field: "spot_check_enabled", Reason: "incompatible_with_none"})
+		}
+		if c.NumericTolerance != nil {
+			return apierror.ValidationError(
+				"numeric_tolerance is not applicable when comparison_mode is NONE",
+				validationDetail{Field: "numeric_tolerance", Reason: "not_applicable_for_mode"})
+		}
+		if len(c.IgnoreFields) > 0 {
+			return apierror.ValidationError(
+				"ignore_fields is not applicable when comparison_mode is NONE",
+				validationDetail{Field: "ignore_fields", Reason: "not_applicable_for_mode"})
+		}
+		if c.AuditRate > 0 {
+			return apierror.ValidationError("audit_rate requires a comparison method for reruns",
+				validationDetail{Field: "audit_rate", Reason: "comparison_required"})
+		}
+	}
+	if c.ComparisonMode == ComparisonNone || len(c.OutputSchema) > 0 {
+		if err := ValidateOutputSchemaConfig(c.OutputSchema); err != nil {
+			return err
+		}
 	}
 
 	// Numeric tolerance required when mode = NUMERIC_TOLERANCE
@@ -769,10 +875,10 @@ func ValidateValidationConfig(c *ValidationConfig) *apierror.APIError {
 				"allow_external_output requires a non-empty external_output_hosts allowlist",
 				validationDetail{Field: "external_output_hosts", Reason: "required_non_empty"})
 		}
-		if c.ComparisonMode == ComparisonNumericTolerance {
+		if c.ComparisonMode == ComparisonNumericTolerance || len(c.OutputSchema) > 0 {
 			return apierror.ValidationError(
-				"allow_external_output is not permitted with comparison_mode NUMERIC_TOLERANCE: external reference bytes are hashed and discarded, so numeric comparison is impossible",
-				validationDetail{Field: "allow_external_output", Reason: "incompatible_with_numeric_tolerance"})
+				"allow_external_output is not permitted with numeric comparison or output_schema: the head needs inline output",
+				validationDetail{Field: "allow_external_output", Reason: "incompatible_with_comparison_mode"})
 		}
 		if err := validateExternalOutputHosts(c.ExternalOutputHosts); err != nil {
 			return err

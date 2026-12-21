@@ -93,6 +93,26 @@ accept a fractional figure, which clients before per-task grants could send.)
 
 ---
 
+## Request a GPU
+
+Use `execution_config.gpu_required` to require a device and `gpu_type`
+to restrict the vendor or backend. Put `min_gpu_vram_mb` and any exact
+`gpu_compute_capability` in `resource_requirements`. Either block's
+`gpu_required` flag requests a GPU. A single enabled card must support
+the task runtime, match the requested hardware, and have enough memory
+within the volunteer's allowance. The head uses the pinned executable's
+runtime and vendor together with the leaf's current machine requirements.
+Upgrade clients before scheduling GPU work. An older client that omits
+per-card runtime support remains eligible for CPU work.
+
+Native tasks require a trusted head and a checksum for each executable.
+They can use a CUDA device identified by UUID on Linux or Windows, or
+a single Apple Metal device on Apple silicon. Container support depends on
+the host and engine. Native and container tasks reserve from the same
+pool. The client selects an eligible device and tells the program its
+allowance. A trusted native program must respect those instructions.
+A GPU task can run without shared files. A CPU task can request them.
+
 ## Reporting progress (recommended)
 
 Have your entrypoint report progress so contributors can see how far along a work
@@ -168,6 +188,49 @@ Keep checkpoint writes best-effort (never fail the unit on a write error) and
 within `max_checkpoint_size_bytes` (default 100 MB).
 
 ---
+
+## Reuse a file across work units
+
+Native and container leaves can put up to 16 entries in
+`execution_config.shared_artifacts`. Each entry gives a single filename,
+an HTTPS URL, the lowercase SHA-256 digest of the bytes, and optionally
+`size_bytes`. Measure the file before publishing. A missing or zero size
+reserves up to 64 GiB for that file. Use a different name for each file,
+including when compared without regard to case. Use per-unit input for
+data that varies from task to task.
+
+For example, a simulation that needs a common mesh can set the following
+field. Replace the example URL, digest, and length together.
+
+```json
+{
+  "shared_artifacts": [
+    {
+      "name": "mesh.bin",
+      "url": "https://example.org/v1/mesh.bin",
+      "sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+      "size_bytes": 3
+    }
+  ]
+}
+```
+
+The volunteer verifies the bytes before use. Read `LETTUCE_ARTIFACTS_JSON`
+as a JSON object mapping each name to its local path. Containers also get
+read-only mounts at `/artifacts/<name>`. Native tasks get a directory of
+links when the filesystem supports them. `LETTUCE_ARTIFACTS_DIR` names
+that directory when available. Use the manifest on every platform to find
+files by name. Treat all shared files as read-only inputs regardless of
+their position in the list.
+
+Budget for the image, all distinct cold files, and the task workspace
+in `resource_requirements.min_disk_mb`. Set `execution_config.max_disk_mb`
+for the workspace alone. A cached image still needs space for missing
+files. The client counts each hard-linked file and image ID once. For
+different images it budgets full sizes because layer overlap is unknown.
+
+Interrupted transfers resume when the origin supports byte ranges. An
+expired reservation still ends preparation.
 
 ## Updating a leaf's artifact — versions & rollback
 
@@ -658,6 +721,47 @@ Allow space for the encoded JSON in `max_output_size_bytes`. For deterministic
 binary results, use `EXACT` comparison on the whole object or select
 `gpu_output_base64` in `compare_fields`. A missing input, disabled GPU, or
 failed shader stops this job. CPU jobs still use `/work/output.dat` or stdout.
+
+## Check output structure and compare copies
+
+An optional `validation_config.output_schema` checks inline JSON before
+comparison. For example, these settings require a measurement and two
+matching copies.
+
+```json
+{
+  "validation_config": {
+    "comparison_mode": "EXACT",
+    "redundancy_factor": 2,
+    "agreement_threshold": 1.0,
+    "output_schema": {
+      "type": "object",
+      "required": ["temperature"],
+      "properties": {"temperature": {"type": "number"}},
+      "additionalProperties": false
+    }
+  },
+  "data_config": {"max_output_size_bytes": 4096}
+}
+```
+
+The head applies the size limit to the submitted bytes before database
+normalization. It rejects unsupported assertions at configuration time.
+The supported subset covers types, required fields, properties, arrays,
+string and numeric bounds, patterns, enum, const, local references, and
+`allOf`, `anyOf`, and `oneOf`. Keep the compact schema within 256 KiB
+and 32 nested levels. The head bounds evaluation depth and total checks.
+
+Choose `NUMERIC_TOLERANCE` with a positive tolerance and fields to compare
+for approximate agreement. Both comparison modes can use an output schema.
+To remove it, set `output_schema` to `null`.
+
+If the head permits it, use `NONE` with an output schema, one target copy,
+and a quorum of one. Set `redundancy_factor` to 1 and clear any conflicting
+copy or comparison settings. Disable spot checks and leaf-level audits.
+The first eligible valid submission can earn credit. The head skips
+comparison audits for these tasks. A valid output can still describe a
+failed measurement. The research program determines which readings to use.
 
 ## Operating your leaf
 

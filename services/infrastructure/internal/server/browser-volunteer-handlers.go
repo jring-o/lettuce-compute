@@ -63,7 +63,8 @@ type browserVolunteerDeps struct {
 	// stamps onto its per-request, tx-scoped work-unit repo so FindNextAssignable resolves the
 	// trusted-corroborator reservation identically to the shared repo. Zero value = gate off
 	// (the reservation is inert and this path dispatches exactly as before).
-	trustDispatch workunit.TrustDispatchPolicy
+	trustDispatch       workunit.TrustDispatchPolicy
+	dispatchShuffleSeed string
 	// registrationCap is the registration admission cap policy (design §4.1) the browser
 	// register path enforces identically to the gRPC path. Zero value = gate off (the
 	// deploy-safety default); the router fills it from HeadConfig.Effective* values.
@@ -504,9 +505,11 @@ func handleBrowserRequestWork(deps *browserVolunteerDeps) http.HandlerFunc {
 
 		// Build GPU info.
 		var gpuVendors []string
+		var gpuOffers []workunit.GPUOffer
 		if req.HasGPU {
 			for _, v := range req.GPUVendors {
 				gpuVendors = append(gpuVendors, strings.ToUpper(v))
+				gpuOffers = append(gpuOffers, workunit.GPUOffer{Runtime: "WASM", Vendor: strings.ToUpper(v)})
 			}
 		}
 
@@ -519,6 +522,7 @@ func handleBrowserRequestWork(deps *browserVolunteerDeps) http.HandlerFunc {
 			HasGPU:                  req.HasGPU,
 			AvailableRuntimes:       []string{"WASM"},
 			GPUVendors:              gpuVendors,
+			GPUOffers:               gpuOffers,
 			MaxInflightPerVolunteer: deps.maxInflightPerVolunteer,
 		}
 
@@ -535,7 +539,9 @@ func handleBrowserRequestWork(deps *browserVolunteerDeps) http.HandlerFunc {
 		// Carry the head trust-gate policy so FindNextAssignable applies the trusted-
 		// corroborator reservation on this browser/WASM dispatch path too (inert with the
 		// gate off).
-		txWURepo := workunit.NewPgxWorkUnitRepository(tx).WithTrustDispatch(deps.trustDispatch)
+		txWURepo := workunit.NewPgxWorkUnitRepository(tx).
+			WithTrustDispatch(deps.trustDispatch).
+			WithDispatchShuffleSeed(deps.dispatchShuffleSeed)
 
 		wu, err := txWURepo.FindNextAssignable(r.Context(), opts)
 		if err != nil {
@@ -586,6 +592,10 @@ func handleBrowserRequestWork(deps *browserVolunteerDeps) http.HandlerFunc {
 		// Browser volunteers run in a tab with no persistent per-machine host id, so the
 		// copy is attributed to the account only (host_id NULL) — TODO #19.
 		if _, rerr := txWURepo.ReserveCopy(r.Context(), wu.ID, vol.ID, nil, reservedUntil, wu.DeadlineSeconds); rerr != nil {
+			if e, ok := rerr.(*apierror.APIError); ok && e.Code == "CONFLICT" && wu.CorrelationGroup != nil {
+				apierror.WriteError(w, &apierror.APIError{Code: "NO_WORK_AVAILABLE", Message: "no matching work units available", HTTPStatus: 404})
+				return
+			}
 			deps.logger.Error("failed to reserve copy", "error", rerr)
 			apierror.WriteError(w, apierror.Internal("internal server error", rerr))
 			return
@@ -609,6 +619,12 @@ func handleBrowserRequestWork(deps *browserVolunteerDeps) http.HandlerFunc {
 		if err != nil {
 			deps.logger.Error("failed to resolve assignment artifact", "work_unit_id", wu.ID, "error", err)
 			apierror.WriteError(w, apierror.Internal("could not resolve assignment artifact", err))
+			return
+		}
+		if !pinnedProgramFits(lf, effEC, opts, wu.DeadlineSeconds) {
+			// A concurrent publication changed the selected program. The
+			// deferred rollback releases the provisional browser copy.
+			apierror.WriteError(w, &apierror.APIError{Code: "NO_WORK_AVAILABLE", Message: "no matching work units available", HTTPStatus: 404})
 			return
 		}
 		if err := tx.Commit(r.Context()); err != nil {

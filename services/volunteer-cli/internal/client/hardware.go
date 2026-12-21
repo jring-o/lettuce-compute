@@ -87,25 +87,42 @@ func DetectHardwareWithGPUs(cfg *config.Config) (*lettucev1.HardwareCapabilities
 	}
 
 	var (
-		cpuModel string
+		resMu    sync.Mutex
+		cpuModel = "unknown"
 		memMB    int32
 		diskMB   int64
 		detected []*gpudetect.GpuDetectionResult
-		gpus     []*lettucev1.GpuInfo
 	)
 
 	var wg sync.WaitGroup
 	wg.Add(4)
-	go func() { defer wg.Done(); cpuModel = runWithFallback("cpu_model", detectCPUModel, "unknown") }()
-	go func() { defer wg.Done(); memMB = runWithFallback("memory_mb", detectTotalMemoryMB, int32(0)) }()
 	go func() {
 		defer wg.Done()
-		diskMB = runWithFallback("disk_mb", func() int64 { return detectDiskAvailableMB(cfg.DataDir) }, int64(0))
+		v := runWithFallback("cpu_model", detectCPUModel, "unknown")
+		resMu.Lock()
+		cpuModel = v
+		resMu.Unlock()
 	}()
 	go func() {
 		defer wg.Done()
-		detected = runWithFallback("gpus", gpudetect.DetectGPUs, []*gpudetect.GpuDetectionResult{})
-		gpus = ApplyGPUConfig(cfg, detected)
+		v := runWithFallback("memory_mb", detectTotalMemoryMB, int32(0))
+		resMu.Lock()
+		memMB = v
+		resMu.Unlock()
+	}()
+	go func() {
+		defer wg.Done()
+		v := runWithFallback("disk_mb", func() int64 { return detectDiskAvailableMB(cfg.DataDir) }, int64(0))
+		resMu.Lock()
+		diskMB = v
+		resMu.Unlock()
+	}()
+	go func() {
+		defer wg.Done()
+		v := runWithFallback("gpus", gpudetect.DetectGPUs, []*gpudetect.GpuDetectionResult{})
+		resMu.Lock()
+		detected = v
+		resMu.Unlock()
 	}()
 
 	// Wait with an overall ceiling — individual sub-detections each have their
@@ -122,20 +139,36 @@ func DetectHardwareWithGPUs(cfg *config.Config) (*lettucev1.HardwareCapabilities
 			"timeout", gpudetect.DetectHardwareTimeout)
 	}
 
+	resMu.Lock()
+	curCPUModel := cpuModel
+	curMemMB := memMB
+	curDiskMB := diskMB
+	curDetected := detected
+	resMu.Unlock()
+
+	if curDetected == nil {
+		curDetected = []*gpudetect.GpuDetectionResult{}
+	}
+	// Apple Silicon uses unified memory (gpu_darwin.go reports VRAMMB == 0).
+	// Backfill physical unified memory so min_gpu_vram_mb and max_gpu_vram_pct
+	// work for macOS Metal leaves without changing parseSystemProfilerGPUs.
+	for _, g := range curDetected {
+		if g != nil && strings.EqualFold(g.Vendor, "apple") && g.VRAMMB <= 0 && curMemMB > 0 {
+			g.VRAMMB = curMemMB
+		}
+	}
+	gpus := ApplyGPUConfig(cfg, curDetected)
 	if gpus == nil {
 		gpus = []*lettucev1.GpuInfo{}
-	}
-	if detected == nil {
-		detected = []*gpudetect.GpuDetectionResult{}
 	}
 
 	hw := &lettucev1.HardwareCapabilities{
 		CpuCores:         int32(runtime.NumCPU()),
-		CpuModel:         cpuModel,
+		CpuModel:         curCPUModel,
 		MaxCpuCores:      int32(cfg.ResourceLimits.MaxCPUCores),
-		MemoryTotalMb:    memMB,
+		MemoryTotalMb:    curMemMB,
 		MaxMemoryMb:      int32(cfg.ResourceLimits.MaxMemoryMB),
-		DiskAvailableMb:  diskMB,
+		DiskAvailableMb:  curDiskMB,
 		MaxDiskMb:        int64(cfg.ResourceLimits.MaxDiskGB) * 1024,
 		MaxBandwidthMbps: int32(cfg.ResourceLimits.MaxBandwidthMbps),
 		Gpus:             gpus,
@@ -145,10 +178,10 @@ func DetectHardwareWithGPUs(cfg *config.Config) (*lettucev1.HardwareCapabilities
 		// on architectures without CPUID — which is how Apple Silicon (arm64) is classified.
 		Os:        runtime.GOOS,
 		CpuArch:   runtime.GOARCH,
-		CpuVendor: detectCPUVendor(cpuModel),
+		CpuVendor: detectCPUVendor(curCPUModel),
 	}
 	SetHostBudgets(hw, cfg.ResourceLimits)
-	return hw, detected
+	return hw, curDetected
 }
 
 // SetHostBudgets fills an advertisement's host budgets (TB-85) from the

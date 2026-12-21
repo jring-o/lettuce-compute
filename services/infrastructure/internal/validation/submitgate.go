@@ -46,9 +46,17 @@ func ValidateSubmittedOutput(vc leaf.ValidationConfig, output json.RawMessage) e
 	if !json.Valid(output) {
 		return fmt.Errorf("output_data is not well-formed JSON")
 	}
+	if vc.ComparisonMode == leaf.ComparisonNone && len(vc.OutputSchema) == 0 {
+		return fmt.Errorf("comparison_mode NONE requires an output_schema")
+	}
 	if vc.ComparisonMode == leaf.ComparisonNumericTolerance {
 		if _, err := flattenOutput(output, vc.IgnoreFields, vc.CompareFields); err != nil {
 			return fmt.Errorf("output_data would fail this leaf's numeric validation: %w", err)
+		}
+	}
+	if len(vc.OutputSchema) != 0 {
+		if err := leaf.ValidateJSONSchemaOutput(vc, output); err != nil {
+			return fmt.Errorf("output_data would fail this leaf's JSON schema validation: %w", err)
 		}
 	}
 	return nil

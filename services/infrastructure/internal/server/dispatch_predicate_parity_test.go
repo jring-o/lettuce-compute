@@ -123,6 +123,11 @@ func projectGo(t *testing.T, c *dispatchCache, s dispatchparity.Scenario) (types
 		cls := s.UnitHRClass
 		hrClass = &cls
 	}
+	var corrGroup *string
+	if s.UnitCorrelationGroup != "" {
+		cg := s.UnitCorrelationGroup
+		corrGroup = &cg
+	}
 	// dbActiveCount = live copies + PENDING results (all coverage, self and others),
 	// mirroring FindDispatchableBatch.active_assignments; contributors = their distinct
 	// trust SUBJECTS, keyed exactly as ContributorSubjects would be at refill.
@@ -208,14 +213,7 @@ func projectGo(t *testing.T, c *dispatchCache, s dispatchparity.Scenario) (types
 	benched := map[types.ID]benchEntry{}
 	if s.Benched() && !s.CooldownCopyLiveAtStaging {
 		outcomeAt := c.now().Add(-time.Duration(s.CooldownOutcomeAgoSeconds()) * time.Second)
-		cooldown := time.Duration(s.DeadlineSeconds) * time.Second
-		if cooldown < time.Second {
-			cooldown = time.Second
-		}
-		benched[requester] = benchEntry{
-			until:      outcomeAt.Add(cooldown),
-			fallbackAt: outcomeAt.Add(benchPoolExhaustedGraceSeconds * time.Second),
-		}
+		benched[requester] = benchEntryFor(outcomeAt, s.Cooldown.IsReturned(), s.DeadlineSeconds)
 	}
 
 	// Resolve the candidate's trusted-corroborator requirement (K) and floor through the
@@ -268,13 +266,67 @@ func projectGo(t *testing.T, c *dispatchCache, s dispatchparity.Scenario) (types
 		c.standingSnapshotAt = c.now()
 	}
 
+	// Project sibling correlation_group snapshot exactly as FindDispatchableBatch builds it:
+	// populated only when the target unit's correlation_group is non-empty and equals the
+	// sibling unit's correlation_group; ABANDONED sibling copies are absent from both sets.
+	var corrDurableSubjects map[string]struct{}
+	var corrDurableHosts map[types.ID]struct{}
+	var corrLiveCopies []workunit.CorrelationLiveCopy
+	siblingUnitID := types.NewID()
+	sameCorrGroup := s.UnitCorrelationGroup != "" && s.SiblingCorrelationGroup == s.UnitCorrelationGroup
+	if sameCorrGroup {
+		if s.SiblingSelfLiveCopy {
+			corrLiveCopies = append(corrLiveCopies, workunit.CorrelationLiveCopy{
+				WorkUnitID:  siblingUnitID,
+				VolunteerID: requester,
+				HostKey:     hostKey,
+				Subject:     reqSubject,
+			})
+		}
+		if s.SiblingSelfCompletedCopy || s.SiblingSelfAgreedResult {
+			corrDurableSubjects = map[string]struct{}{reqSubject: {}}
+			corrDurableHosts = map[types.ID]struct{}{hostKey: {}}
+		}
+		if s.SiblingSameDIDLiveCopy {
+			otherVol := types.NewID()
+			corrLiveCopies = append(corrLiveCopies, workunit.CorrelationLiveCopy{
+				WorkUnitID:  siblingUnitID,
+				VolunteerID: otherVol,
+				HostKey:     otherVol,
+				Subject:     paritySubject(otherVol, scenarioDID, dispatchparity.BindingOK),
+			})
+		}
+		if s.SiblingSameHostOtherAccountLiveCopy {
+			otherVol := types.NewID()
+			corrLiveCopies = append(corrLiveCopies, workunit.CorrelationLiveCopy{
+				WorkUnitID:  siblingUnitID,
+				VolunteerID: otherVol,
+				HostKey:     hostKey,
+				Subject:     trust.SubjectForVolunteerID(otherVol),
+			})
+		}
+		if s.SiblingSameHostOtherAccountCompletedCopy {
+			otherVol := types.NewID()
+			corrDurableSubjects = map[string]struct{}{trust.SubjectForVolunteerID(otherVol): {}}
+			corrDurableHosts = map[types.ID]struct{}{hostKey: {}}
+		}
+	}
+	// Note: when SiblingSameHostOtherAccountLiveCopy or SiblingSelfLiveCopy holds a live
+	// copy on the requester's host, that live copy also contributes +1 to hostKey's
+	// in-flight count, mirroring the SQL table row.
+	extraHostInflight := 0
+	if s.SiblingSelfLiveCopy || s.SiblingSameHostOtherAccountLiveCopy {
+		extraHostInflight++
+	}
+
 	cand := candidate{
 		unit: &workunit.WorkUnit{
-			ID:              unitID,
-			LeafID:          leafID,
-			State:           workunit.WorkUnitStateQueued,
-			DeadlineSeconds: s.DeadlineSeconds,
-			HRClass:         hrClass,
+			ID:               unitID,
+			LeafID:           leafID,
+			State:            workunit.WorkUnitStateQueued,
+			DeadlineSeconds:  s.DeadlineSeconds,
+			HRClass:          hrClass,
+			CorrelationGroup: corrGroup,
 		},
 		effectiveRedundancy: s.TargetCopies,
 		dbActiveCount:       dbActive,
@@ -284,6 +336,9 @@ func projectGo(t *testing.T, c *dispatchCache, s dispatchparity.Scenario) (types
 		effectiveTrustK:     trustK,
 		effectiveTrustFloor: trustFloor,
 		trustedContributors: trustedContributors,
+		corrDurableSubjects: corrDurableSubjects,
+		corrDurableHosts:    corrDurableHosts,
+		corrLiveCopies:      corrLiveCopies,
 	}
 
 	// The requester's closed copy was live when the unit was staged: stage the candidate as
@@ -296,18 +351,22 @@ func projectGo(t *testing.T, c *dispatchCache, s dispatchparity.Scenario) (types
 		cand.liveCopies = map[types.ID]liveCopy{requester: {subject: reqSubject}}
 		outcomeAt := c.now().Add(-time.Duration(s.CooldownOutcomeAgoSeconds()) * time.Second)
 		now := c.now
+		how := copyFailed
+		if s.Cooldown.IsReturned() {
+			how = copyReturned
+		}
 		c.mu.Lock()
 		c.ready = append(c.ready, cand)
 		c.now = func() time.Time { return outcomeAt }
-		c.closeCopyLocked(unitID, requester, copyFailed)
+		c.closeCopyLocked(unitID, requester, how)
 		c.now = now
 		cand = c.ready[len(c.ready)-1]
 		c.ready = c.ready[:len(c.ready)-1]
 		c.mu.Unlock()
 	}
 
-	if s.HostOtherInflight > 0 {
-		c.inflight[hostKey] = s.HostOtherInflight
+	if s.HostOtherInflight+extraHostInflight > 0 {
+		c.inflight[hostKey] = s.HostOtherInflight + extraHostInflight
 	}
 
 	opts := workunit.AssignmentOptions{

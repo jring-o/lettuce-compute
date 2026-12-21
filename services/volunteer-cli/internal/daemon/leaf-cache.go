@@ -7,6 +7,7 @@ import (
 	"time"
 
 	lettucev1 "github.com/lettuce-compute/infrastructure/proto/lettuce/v1"
+	"github.com/lettuce-compute/volunteer-cli/internal/runtime"
 )
 
 // LeafCache stores head info fetched from each connected server.
@@ -31,13 +32,14 @@ type CachedHeadInfo struct {
 
 // CachedExecutionSpec holds cached execution spec for runtime badge rendering.
 type CachedExecutionSpec struct {
-	Binaries      map[string]string
-	Image         string
-	GPURequired   bool
-	GPUType       string
-	MaxMemoryMB   int32
-	MaxDiskMB     int32
-	NetworkAccess bool
+	Binaries        map[string]string
+	Image           string
+	GPURequired     bool
+	GPUType         string
+	MaxMemoryMB     int32
+	MaxDiskMB       int32
+	NetworkAccess   bool
+	SharedArtifacts []runtime.SharedArtifact
 }
 
 // CachedResourceRequirements holds the machine budgets the head's dispatch gate
@@ -130,14 +132,27 @@ func (lc *LeafCache) Refresh(ctx context.Context, serverName string, client Work
 			EstimatedDurationSeconds: l.GetEstimatedDurationSeconds(),
 		}
 		if es := l.GetExecutionSpec(); es != nil {
+			var files []runtime.SharedArtifact
+			for _, ma := range es.GetSharedArtifacts() {
+				if ma == nil {
+					continue
+				}
+				files = append(files, runtime.SharedArtifact{
+					Name:      ma.GetName(),
+					URL:       ma.GetUrl(),
+					SHA256:    ma.GetSha256(),
+					SizeBytes: ma.GetSizeBytes(),
+				})
+			}
 			cli.ExecutionSpec = &CachedExecutionSpec{
-				Binaries:      es.GetBinaries(),
-				Image:         es.GetImage(),
-				GPURequired:   es.GetGpuRequired(),
-				GPUType:       es.GetGpuType(),
-				MaxMemoryMB:   es.GetMaxMemoryMb(),
-				MaxDiskMB:     es.GetMaxDiskMb(),
-				NetworkAccess: es.GetNetworkAccess(),
+				Binaries:        es.GetBinaries(),
+				Image:           es.GetImage(),
+				GPURequired:     es.GetGpuRequired(),
+				GPUType:         es.GetGpuType(),
+				MaxMemoryMB:     es.GetMaxMemoryMb(),
+				MaxDiskMB:       es.GetMaxDiskMb(),
+				NetworkAccess:   es.GetNetworkAccess(),
+				SharedArtifacts: files,
 			}
 		}
 		if rr := l.GetResourceRequirements(); rr != nil {

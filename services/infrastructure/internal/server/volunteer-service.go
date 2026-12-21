@@ -295,6 +295,7 @@ type HeadDispatchConfig struct {
 	MaintenanceAdmissionCap int // 0 = derive max(1, admissionCap/4)
 	FlushIntervalMs         int
 	FlushBatchSize          int
+	DispatchShuffleSeed     string
 
 	// --- Layer 3: horizontal scale-out (claim-on-refill) ---
 	// HeadInstanceID is this replica's stable instance id, stamped as the dispatch-
@@ -560,6 +561,7 @@ func (s *volunteerService) StartDispatchCache(ctx context.Context) <-chan struct
 		reliabilityQuotaEnabled: s.dispatchCfg.ReliabilityQuotaEnabled,
 		reliabilityFloor:        s.dispatchCfg.ReliabilityQuotaFloor,
 		maxInflightPerCore:      s.dispatchCfg.MaxInflightPerCore,
+		shuffleSeed:             s.dispatchCfg.DispatchShuffleSeed,
 	}
 	// artifactVersionRepo (the same *leaf.PgxRepository) lets the cache resolve the
 	// current/pinned artifact version per assignment and pin units for homogeneous
@@ -665,6 +667,7 @@ func (s *volunteerService) GetHeadInfo(ctx context.Context, _ *lettucev1.GetHead
 		li.ExecutionSpec = &lettucev1.ExecutionSpec{
 			Binaries:        execConfig.Binaries,
 			BinaryChecksums: execConfig.BinaryChecksums,
+			SharedArtifacts: protoSharedArtifacts(execConfig.SharedArtifacts),
 			Image:           derefString(execConfig.Image),
 			GpuRequired:     execConfig.GPURequired,
 			GpuType:         execConfig.GPUType,
@@ -1233,22 +1236,7 @@ func (s *volunteerService) RequestWorkUnit(ctx context.Context, req *lettucev1.R
 		return nil, status.Errorf(codes.InvalidArgument, "invalid blocked_leaf_id: %v", err)
 	}
 
-	// Compute GPU capabilities.
-	hasGPU := len(hw.GPUs) > 0
-	maxGPUVRAM := 0
-	var gpuVendors []string
-	var gpuCapabilities []string
-	for _, gpu := range hw.GPUs {
-		effective := gpu.VRAMMB * gpu.MaxVRAMPct / 100
-		if effective > maxGPUVRAM {
-			maxGPUVRAM = effective
-		}
-		vendor := strings.ToUpper(gpu.Vendor)
-		gpuVendors = append(gpuVendors, vendor)
-		if gpu.ComputeCapability != "" {
-			gpuCapabilities = append(gpuCapabilities, gpu.ComputeCapability)
-		}
-	}
+	maxGPUVRAM, gpuVendors, gpuOffers := dispatchGPUs(hw.GPUs)
 
 	opts := workunit.AssignmentOptions{
 		VolunteerID:             volunteerID,
@@ -1259,11 +1247,11 @@ func (s *volunteerService) RequestWorkUnit(ctx context.Context, req *lettucev1.R
 		HostMaxCPUCores:         hw.HostMaxCPUCores,
 		HostMaxMemoryMB:         hw.HostMaxMemoryMB,
 		MaxDiskMB:               hw.MaxDiskMB,
-		HasGPU:                  hasGPU,
+		HasGPU:                  len(gpuOffers) > 0,
 		MaxGPUVRAMMB:            maxGPUVRAM,
 		AvailableRuntimes:       identRuntime,
 		GPUVendors:              gpuVendors,
-		GPUComputeCapabilities:  gpuCapabilities,
+		GPUOffers:               gpuOffers,
 		MaxInflightPerVolunteer: s.maxInflightPerVolunteer,
 		// Homogeneous Redundancy: the requester's hardware class. Always populated; it only
 		// filters units that are actually pinned (HR-enabled leaves), so non-HR leaves are
@@ -1393,7 +1381,9 @@ func (s *volunteerService) requestWorkUnitFromDB(ctx context.Context, volunteerI
 	// Carry the head trust-gate policy so ReserveNextAssignable -> FindNextAssignable applies
 	// the trusted-corroborator reservation on this Layer-1 fallback dispatch path identically
 	// to the cache path (inert when the gate is off).
-	txWURepo := workunit.NewPgxWorkUnitRepository(tx).WithTrustDispatch(trustDispatchFromPolicy(s.trustPolicy))
+	txWURepo := workunit.NewPgxWorkUnitRepository(tx).
+		WithTrustDispatch(trustDispatchFromPolicy(s.trustPolicy)).
+		WithDispatchShuffleSeed(s.dispatchCfg.DispatchShuffleSeed)
 
 	// leafCache collapses repeated GetByID lookups so N units from one leaf cost
 	// one lookup (the spot-check check and the response build share it). The leaf
@@ -1461,6 +1451,10 @@ func (s *volunteerService) requestWorkUnitFromDB(ctx context.Context, volunteerI
 			s.logger.Error("failed to resolve assignment artifact", "work_unit_id", wu.ID, "error", err)
 			return nil, status.Error(codes.Internal, "could not resolve assignment artifact")
 		}
+		if !pinnedProgramFits(lf, exec, opts, wu.DeadlineSeconds) {
+			// Roll back the whole batch if publishing raced the selection.
+			return &lettucev1.RequestWorkUnitResponse{RetryAfterSeconds: retryAfter}, nil
+		}
 		reserved = append(reserved, reservedUnit{wu: wu, leaf: lf, exec: exec})
 	}
 	// Fold the batch's assignment-query cost into the latency signal (per call,
@@ -1503,6 +1497,36 @@ func (s *volunteerService) requestWorkUnitFromDB(ctx context.Context, volunteerI
 	}, nil
 }
 
+// dispatchGPUs keeps each device's supported runtimes and dimensions
+// together. The maxima and vendor list are only for logs and meter sizing.
+func dispatchGPUs(cards []volunteer.GpuInfo) (int, []string, []workunit.GPUOffer) {
+	maxGPUVRAM := 0
+	var gpuVendors []string
+	var gpuOffers []workunit.GPUOffer
+	for _, gpu := range cards {
+		if len(gpu.SupportedRuntimes) == 0 || gpu.VRAMMB < 0 || gpu.MaxVRAMPct <= 0 || gpu.MaxVRAMPct > 100 {
+			continue
+		}
+		effective := int(int64(gpu.VRAMMB) * int64(gpu.MaxVRAMPct) / 100)
+		if effective > maxGPUVRAM {
+			maxGPUVRAM = effective
+		}
+		vendor := strings.ToUpper(strings.TrimSpace(gpu.Vendor))
+		gpuVendors = append(gpuVendors, vendor)
+		// The same card can support multiple runtimes but contributes only
+		// once to the machine's in-flight ceiling. Older clients with no
+		// placement information can still request CPU jobs.
+		for _, rt := range gpu.SupportedRuntimes {
+			if rt != leaf.RuntimeContainer && rt != leaf.RuntimeNative {
+				continue
+			}
+			gpuOffers = append(gpuOffers, workunit.GPUOffer{Runtime: rt, Vendor: vendor, AllowedVRAMMB: effective, ComputeCapability: gpu.ComputeCapability})
+		}
+	}
+
+	return maxGPUVRAM, gpuVendors, gpuOffers
+}
+
 // buildWorkUnitAssignment renders a reserved work unit + its leaf into the proto
 // assignment, including the lease expiry (reserved_until_unix).
 func buildWorkUnitAssignment(wu *workunit.WorkUnit, lf *leaf.Leaf, exec *leaf.ExecutionConfig) *lettucev1.WorkUnitAssignment {
@@ -1535,14 +1559,17 @@ func buildWorkUnitAssignment(wu *workunit.WorkUnit, lf *leaf.Leaf, exec *leaf.Ex
 		EnvVars:         ec.EnvVars,
 		RscFpopsEst:     ec.RscFpopsEst,
 		ExecutionSpec: &lettucev1.ExecutionSpec{
-			Binaries:        ec.Binaries,
-			BinaryChecksums: ec.BinaryChecksums,
-			Image:           derefString(ec.Image),
-			GpuRequired:     ec.GPURequired,
-			GpuType:         ec.GPUType,
-			MaxMemoryMb:     int32(ec.MaxMemoryMB),
-			MaxDiskMb:       int32(ec.MaxDiskMB),
-			NetworkAccess:   ec.NetworkAccess,
+			Binaries:             ec.Binaries,
+			BinaryChecksums:      ec.BinaryChecksums,
+			SharedArtifacts:      protoSharedArtifacts(ec.SharedArtifacts),
+			Image:                derefString(ec.Image),
+			GpuRequired:          ec.GPURequired || lf.ResourceRequirements.GPURequired,
+			MinGpuVramMb:         int32(lf.ResourceRequirements.MinGPUVRAMMB),
+			GpuComputeCapability: derefString(lf.ResourceRequirements.GPUComputeCapability),
+			GpuType:              ec.GPUType,
+			MaxMemoryMb:          int32(ec.MaxMemoryMB),
+			MaxDiskMb:            int32(ec.MaxDiskMB),
+			NetworkAccess:        ec.NetworkAccess,
 		},
 	}
 	if wu.ReservedUntil != nil {
@@ -1556,6 +1583,22 @@ func buildWorkUnitAssignment(wu *workunit.WorkUnit, lf *leaf.Leaf, exec *leaf.Ex
 		a.CheckpointIntervalSeconds = int32(*lf.FaultToleranceConfig.CheckpointIntervalSeconds)
 	}
 	return a
+}
+
+func protoSharedArtifacts(arts []leaf.SharedArtifact) []*lettucev1.SharedArtifact {
+	if len(arts) == 0 {
+		return nil
+	}
+	out := make([]*lettucev1.SharedArtifact, len(arts))
+	for i, a := range arts {
+		out[i] = &lettucev1.SharedArtifact{
+			Name:      a.Name,
+			Url:       a.URL,
+			Sha256:    a.SHA256,
+			SizeBytes: a.SizeBytes,
+		}
+	}
+	return out
 }
 
 // parseIDSlice parses a slice of UUID strings into a slice of types.ID.
@@ -2003,10 +2046,29 @@ func (s *volunteerService) SubmitResult(ctx context.Context, req *lettucev1.Subm
 
 	// Dispatch cache: a completed unit must not linger in the in-memory ledger or
 	// ready pool. Evicting on full completion clears any stale snapshot/holder; a
-	// partial (redundancy>1) submit converted its hold to a history row at run-start,
-	// so there is nothing to release here for that case (the reconcile owns it).
-	if s.dispatchCache != nil && existingCount+pendingDelta >= quorum {
-		s.dispatchCache.onUnitDone(workUnitID)
+	// partial (redundancy>1) submit promotes the copy from liveCopies into
+	// pendingContributors so a subsequent copy close can never erase a PENDING result.
+	if s.dispatchCache != nil {
+		if submitUnit.CorrelationGroup != nil && *submitUnit.CorrelationGroup != "" && pendingDelta > 0 {
+			s.dispatchCache.onCorrelationCompleted(
+				submitUnit.CorrelationKey(),
+				workUnitID,
+				volunteerID,
+				meterID(volunteerID, activeAssignment.HostID),
+				trustSubject,
+			)
+		}
+		if existingCount+pendingDelta >= quorum {
+			s.dispatchCache.onUnitDone(workUnitID)
+		} else if pendingDelta > 0 {
+			s.dispatchCache.onCopySubmitted(
+				workUnitID,
+				volunteerID,
+				trustSubject,
+				trustScore,
+				standingAtSubmit != volunteer.StandingOK,
+			)
+		}
 	}
 
 	// Best-effort updates outside the transaction.

@@ -272,11 +272,8 @@ func (e *Engine) TryValidate(ctx context.Context, workUnitID types.ID) (*Validat
 	// versioned). The redundancy gate below then applies to the single-version group.
 	pending = versionHomogeneousGroup(pending)
 
-	// Determine effective redundancy: spot-check WUs always require 2 results.
-	effectiveRedundancy := proj.ValidationConfig.RedundancyFactor
-	if wu.SpotCheck {
-		effectiveRedundancy = 2
-	}
+	policy := transition.ResolvePolicyWithTrust(proj, wu, e.trustPolicy)
+	effectiveRedundancy := policy.MinQuorum
 
 	if len(pending) < effectiveRedundancy {
 		// H-1: the #1 reason a work unit appears "stuck at PENDING" — not enough
@@ -286,17 +283,12 @@ func (e *Engine) TryValidate(ctx context.Context, workUnitID types.ID) (*Validat
 		return nil, nil
 	}
 
-	cfg := proj.ValidationConfig
-	switch cfg.ComparisonMode {
-	case leaf.ComparisonExact:
-		return e.validateExact(ctx, wu, proj, pending, rawPendingCount)
-	case leaf.ComparisonNumericTolerance:
-		return e.validateNumericTolerance(ctx, wu, proj, pending, rawPendingCount)
-	case leaf.ComparisonCustom:
-		return nil, fmt.Errorf("custom comparison mode is not implemented in Alpha")
-	default:
-		return nil, fmt.Errorf("unknown comparison mode: %s", cfg.ComparisonMode)
+	matches, err := e.Compare(ctx, wu, proj, pending)
+	if err != nil {
+		return nil, err
 	}
+	pending, matches = transition.DecisionResults(proj.ValidationConfig.ComparisonMode, policy, pending, matches)
+	return e.applyThreshold(ctx, wu, proj, pending, matches, rawPendingCount)
 }
 
 // --- Transitioner-facing API (TODO #50) ---
@@ -314,15 +306,39 @@ func (e *Engine) FilterPending(pending []*result.Result) []*result.Result {
 	return versionHomogeneousGroup(pending)
 }
 
-// Compare runs the leaf's comparator (READ-ONLY) over the pending results and returns the
-// largest agreeing group. No state is written — the transitioner decides the outcome from the
-// group + the resolved RedundancyPolicy. CUSTOM remains the Alpha stub (#47 out of scope).
+// Compare returns the largest agreeing group, or the schema-valid candidates
+// for selection when comparison is disabled. The transitioner applies the
+// head's policy before writing a verdict.
 func (e *Engine) Compare(ctx context.Context, wu *workunit.WorkUnit, proj *leaf.Leaf, pending []*result.Result) ([]*result.Result, error) {
-	switch proj.ValidationConfig.ComparisonMode {
+	vc := proj.ValidationConfig
+	if len(vc.OutputSchema) != 0 {
+		// Pending rows can predate a change to the output contract. Verify
+		// the stored value, never the byte length of its JSONB rendering.
+		if err := leaf.ValidateOutputSchemaConfig(vc.OutputSchema); err != nil {
+			return nil, err
+		}
+		valid := make([]*result.Result, 0, len(pending))
+		for _, r := range pending {
+			if err := leaf.ValidateJSONSchemaOutput(vc, r.OutputData); err != nil {
+				e.logger.Warn("result excluded by output schema", "work_unit_id", wu.ID, "result_id", r.ID, "error", err)
+				continue
+			}
+			valid = append(valid, r)
+		}
+		pending = valid
+	}
+	switch vc.ComparisonMode {
 	case leaf.ComparisonExact:
 		return e.compareExact(proj, pending)
 	case leaf.ComparisonNumericTolerance:
 		return e.compareNumericTolerance(proj, pending)
+	case leaf.ComparisonNone:
+		// These are candidates, not votes. The transitioner selects one
+		// under the head's standing and trust policy.
+		if len(vc.OutputSchema) == 0 || wu.SpotCheck || transition.ResolvePolicy(proj, wu).TargetCopies != 1 {
+			return nil, fmt.Errorf("NONE requires an output schema and a single copy")
+		}
+		return pending, nil
 	case leaf.ComparisonCustom:
 		return nil, fmt.Errorf("custom comparison mode is not implemented in Alpha")
 	default:
@@ -378,17 +394,8 @@ func versionHomogeneousGroup(pending []*result.Result) []*result.Result {
 	return best
 }
 
-// validateExact groups results by output checksum and applies quorum selection.
-func (e *Engine) validateExact(ctx context.Context, wu *workunit.WorkUnit, proj *leaf.Leaf, pending []*result.Result, rawPendingCount int) (*ValidationResult, error) {
-	majorityGroup, err := e.compareExact(proj, pending)
-	if err != nil {
-		return nil, err
-	}
-	return e.applyThreshold(ctx, wu, proj, pending, majorityGroup, rawPendingCount)
-}
-
 // compareExact is the read-only EXACT comparator: it returns the largest agreeing group of
-// results WITHOUT writing any state. Shared by validateExact (legacy TryValidate path) and the
+// results WITHOUT writing any state. Shared by the legacy TryValidate path and the
 // transitioner (which decides the outcome from the group via transition.Decide).
 //
 // When the leaf declares ignore_fields, the grouping key is recomputed canonically from the
@@ -440,18 +447,9 @@ func (e *Engine) compareExact(proj *leaf.Leaf, pending []*result.Result) ([]*res
 	return groups[majorityChecksum], nil
 }
 
-// validateNumericTolerance compares numeric output data within epsilon tolerance.
-func (e *Engine) validateNumericTolerance(ctx context.Context, wu *workunit.WorkUnit, proj *leaf.Leaf, pending []*result.Result, rawPendingCount int) (*ValidationResult, error) {
-	majorityGroup, err := e.compareNumericTolerance(proj, pending)
-	if err != nil {
-		return nil, err
-	}
-	return e.applyThreshold(ctx, wu, proj, pending, majorityGroup, rawPendingCount)
-}
-
 // compareNumericTolerance is the read-only NUMERIC_TOLERANCE comparator: it returns the
 // largest mutually-compatible clique of results WITHOUT writing state. Shared by
-// validateNumericTolerance (legacy path) and the transitioner.
+// the legacy TryValidate path and the transitioner.
 func (e *Engine) compareNumericTolerance(proj *leaf.Leaf, pending []*result.Result) ([]*result.Result, error) {
 	epsilon := float64(0)
 	if proj.ValidationConfig.NumericTolerance != nil {
@@ -747,23 +745,12 @@ func (e *Engine) acceptResults(ctx context.Context, wu *workunit.WorkUnit, proj 
 				return fmt.Errorf("mark results DISAGREED: %w", err)
 			}
 		}
-		// Version-excluded remainder disposal (design R1 §4.1's named residual, promoted after
-		// the E1 RUN-3 closeout): pending carries only the version-homogeneous FILTERED rows, so
-		// a cross-version straggler is in neither agreedIDs nor rejectedIDs and would survive the
-		// VALIDATED flip PENDING forever — Evaluate no-ops on terminal states and every recovery
-		// shape excludes them (the ★BG-21i orphan class through this writer; reachable in
-		// ordinary operation because browser/WASM submissions carry no artifact_version_id while
-		// gRPC submissions stamp it, so mixed-population quorums are version-heterogeneous
-		// routinely). Whatever is STILL PENDING after the marks above is exactly that remainder —
-		// the unit-row lock plus the raw-count recheck pin the tx's row set to the decision
-		// snapshot — and it is disposed to SUPERSEDED in the same transaction, mirroring the
-		// dead-letter disposal: never compared, so not an error signal (feeds neither
-		// errorCopiesSQL nor reliability). rawPendingCount == len(pending) means no row was
-		// excluded (every legacy/homogeneous call), so the common path pays no extra query.
+		// Unselected retries in single-copy mode and cross-version stragglers
+		// both stay outside pending. Supersede them in this same transaction.
 		if rawPendingCount > len(pending) {
 			all, err := stores.Results.ListByWorkUnit(ctx, wu.ID)
 			if err != nil {
-				return fmt.Errorf("list results for version-residue disposal: %w", err)
+				return fmt.Errorf("list remaining pending results: %w", err)
 			}
 			var excludedIDs []types.ID
 			for _, r := range all {
@@ -773,7 +760,7 @@ func (e *Engine) acceptResults(ctx context.Context, wu *workunit.WorkUnit, proj 
 			}
 			if len(excludedIDs) > 0 {
 				if err := stores.Results.BatchUpdateValidationStatus(ctx, excludedIDs, result.ValidationSuperseded); err != nil {
-					return fmt.Errorf("supersede version-excluded results: %w", err)
+					return fmt.Errorf("supersede unselected results: %w", err)
 				}
 			}
 		}
@@ -1343,6 +1330,10 @@ func (e *Engine) maybeSampleForAudit(ctx context.Context, wu *workunit.WorkUnit,
 	// artifact-version lookup.
 	if mode == leaf.ComparisonCustom {
 		e.recordAuditIneligible(leafID, wu.ID, "custom_comparison_mode")
+		return
+	}
+	if mode == leaf.ComparisonNone {
+		e.recordAuditIneligible(leafID, wu.ID, "no_comparison")
 		return
 	}
 

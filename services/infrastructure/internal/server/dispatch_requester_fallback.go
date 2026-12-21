@@ -8,6 +8,7 @@ import (
 
 	lettucev1 "github.com/lettuce-compute/infrastructure/proto/lettuce/v1"
 
+	"github.com/lettuce-compute/infrastructure/internal/leaf"
 	"github.com/lettuce-compute/infrastructure/internal/types"
 	"github.com/lettuce-compute/infrastructure/internal/workunit"
 )
@@ -105,7 +106,7 @@ func fallbackScopeKey(opts workunit.AssignmentOptions) string {
 // is the hand-out's per-reason refusal tally, opts the request with the effective in-flight cap
 // the hand-out applied, and noWork the reason the pool's answer produced. Caller holds mu.
 func (c *dispatchCache) planFallbackLocked(hostKey types.ID, opts workunit.AssignmentOptions, n int, rejects *[numRejectReasons]int, noWork noWorkReply) fallbackPlan {
-	if rejects[rejectAlreadyContributed]+rejects[rejectSelfHeld]+rejects[rejectBenched] == 0 {
+	if rejects[rejectAlreadyContributed]+rejects[rejectSelfHeld]+rejects[rejectBenched]+rejects[rejectCorrelationGroup] == 0 {
 		return fallbackPlan{state: fallbackNotApplicable}
 	}
 	if noWork.reason == lettucev1.NoWorkReason_NO_WORK_REASON_ACCOUNT_BENCHED || c.deps.wuRepo == nil {
@@ -163,6 +164,48 @@ func (c *dispatchCache) handOutFromDB(volunteerID, hostKey types.ID, reqSubject 
 			"volunteer_id", volunteerID, "host_id", hostKey, "error", err)
 		return nil, false
 	}
+	if len(units) > 0 {
+		c.mu.Lock()
+		seenGroups := make(map[string]struct{})
+		filtered := units[:0]
+		for _, u := range units {
+			cg := u.CorrelationKey()
+			if cg != "" {
+				if _, dup := seenGroups[cg]; dup {
+					continue
+				}
+				if c.excludedByCorrelationGroupKeyLocked(cg, u.ID, nil, nil, nil, reqSubject, hostKey) {
+					continue
+				}
+				seenGroups[cg] = struct{}{}
+			}
+			filtered = append(filtered, u)
+		}
+		units = filtered
+		c.mu.Unlock()
+	}
+	// A first publication may race the SQL selection. Resolve the exact
+	// program before the fallback commits a copy, then reuse it in the reply.
+	var programs map[types.ID]*leaf.ExecutionConfig
+	if len(units) > 0 && c.deps.artifactVersionRepo != nil {
+		programs = make(map[types.ID]*leaf.ExecutionConfig, len(units))
+		filtered := units[:0]
+		for _, u := range units {
+			lf, err := c.getLeaf(u.LeafID)
+			if err != nil || lf == nil {
+				return nil, false
+			}
+			exec := c.resolvePinnedExecConfig(u.ID)
+			if exec == nil {
+				return nil, false
+			}
+			if pinnedProgramFits(lf, exec, opts, u.DeadlineSeconds) {
+				programs[u.ID] = exec
+				filtered = append(filtered, u)
+			}
+		}
+		units = filtered
+	}
 	recs := make([]workunit.FlushReservation, len(units))
 	landed := make(map[types.ID]bool, len(units))
 	if len(units) > 0 {
@@ -208,11 +251,14 @@ func (c *dispatchCache) handOutFromDB(volunteerID, hostKey types.ID, reqSubject 
 		}
 		holders[volunteerID] = heldCopy{reservedUntil: until, hostID: hostKey, subject: reqSubject}
 		c.inflight[hostKey]++
+		if cg := u.CorrelationKey(); cg != "" {
+			c.recordCorrLiveLocked(cg, u.ID, volunteerID, hostKey, reqSubject)
+		}
 		unitCopy := *u
 		unitCopy.ReservedUntil = &until
 		vid := volunteerID
 		unitCopy.ReservedVolunteerID = &vid
-		results = append(results, handOutResult{unit: &unitCopy})
+		results = append(results, handOutResult{unit: &unitCopy, execConfig: programs[u.ID]})
 	}
 	c.fallbackRuns[plan.key] = fallbackRun{at: c.now(), found: len(results) > 0}
 	if len(results) > 0 && c.cfg.minSendInterval > 0 {

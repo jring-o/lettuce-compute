@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"crypto/ed25519"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math/rand"
@@ -1584,6 +1585,10 @@ func (f *Fetcher) bufferBatch(ctx context.Context, head *ServerConnection, leaf 
 		// needs a keep-alive to look alive. Prepare directly.
 		prep, prepErr := rt.Prepare(ctx, wu)
 		if prepErr != nil {
+			if errors.Is(prepErr, runtime.ErrArtifactSpace) {
+				f.giveBackWorkUnit(ctx, head, wu, prepErr.Error())
+				continue
+			}
 			if runtime.IsEngineUnreachable(prepErr) {
 				// The container engine did not answer the ping: an OUTAGE of the
 				// runtime, not a failure of this unit or this leaf. The unit was

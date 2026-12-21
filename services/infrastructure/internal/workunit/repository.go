@@ -8,6 +8,15 @@ import (
 	"github.com/lettuce-compute/infrastructure/internal/types"
 )
 
+// GPUOffer is one physical card under one supported runtime. An offer
+// carries the volunteer's allowed memory, not the device's raw capacity.
+type GPUOffer struct {
+	Runtime           string
+	Vendor            string
+	AllowedVRAMMB     int
+	ComputeCapability string
+}
+
 // AssignmentOptions configures the work unit assignment query.
 type AssignmentOptions struct {
 	VolunteerID             types.ID
@@ -19,9 +28,9 @@ type AssignmentOptions struct {
 	HasGPU                  bool
 	MaxGPUVRAMMB            int
 	AvailableRuntimes       []string
-	GPUVendors              []string // ["NVIDIA", "NVIDIA"] — one vendor entry per advertised GPU (the dispatch cache counts them for the in-flight ceiling)
-	GPUComputeCapabilities  []string // ["8.6", "gfx1030"] — compute capabilities
-	MaxInflightPerVolunteer int      // server-enforced cap on concurrent assigned WUs
+	GPUVendors              []string   // ["NVIDIA", "NVIDIA"] — one vendor entry per advertised GPU (the dispatch cache counts them for the in-flight ceiling)
+	GPUOffers               []GPUOffer // eligibility uses these tuples, never machine-wide maxima
+	MaxInflightPerVolunteer int        // server-enforced cap on concurrent assigned WUs
 	// HRClass is the requesting volunteer's hardware class (CPU vendor + OS + arch). When
 	// set, a unit already pinned to a DIFFERENT class (homogeneous redundancy) is excluded;
 	// an unpinned unit (hr_class IS NULL) is eligible regardless. Empty = no HR filtering.

@@ -402,3 +402,16 @@ func (r *PgxRepository) Delete(ctx context.Context, id types.ID) error {
 	}
 	return nil
 }
+
+// CheckComparisonPolicy prevents an operator from unknowingly allowing
+// previously active single-result leaves under a stricter new policy.
+func (r *PgxRepository) CheckComparisonPolicy(ctx context.Context) error {
+	var incompatible bool
+	if err := r.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM leafs WHERE state='ACTIVE' AND validation_config->>'comparison_mode'=$1)`, ComparisonNone).Scan(&incompatible); err != nil {
+		return err
+	}
+	if incompatible {
+		return fmt.Errorf("pause or reconfigure active leaves using NONE before enabling require_result_comparison")
+	}
+	return nil
+}

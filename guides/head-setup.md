@@ -692,6 +692,7 @@ the only one you should actively calibrate is `target_request_rate_per_sec`.
 
 | Key (env) | Default | What it does |
 |-----------|---------|--------------|
+| `dispatch_shuffle_seed` (`LETTUCE_HEAD_DISPATCH_SHUFFLE_SEED`) | empty | Within each priority band, consider older units first. A nonempty seed orders candidates by the hash of the seed, leaf ID, and unit ID. Use the same seed on every replica. |
 | `max_batch_per_request` (`LETTUCE_HEAD_MAX_BATCH_PER_REQUEST`) | `64` | Safety ceiling on how many work units one work request may return. This is a cap, not the limiter — the actual batch is sized by each volunteer's work-buffer deficit and per-unit duration estimate, and bounded by the room left under its machine's in-flight cap and in its own buffer. |
 | `max_inflight_per_volunteer` (`LETTUCE_HEAD_MAX_INFLIGHT_PER_VOLUNTEER`) | `10` | Max live copies (running + buffered) one machine may hold across all units, for every machine too small to earn more (see `max_inflight_per_core`). Also caps how deep a volunteer's hours-based work buffer can fill. With the reliability quota on (the default), a new machine starts at 2 (`LETTUCE_HEAD_RELIABILITY_QUOTA_FLOOR`) and reaches this cap after about five of its units validate. Every work reply states the machine's cap and how many copies it holds, so a current volunteer asks for no more than the room left and does not ask at all while it holds its cap. A machine refused because of it is told so, with the figure and how many it holds, and does not ask again until one of its copies finishes. |
 | `max_inflight_per_core` (`LETTUCE_HEAD_MAX_INFLIGHT_PER_CORE`) | `2` | Lets a bigger machine hold more. Its ceiling is this many copies per CPU core and per GPU it advertises, or `max_inflight_per_volunteer` when that is more, so at the defaults a machine with 5 cores and GPUs or fewer keeps the flat cap of 10. A machine climbs above the flat cap only as its work validates: one more copy per validated unit past the first five, up to its ceiling. Timeouts, abandons and disagreements lower it again, and an idle machine's allowance decays over days. A machine that lowers its advertised cores gets the lower ceiling from its next request. With the reliability quota off (`LETTUCE_HEAD_RELIABILITY_QUOTA_ENABLED=false`) every machine keeps the flat cap. Set it **negative** (e.g. `-1`) to give every machine the flat cap. A higher ceiling lets one machine hold more of a leaf's units at once, so on a leaf that needs a second volunteer's result, those units wait longer for one. |
@@ -735,11 +736,53 @@ client IP (and per authenticated key) rather than sharing one proxy-IP bucket.
 The per-pubkey limiter sits *after* auth, so it does not shed
 signature-verification cost — the per-IP ceiling is the only pre-auth layer.
 
+### Separating related work
+
+For a custom leaf, give related units the same `correlation_group` in
+`POST /api/v1/leafs/{leaf_id}/work-units/bulk`. Use `correlation_campaign`
+to reuse group labels across independent studies. For example, one leaf
+can submit a measurement and another leaf can request a check of it.
+Include the same two labels on both work units.
+
+```json
+{
+  "work_units": [
+    {
+      "parameters": {"sample": 42},
+      "correlation_campaign": "spring-survey",
+      "correlation_group": "sample-42"
+    }
+  ]
+}
+```
+
+The head takes the owner from the leaf. A group spans leaves only when
+the owner, campaign, and group label all match on this head. Omitting
+the campaign selects that owner's default campaign. Omit both fields
+for independent work. Each label permits up to 128 UTF-8 bytes, with no
+ASCII control characters or leading or trailing whitespace. A campaign
+requires a group. You can filter the leaf's work-unit list by either
+field. Use `?correlation_campaign=` for the default campaign.
+
+The head keeps related units apart by account, linked identity, and
+registered host ID. A live or completed copy, or a pending or agreed
+result, excludes that contributor from the other units in the group.
+A failed or returned copy without a contribution releases its claim.
+Two registrations can belong to one physical computer, so the head
+cannot guarantee that two machines did the work.
+
+The bulk response lists work-unit IDs in input order. The head rejects
+`shuffle_seed` on uploads. Operators can set `dispatch_shuffle_seed`
+above for a repeatable order among eligible candidates. Actual delivery
+also depends on availability, priority, and which replica answers.
+
 ### Dispatch cache
 
 The head selects work from an **in-process dispatch cache**. A background
-refiller fetches queued units into memory. The head writes each copy's
-reservation to Postgres asynchronously in batches. One unit can have several
+refiller fetches queued units into memory. The head writes ordinary
+reservations to Postgres asynchronously in batches. For grouped work, it
+confirms each reservation in Postgres before replying, so two replicas
+cannot both send related units to one contributor. One unit can have several
 copies in flight at once (see *Redundancy and the dispatch cache* below).
 
 Before sending a copy, the head checks the unit's program in Postgres. It
@@ -977,6 +1020,20 @@ all are OPTIONAL and take the defaults below when unset.
 | `registration_pow_enabled` (`LETTUCE_HEAD_REGISTRATION_POW_ENABLED`) | `false` | Master switch for ENFORCEMENT. Off leaves new registrations unchallenged (challenge issuance stays available either way). Do NOT enable until a solver-capable volunteer client and dashboard ship — see the warning above. |
 | `registration_pow_difficulty_bits` (`LETTUCE_HEAD_REGISTRATION_POW_DIFFICULTY_BITS`) | `20` | Required leading zero bits of the solution digest (~2^20 ≈ 1M hash attempts, about a second of native single-thread work). Must be in `[8, 32]` — below 8 the puzzle is effectively free, above 32 the expected client work stretches to minutes-to-hours. |
 | `registration_pow_challenge_ttl_seconds` (`LETTUCE_HEAD_REGISTRATION_POW_CHALLENGE_TTL_SECONDS`) | `600` (10m) | How long an issued challenge stays redeemable. Must be `>= 60` so a slow browser or a loaded machine can still solve and submit within the window. |
+
+### Requiring a result comparison method
+
+Set `head.require_result_comparison` or
+`LETTUCE_HEAD_REQUIRE_RESULT_COMPARISON=true` on every replica to
+require `EXACT` or `NUMERIC_TOLERANCE`. The default is false. Before
+enabling it, pause or reconfigure every active leaf using `NONE`.
+The head checks active leaves at startup and refuses to start if any
+conflict. It also checks leaf updates, activation, and resume.
+
+This setting controls the comparison method. The number of copies,
+quorum, and audit sampling rate are separate choices. A schema can
+accompany either comparison method. Leaves with `NONE` cannot be
+audited by comparison. See [output checks](first-leaf.md#check-output-structure-and-compare-copies).
 
 ### Result-audit enforcement (advanced, default off)
 

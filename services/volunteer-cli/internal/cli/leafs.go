@@ -15,6 +15,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	lettucev1 "github.com/lettuce-compute/infrastructure/proto/lettuce/v1"
 	"github.com/lettuce-compute/volunteer-cli/internal/config"
 	"github.com/lettuce-compute/volunteer-cli/internal/management"
 	"github.com/spf13/cobra"
@@ -86,6 +87,8 @@ type leafsAPIMachine struct {
 	GPUVRAMPct             int      `json:"gpu_vram_pct"`
 	GPUVendors             []string `json:"gpu_vendors"`
 	GPUComputeCapabilities []string `json:"gpu_compute_capabilities"`
+	// An older daemon only provides the aggregate budgets above.
+	GPUCards []*lettucev1.GpuInfo `json:"gpu_cards"`
 }
 
 type leafsAPIHead struct {
@@ -163,6 +166,7 @@ type leafsAPIExecutionSpec struct {
 	Binaries    map[string]string `json:"binaries"`
 	Image       string            `json:"image"`
 	GPURequired bool              `json:"gpu_required"`
+	GPUType     string            `json:"gpu_type"`
 	MaxMemoryMB int32             `json:"max_memory_mb"`
 }
 
@@ -233,6 +237,7 @@ func printLeafsTable(out io.Writer, resp *leafsAPIResponse, servers []config.Ser
 		gpuVRAMPct:             resp.Machine.GPUVRAMPct,
 		gpuVendors:             resp.Machine.GPUVendors,
 		gpuComputeCapabilities: resp.Machine.GPUComputeCapabilities,
+		gpuCards:               resp.Machine.GPUCards,
 	}
 
 	w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
@@ -273,6 +278,9 @@ func printLeafsTable(out io.Writer, resp *leafsAPIResponse, servers []config.Ser
 					gpuComputeCapability: rr.GPUComputeCapability,
 					gpuRequired:          rr.GPURequired,
 				}
+			}
+			if spec.GPUType != "" {
+				needs.gpuType = spec.GPUType
 			}
 			req := leafRequirementsFromSpec(label, spec.Image, spec.Binaries, int(spec.MaxMemoryMB), spec.GPURequired, needs)
 			if l.DiskGate != nil {

@@ -29,6 +29,7 @@ func startSpinChild(t *testing.T) *spinChild {
 	t.Helper()
 	spinFile := filepath.Join(t.TempDir(), "counter")
 	cmd := exec.Command(os.Args[0])
+	cmd.Dir = filepath.Dir(spinFile)
 	cmd.Env = append(os.Environ(), spinChildEnv+"="+spinFile)
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("spawn spin child: %v", err)

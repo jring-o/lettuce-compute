@@ -1,11 +1,20 @@
 package workunit
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/lettuce-compute/infrastructure/internal/types"
 )
+
+// MaxCorrelationGroupLen is the maximum length (in bytes and runes) of a work unit's
+// optional correlation_group identifier (matches VARCHAR(128) in migration 00034).
+const MaxCorrelationGroupLen = 128
 
 // WorkUnitState represents the lifecycle state of a work unit.
 type WorkUnitState string
@@ -82,8 +91,16 @@ type WorkUnit struct {
 	// redundant results are bit-comparable even for non-portably-deterministic engines.
 	// NULL = unpinned / HR disabled (no class restriction).
 	HRClass                  *string          `json:"hr_class,omitempty"`
-	LastCheckpointAt         *time.Time       `json:"last_checkpoint_at,omitempty"`
-	LastCheckpointSequence   int              `json:"last_checkpoint_sequence"`
+	// CorrelationGroup links sibling and follow-up verification work units derived from
+	// the same upstream item (e.g., multi-leaf ensemble stages + cross-check units). When
+	// non-empty, dispatch excludes any volunteer subject or effective host that holds an
+	// active or completed copy (or pending/agreed result) on any other unit sharing the
+	// same owner, campaign and group. Nil/empty leaves cross-unit exclusion inert.
+	CorrelationGroup       *string    `json:"correlation_group,omitempty"`
+	CorrelationCampaign    string     `json:"correlation_campaign,omitempty"`
+	CorrelationOwner       string     `json:"-"` // Derived from the owning leaf, never supplied by a caller.
+	LastCheckpointAt       *time.Time `json:"last_checkpoint_at,omitempty"`
+	LastCheckpointSequence int        `json:"last_checkpoint_sequence"`
 	// ReservedUntil / ReservedVolunteerID are TRANSIENT, not DB columns (the single
 	// per-unit reservation columns were retired in migration 00006 in favor of
 	// per-copy rows). HandOut populates them on the unit copy it returns so the proto
@@ -141,4 +158,73 @@ type WorkUnitListFilters struct {
 	Priority            *WorkUnitPriority `json:"priority,omitempty"`
 	AssignedVolunteerID *types.ID         `json:"assigned_volunteer_id,omitempty"`
 	FlaggedForReview    *bool             `json:"flagged_for_review,omitempty"`
+	CorrelationGroup    *string           `json:"correlation_group,omitempty"`
+	CorrelationCampaign *string           `json:"correlation_campaign,omitempty"`
+}
+
+// CorrelationKey joins the three dimensions without ambiguity. None of
+// these values may contain NUL. The key is internal to the dispatch cache.
+func (wu *WorkUnit) CorrelationKey() string {
+	if wu == nil || wu.CorrelationGroup == nil || *wu.CorrelationGroup == "" {
+		return ""
+	}
+	return wu.CorrelationOwner + "\x00" + wu.CorrelationCampaign + "\x00" + *wu.CorrelationGroup
+}
+
+func (wu *WorkUnit) normalizeCorrelation() error {
+	group, err := NormalizeCorrelationGroup(wu.CorrelationGroup)
+	if err != nil {
+		return err
+	}
+	if group == nil && wu.CorrelationCampaign != "" {
+		return fmt.Errorf("correlation_campaign requires correlation_group")
+	}
+	wu.CorrelationGroup = group
+	return ValidateCorrelationCampaign(wu.CorrelationCampaign)
+}
+
+// ValidateCorrelationCampaign checks the optional campaign label.
+func ValidateCorrelationCampaign(campaign string) error {
+	return validateCorrelationLabel("correlation_campaign", campaign)
+}
+
+// NormalizeCorrelationGroup normalizes absent and empty groups to SQL NULL.
+func NormalizeCorrelationGroup(raw *string) (*string, error) {
+	if raw == nil || *raw == "" {
+		return nil, nil
+	}
+	if err := validateCorrelationLabel("correlation_group", *raw); err != nil {
+		return nil, err
+	}
+	v := *raw
+	return &v, nil
+}
+
+func validateCorrelationLabel(field, v string) error {
+	if !utf8.ValidString(v) {
+		return fmt.Errorf("%s must be valid UTF-8", field)
+	}
+	if strings.TrimSpace(v) != v {
+		return fmt.Errorf("%s must not have leading or trailing whitespace", field)
+	}
+	if len(v) > MaxCorrelationGroupLen {
+		return fmt.Errorf("%s must be at most %d bytes", field, MaxCorrelationGroupLen)
+	}
+	for _, r := range v {
+		if r < 0x20 || r == 0x7f {
+			return fmt.Errorf("%s must not contain control characters", field)
+		}
+	}
+	return nil
+}
+
+// DispatchOrderHash computes the deterministic hex SHA-256 sort key for shuffled
+// work-unit dispatch ordering: SHA256(seed + ":" + leafID + ":" + unitID).
+// Because leafID and unitID both feed the digest, sibling leaves carrying units for
+// the same items receive independent pseudorandom arrival permutations, and Go
+// matches Postgres encode(sha256((seed || ':' || leaf_id || ':' || id)::bytea), 'hex')
+// byte-for-byte.
+func DispatchOrderHash(seed string, leafID, unitID types.ID) string {
+	sum := sha256.Sum256([]byte(seed + ":" + leafID.String() + ":" + unitID.String()))
+	return hex.EncodeToString(sum[:])
 }

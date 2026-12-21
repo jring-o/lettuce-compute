@@ -154,6 +154,9 @@ func TestGPUReservationOnResume(t *testing.T) {
 	mock := &MockDockerClient{}
 	cr, _ := newTestContainerRuntime(t, mock)
 	cards := parseNvidiaSmiCSV("RTX A, 4096, 8.6, 0, GPU-A\nRTX B, 8192, 8.6, 1, GPU-B\n")
+	for _, card := range cards {
+		card.MaxVRAMPct = 50
+	}
 	cr.SetGPUs(cards)
 	old, prep := gpuTask(t, cr, 1, "NVIDIA")
 	other, prep2 := gpuTask(t, cr, 2, "NVIDIA")
@@ -165,6 +168,15 @@ func TestGPUReservationOnResume(t *testing.T) {
 		t.Fatal("adopted GPU task without an address")
 	}
 	labels[gpuDeviceLabel] = "nvidia:GPU-A"
+	labels[gpuGrantLabel] = "8192"
+	if cr.ResumeContainer(t.Context(), old, "paused") || cr.gpuPool.assigned(old.ID).card != nil {
+		t.Fatal("adopted above the current GPU budget or leaked its reservation")
+	}
+	delete(labels, gpuGrantLabel)
+	if cr.ResumeContainer(t.Context(), old, "paused") || cr.gpuPool.assigned(old.ID).card != nil {
+		t.Fatal("adopted container with unknown original GPU allowance")
+	}
+	labels[gpuGrantLabel] = "1024"
 	mock.ContainerUnpauseFn = func(context.Context, string) error { return fmt.Errorf("unpause failed") }
 	if cr.ResumeContainer(t.Context(), old, "paused") || cr.gpuPool.assigned(old.ID).card != nil {
 		t.Fatal("failed unpause leaked reservation")
@@ -265,27 +277,30 @@ func TestGPUPlatformLimits(t *testing.T) {
 func TestGPUReservationsSurviveReconnectAndUnwindOnFailure(t *testing.T) {
 	withMockExecutor(t, notFoundForAll)
 	cards := []*GpuDetectionResult{{Vendor: "nvidia"}}
-	pool := &ContainerGPUs{}
+	pool := &GPUReservations{}
 	mock := &MockDockerClient{ContainerCreateFn: func(context.Context, *ContainerConfig) (string, error) { return "", fmt.Errorf("engine refused task") }}
 	cr, _ := newTestContainerRuntime(t, mock)
-	cr.UseContainerGPUs(pool)
+	cr.UseGPUReservations(pool)
 	cr.SetGPUs(cards)
 	wu, prep := gpuTask(t, cr, 1, "nvidia")
 	if _, err := cr.Execute(t.Context(), wu, prep); err == nil || !cr.CanPassGPU("nvidia", true) {
 		t.Fatal("failed create leaked reservation")
 	}
-	if _, err := pool.acquire(t.Context(), wu.ID, "nvidia", ""); err != nil {
+	if _, err := pool.acquire(t.Context(), wu.ID, RuntimeContainer, ExecutionSpec{GPUType: "nvidia"}, ""); err != nil {
 		t.Fatal(err)
 	}
 	replacement, _ := newTestContainerRuntime(t, &MockDockerClient{})
-	replacement.UseContainerGPUs(pool)
+	replacement.UseGPUReservations(pool)
 	replacement.SetGPUs(cards)
 	if !replacement.CanPassGPU("ANY", false) || replacement.CanPassGPU("ANY", true) {
 		t.Fatal("reconnect lost occupancy")
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
-	go func() { _, err := pool.acquire(ctx, "waiter", "ANY", ""); done <- err }()
+	go func() {
+		_, err := pool.acquire(ctx, "waiter", RuntimeContainer, ExecutionSpec{GPUType: "ANY"}, "")
+		done <- err
+	}()
 	cancel()
 	if err := <-done; err != context.Canceled {
 		t.Errorf("waiting assignment returned %v", err)
@@ -329,5 +344,20 @@ func TestGPUUnadoptableContainerRemovedBeforeReexecution(t *testing.T) {
 				t.Fatal("executed a unit with the GPU disabled")
 			}
 		})
+	}
+}
+
+func TestGPUAssignmentHonorsDeviceMemory(t *testing.T) {
+	withMockExecutor(t, notFoundForAll)
+	mock := &MockDockerClient{}
+	cr, _ := newTestContainerRuntime(t, mock)
+	cr.SetGPUs([]*GpuDetectionResult{{Vendor: "nvidia", VRAMMB: 4096, MaxVRAMPct: 100}, {Vendor: "nvidia", VRAMMB: 32768, MaxVRAMPct: 100}})
+	wu, prep := gpuTask(t, cr, 1, "ANY")
+	wu.ExecutionSpec.MinGPUVRAMMB = 24576
+	if _, err := cr.Execute(t.Context(), wu, prep); err != nil {
+		t.Fatal(err)
+	}
+	if got := mock.LastCreateConfig.GPUDeviceIDs; !slices.Equal(got, []string{"1"}) {
+		t.Fatalf("24 GiB assignment selected %v; want device 1 (32 GiB)", got)
 	}
 }
