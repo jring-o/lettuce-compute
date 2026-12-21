@@ -49,8 +49,8 @@ head:
   url: ""                    # env: LETTUCE_HEAD_URL
 
   # --- Horizontal scale-out (Layer 3) ---
-  # Run N stateless head replicas behind a reverse proxy against ONE shared
-  # Postgres. Each replica needs a DISTINCT instance id, a shared Redis for the
+  # Run replicas behind a reverse proxy with shared Postgres and checkpoint
+  # storage. Each replica needs a DISTINCT instance id, a shared Redis for the
   # cross-replica replay store, and the trusted-proxy/client-IP wiring on the
   # proxy. For a single-replica deploy leave instance_id and redis_url empty.
 
