@@ -135,6 +135,7 @@ func (v *simVolunteer) register(ctx context.Context, name string) error {
 		PublicKey:   v.pub,
 		DisplayName: name,
 		Hardware: &lettucev1.HardwareCapabilities{
+			Os: "linux", CpuArch: "amd64",
 			CpuCores:        8,
 			CpuModel:        "swarm-sim",
 			MaxCpuCores:     8,
