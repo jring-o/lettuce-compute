@@ -135,6 +135,16 @@ func (c *ContainerRuntime) RemoveWorkUnitContainers(ctx context.Context, workUni
 // stop this daemon issued, and collecting its output as a result would submit
 // a partial run (TB-74).
 func (c *ContainerRuntime) ResumeWorkUnitContainer(ctx context.Context, workUnitID, containerID string) bool {
+	return c.resumeContainer(ctx, workUnitID, containerID, ExecutionSpec{})
+}
+
+// ResumeContainer checks the persisted GPU specification before unpausing.
+// Re-execute older GPU containers without a device label rather than guessing.
+func (c *ContainerRuntime) ResumeContainer(ctx context.Context, wu *WorkUnit, containerID string) bool {
+	return c.resumeContainer(ctx, wu.ID, containerID, wu.ExecutionSpec)
+}
+
+func (c *ContainerRuntime) resumeContainer(ctx context.Context, workUnitID, containerID string, spec ExecutionSpec) bool {
 	containers, err := c.workUnitContainers(ctx, workUnitID)
 	if err != nil {
 		c.logger.Warn("cannot look up the unit's persisted container; re-executing the unit",
@@ -145,6 +155,23 @@ func (c *ContainerRuntime) ResumeWorkUnitContainer(ctx context.Context, workUnit
 		if ct.ID != containerID {
 			continue
 		}
+		if ct.State == "running" || ct.State == "paused" {
+			id := ct.Labels[gpuDeviceLabel]
+			// Re-execution may fail to obtain any GPU before it can remove
+			// leftovers. Retire this exact owned container before returning.
+			if spec.GPURequired && id == "" {
+				c.logger.Warn("cannot adopt GPU container without a device label", "work_unit_id", workUnitID)
+				c.removeContainer(ct.ID)
+				return false
+			}
+			if id != "" {
+				if _, err := c.gpuPool.acquire(ctx, workUnitID, spec.GPUType, id); err != nil {
+					c.logger.Warn("cannot reclaim GPU for persisted container", "work_unit_id", workUnitID, "error", err)
+					c.removeContainer(ct.ID)
+					return false
+				}
+			}
+		}
 		switch ct.State {
 		case "running":
 			c.logger.Info("persisted container is still running; adopting it",
@@ -152,6 +179,10 @@ func (c *ContainerRuntime) ResumeWorkUnitContainer(ctx context.Context, workUnit
 			return true
 		case "paused":
 			if err := c.dockerClient.ContainerUnpause(ctx, containerID); err != nil {
+				if ct.Labels[gpuDeviceLabel] != "" {
+					c.removeContainer(ct.ID)
+					c.gpuPool.release(workUnitID)
+				}
 				c.logger.Warn("failed to unpause the unit's persisted container; re-executing the unit",
 					"work_unit_id", workUnitID, "container", shortImageID(containerID), "error", err)
 				return false
@@ -168,4 +199,11 @@ func (c *ContainerRuntime) ResumeWorkUnitContainer(ctx context.Context, workUnit
 	c.logger.Info("persisted container no longer exists; re-executing the unit",
 		"work_unit_id", workUnitID, "container", shortImageID(containerID))
 	return false
+}
+
+// DiscardResumedUnit undoes a successful resume if admission failed before
+// supervision started. Never free the card before removing its container.
+func (c *ContainerRuntime) DiscardResumedUnit(ctx context.Context, unit string) {
+	c.RemoveWorkUnitContainers(ctx, unit, "")
+	c.gpuPool.release(unit)
 }

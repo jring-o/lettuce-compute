@@ -453,11 +453,13 @@ func TestScenario4_GPUContainerViaPodman(t *testing.T) {
 
 	podmanCR := createContainerRuntimeWithMock(t, podmanMock)
 	podmanCR.SetBackend(runtime.BackendPodman)
+	podmanCR.SetGPUPlatformForTest("linux")
 	podmanCR.SetGPUs([]*runtime.GpuDetectionResult{nvidiaGPU})
 	podmanCR.SetMaxGPUVRAMPct(80)
 
 	dockerCR := createContainerRuntimeWithMock(t, dockerMock)
 	dockerCR.SetBackend(runtime.BackendDocker)
+	dockerCR.SetGPUPlatformForTest("linux")
 	dockerCR.SetGPUs([]*runtime.GpuDetectionResult{nvidiaGPU})
 	dockerCR.SetMaxGPUVRAMPct(80)
 

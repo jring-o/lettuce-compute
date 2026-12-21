@@ -16,6 +16,12 @@ type GpuDetectionResult struct {
 	Vendor            string // "nvidia", "amd", "intel", "apple"
 	VRAMMB            int32
 	ComputeCapability string
+
+	// These addresses are local to this host. Only capabilities travel to heads.
+	VendorIndex int    // ordinal in the vendor tool, before filtering
+	DeviceID    string // stable override key, also used for container ownership
+	PCIBus      string // AMD render-node lookup
+	MaxVRAMPct  int    // configured per-card budget
 }
 
 // CommandExecutor runs an external command and returns its output.
@@ -68,13 +74,15 @@ func DetectGPUs() []*GpuDetectionResult {
 	ctx, cancel := context.WithTimeout(context.Background(), DetectHardwareTimeout)
 	defer cancel()
 
-	var (
-		mu      sync.Mutex
-		results []*GpuDetectionResult
-		wg      sync.WaitGroup
-	)
+	return collectGPUs(ctx, platformGPUDetectors())
+}
 
-	collect := func(label string, fn func() ([]*GpuDetectionResult, error)) {
+// Probe concurrently but concatenate in detector order. The resulting machine
+// indices must not depend on which vendor's command happened to finish first.
+func collectGPUs(ctx context.Context, detectors []gpuDetector) []*GpuDetectionResult {
+	var wg sync.WaitGroup
+	batches := make([][]*GpuDetectionResult, len(detectors))
+	collect := func(i int, label string, fn func() ([]*GpuDetectionResult, error)) {
 		defer wg.Done()
 		done := make(chan struct{})
 		var (
@@ -94,22 +102,44 @@ func DetectGPUs() []*GpuDetectionResult {
 		if err != nil {
 			slog.Warn("GPU detection failed", "vendor", label, "error", err)
 		}
-		if len(detected) == 0 {
-			return
-		}
-		mu.Lock()
-		results = append(results, detected...)
-		mu.Unlock()
+		batches[i] = detected
 	}
 
-	detectors := platformGPUDetectors()
 	wg.Add(len(detectors))
-	for _, d := range detectors {
-		go collect(d.label, d.fn)
+	for i, d := range detectors {
+		go collect(i, d.label, d.fn)
 	}
 	wg.Wait()
 
-	return results
+	var results []*GpuDetectionResult
+	for _, batch := range batches {
+		results = append(results, batch...)
+	}
+	return IndexedGPUs(results)
+}
+
+// IndexedGPUs copies the inventory before applying overrides. Preserve vendor
+// ordinals even when a disabled card will be removed from the middle of it.
+func IndexedGPUs(raw []*GpuDetectionResult) []*GpuDetectionResult {
+	var out []*GpuDetectionResult
+	next := make(map[string]int)
+	for _, g := range raw {
+		if g == nil {
+			continue
+		}
+		card := *g
+		card.Vendor = strings.ToLower(strings.TrimSpace(card.Vendor))
+		if card.DeviceID == "" {
+			card.VendorIndex = next[card.Vendor]
+			card.DeviceID = card.Vendor + ":" + strconv.Itoa(card.VendorIndex)
+			if card.Vendor == "amd" && card.PCIBus != "" {
+				card.DeviceID = "amd:" + card.PCIBus
+			}
+		}
+		next[card.Vendor] = card.VendorIndex + 1
+		out = append(out, &card)
+	}
+	return out
 }
 
 // detectNVIDIAGPUs uses nvidia-smi to detect NVIDIA GPUs. nvidia-smi ships
@@ -117,7 +147,7 @@ func DetectGPUs() []*GpuDetectionResult {
 // source of CUDA compute capability, so it is used everywhere.
 func detectNVIDIAGPUs() ([]*GpuDetectionResult, error) {
 	out, err := runDetectionCommand("nvidia-smi",
-		"--query-gpu=name,memory.total,compute_cap",
+		"--query-gpu=name,memory.total,compute_cap,index,uuid",
 		"--format=csv,noheader,nounits")
 	if err != nil {
 		if errors.Is(err, exec.ErrNotFound) {
@@ -131,7 +161,7 @@ func detectNVIDIAGPUs() ([]*GpuDetectionResult, error) {
 }
 
 // parseNvidiaSmiCSV parses nvidia-smi CSV output.
-// Expected format per line: "GPU Name, VRAM MB, compute_cap"
+// Expected columns: name, VRAM MB, compute capability, vendor index, UUID.
 func parseNvidiaSmiCSV(output string) []*GpuDetectionResult {
 	var results []*GpuDetectionResult
 	for _, line := range strings.Split(strings.TrimSpace(output), "\n") {
@@ -139,7 +169,7 @@ func parseNvidiaSmiCSV(output string) []*GpuDetectionResult {
 		if line == "" {
 			continue
 		}
-		fields := strings.SplitN(line, ",", 3)
+		fields := strings.Split(line, ",")
 		if len(fields) < 3 {
 			slog.Warn("malformed nvidia-smi output line", "line", line)
 			continue
@@ -155,7 +185,21 @@ func parseNvidiaSmiCSV(output string) []*GpuDetectionResult {
 			continue
 		}
 
+		var id string
+		index := len(results)
+		if len(fields) >= 5 {
+			index, err = strconv.Atoi(strings.TrimSpace(fields[3]))
+			if err != nil || index < 0 {
+				continue
+			}
+			id = "nvidia:" + strconv.Itoa(index)
+			if uuid := strings.TrimSpace(fields[4]); strings.HasPrefix(uuid, "GPU-") {
+				id = "nvidia:" + uuid
+			}
+		}
 		results = append(results, &GpuDetectionResult{
+			DeviceID:          id,
+			VendorIndex:       index,
 			Model:             model,
 			Vendor:            "nvidia",
 			VRAMMB:            int32(vram),
@@ -178,10 +222,14 @@ func parseRocmSmiCSV(output string) []*GpuDetectionResult {
 	header := strings.Split(lines[0], ",")
 	nameIdx := -1
 	vramIdx := -1
+	busIdx := -1
 	for i, col := range header {
 		col = strings.TrimSpace(strings.ToLower(col))
 		if nameIdx == -1 && (strings.Contains(col, "card series") || strings.Contains(col, "name") || strings.Contains(col, "product")) {
 			nameIdx = i
+		}
+		if col == "pci bus" || col == "bdf" || col == "pci bus id" || col == "pci bus address" {
+			busIdx = i
 		}
 		if strings.Contains(col, "vram total") {
 			vramIdx = i
@@ -217,7 +265,12 @@ func parseRocmSmiCSV(output string) []*GpuDetectionResult {
 			continue
 		}
 
+		var bus string
+		if busIdx >= 0 && busIdx < len(fields) {
+			bus = strings.ToLower(strings.TrimSpace(fields[busIdx]))
+		}
 		results = append(results, &GpuDetectionResult{
+			PCIBus: bus,
 			Model:  model,
 			Vendor: "amd",
 			VRAMMB: vramMB,

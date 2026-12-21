@@ -478,7 +478,7 @@ func (sm *SlotManager) killDroppedOrphan(slot *ExecutionSlot, wu *runtime.WorkUn
 		if cr, ok := rt.(*runtime.ContainerRuntime); ok && cr != nil {
 			sm.logger.Info("removing adopted container whose reservation lapsed at run-start",
 				"work_unit_id", wu.ID, "slot", slot.ID, "container", prep.OrphanContainerID)
-			cr.RemoveWorkUnitContainers(context.Background(), wu.ID, "")
+			cr.DiscardResumedUnit(context.Background(), wu.ID)
 		}
 		return
 	}

@@ -329,6 +329,18 @@ work files.
   `lettuce-volunteer config set resource_limits.max_gpu_vram_pct <n>` and restart
   (or change it in the desktop app, which needs no restart). A leaf may also
   require a particular make of card, which the same commands report.
+- **Per-card settings.** A top-level `gpu_overrides` entry can select a
+  physical GPU by `device_id`. For NVIDIA, use `nvidia:` followed by the UUID
+  from `nvidia-smi -L`, including its `GPU-` prefix. For AMD on Linux, use
+  the PCI address, for example `amd:0000:03:00.0`. Set `disabled: true` to
+  withhold a card, or `max_vram_pct` to set its share for new tasks.
+  Older entries without `device_id` still use `index`, starting at zero.
+  On Linux the NVIDIA list now always comes before the AMD list. Older
+  versions could reverse the order on startup. On mixed systems, check
+  these entries before running work and replace each `index` with the
+  intended card's `device_id`. Save one entry per card. If a disabled card
+  has an NVIDIA UUID and the probe cannot read UUIDs, Lettuce skips
+  unidentified NVIDIA cards until it can tell them apart.
 - **Moving the data dir changes your identity** unless you copy
   `identity.key`/`.pub` across — a new keypair is a new volunteer.
 

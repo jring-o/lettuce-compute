@@ -27,7 +27,7 @@ import (
 func detectAMDGPUs() ([]*GpuDetectionResult, error) {
 	usedRocm := false
 	out, err := runDetectionCommand("rocm-smi",
-		"--showid", "--showproductname", "--showmeminfo", "vram", "--csv")
+		"--showid", "--showbus", "--showproductname", "--showmeminfo", "vram", "--csv")
 	if err != nil {
 		if errors.Is(err, exec.ErrNotFound) {
 			// Try amd-smi as fallback.

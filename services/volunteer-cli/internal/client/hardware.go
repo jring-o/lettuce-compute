@@ -235,24 +235,47 @@ func runWithFallback[T any](label string, fn func() T, fallback T) (out T) {
 // report machines eligible that the head refuses, which is the defect class this
 // belongs to (TB-21).
 func ApplyGPUConfig(cfg *config.Config, detected []*gpudetect.GpuDetectionResult) []*lettucev1.GpuInfo {
-	if cfg.ResourceLimits.MaxGPUVRAMPct == 0 {
-		return []*lettucev1.GpuInfo{}
+	cards := ConfiguredGPUs(cfg, detected)
+	gpus := make([]*lettucev1.GpuInfo, 0, len(cards))
+	for _, g := range cards {
+		gpus = append(gpus, &lettucev1.GpuInfo{
+			Model:             g.Model,
+			Vendor:            g.Vendor,
+			VramMb:            g.VRAMMB,
+			MaxVramPct:        int32(g.MaxVRAMPct),
+			ComputeCapability: g.ComputeCapability,
+		})
 	}
+	return gpus
+}
 
-	var gpus []*lettucev1.GpuInfo
-
-	for i, g := range detected {
+// ConfiguredGPUs supplies the same filtered cards to registration and the
+// executor. Keep physical addresses local, including for live config changes.
+func ConfiguredGPUs(cfg *config.Config, detected []*gpudetect.GpuDetectionResult) []*gpudetect.GpuDetectionResult {
+	if cfg.ResourceLimits.MaxGPUVRAMPct == 0 {
+		return nil
+	}
+	var gpus []*gpudetect.GpuDetectionResult
+	for i, g := range gpudetect.IndexedGPUs(detected) {
 		maxVRAMPct := cfg.ResourceLimits.MaxGPUVRAMPct
 		disabled := false
 
 		for _, ov := range cfg.GPUOverrides {
-			if ov.Index == i {
+			// Windows registry fallback can identify a card's vendor but
+			// lacks the UUID. Never guess which card the volunteer withheld.
+			if ov.Disabled && g.Vendor == "nvidia" &&
+				strings.HasPrefix(strings.ToLower(ov.DeviceID), "nvidia:gpu-") &&
+				!strings.HasPrefix(strings.ToLower(g.DeviceID), "nvidia:gpu-") {
+				disabled = true
+				break
+			}
+			if (ov.DeviceID != "" && strings.EqualFold(ov.DeviceID, g.DeviceID)) || (ov.DeviceID == "" && ov.Index == i) {
 				if ov.Disabled {
 					disabled = true
+					break
 				} else if ov.MaxVRAMPct > 0 {
 					maxVRAMPct = ov.MaxVRAMPct
 				}
-				break
 			}
 		}
 
@@ -260,17 +283,8 @@ func ApplyGPUConfig(cfg *config.Config, detected []*gpudetect.GpuDetectionResult
 			continue
 		}
 
-		gpus = append(gpus, &lettucev1.GpuInfo{
-			Model:             g.Model,
-			Vendor:            g.Vendor,
-			VramMb:            g.VRAMMB,
-			MaxVramPct:        int32(maxVRAMPct),
-			ComputeCapability: g.ComputeCapability,
-		})
-	}
-
-	if gpus == nil {
-		return []*lettucev1.GpuInfo{}
+		g.MaxVRAMPct = maxVRAMPct
+		gpus = append(gpus, g)
 	}
 	return gpus
 }
