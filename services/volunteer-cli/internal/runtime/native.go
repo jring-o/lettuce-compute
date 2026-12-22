@@ -323,17 +323,30 @@ func (n *NativeRuntime) Execute(ctx context.Context, wu *WorkUnit, prep *Prepare
 
 	// Start the process, apply post-start enforcement, then wait.
 	startTime := time.Now()
-	if err := cmd.Start(); err != nil {
+	start := func() (int, error) {
+		if err := cmd.Start(); err != nil {
+			return 0, err
+		}
+		return cmd.Process.Pid, nil
+	}
+	var startErr error
+	if prep.StartGuard != nil {
+		_, startErr = prep.StartGuard(start)
+	} else {
+		_, startErr = start()
+	}
+	if startErr != nil {
+		if cmd.Process != nil {
+			cmd.Process.Kill()
+			_ = cmd.Wait()
+		}
 		logFile.Close()
-		return nil, fmt.Errorf("start process: %w", err)
+		return nil, fmt.Errorf("start process: %w", startErr)
 	}
 
-	// Notify caller of PID for suspend/resume support.
-	if prep.PIDCallback != nil {
-		prep.PIDCallback(cmd.Process.Pid)
-	}
-
-	// Apply post-start resource limits (cgroups, job objects).
+	// Apply post-start resource limits (cgroups, job objects) first: on
+	// Windows this also places the process in the daemon's job, which ends it
+	// if the daemon itself dies before the caller has recorded it.
 	var enforcementCleanup func()
 	if n.processNotifier != nil {
 		cleanup, notifyErr := n.processNotifier(cmd.Process.Pid, declaredMemMB, cpu)
@@ -344,6 +357,20 @@ func (n *NativeRuntime) Execute(ctx context.Context, wu *WorkUnit, prep *Prepare
 			return nil, fmt.Errorf("process notifier: %w", notifyErr)
 		}
 		enforcementCleanup = cleanup
+	}
+
+	// Notify caller of PID for suspend/resume support and for its saved
+	// record. A process the caller could not record must not keep running.
+	if prep.PIDCallback != nil {
+		if err := prep.PIDCallback(cmd.Process.Pid); err != nil {
+			cmd.Process.Kill()
+			_ = cmd.Wait()
+			logFile.Close()
+			if enforcementCleanup != nil {
+				enforcementCleanup()
+			}
+			return nil, fmt.Errorf("record started process: %w", err)
+		}
 	}
 
 	// Start disk I/O monitoring (reads /proc/[pid]/io periodically on Linux).

@@ -3,6 +3,7 @@ package runtime
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"strconv"
 	"time"
 )
@@ -92,6 +93,41 @@ func (c *ContainerRuntime) ReapStrandedContainers(ctx context.Context, ownedWork
 		c.logger.Info("reaped stranded work-unit containers (unpins their images for the image reaper)",
 			"removed", removed)
 	}
+}
+
+// StrandedGPUWorker is a container of this volunteer that was given a GPU
+// and that no saved task accounts for.
+type StrandedGPUWorker struct {
+	WorkUnitID  string
+	LeafID      string
+	ContainerID string
+	DeviceID    string
+	WorkDir     string // the directory its binds may still use; "" if unknown
+}
+
+// StrandedGPUContainers lists this volunteer's containers that carry a GPU
+// device label, may still be running, and belong to no unit in known. Each
+// keeps its card busy until the engine confirms it is gone, so the caller
+// must reserve those cards before any new work can choose one. A container
+// that has exited or died no longer holds a device.
+func (c *ContainerRuntime) StrandedGPUContainers(ctx context.Context, known map[string]bool) ([]StrandedGPUWorker, error) {
+	containers, err := c.dockerClient.ContainerList(ctx, WorkUnitIDLabel)
+	if err != nil {
+		return nil, err
+	}
+	var out []StrandedGPUWorker
+	for _, ct := range containers {
+		unit, device := ct.Labels[WorkUnitIDLabel], ct.Labels[gpuDeviceLabel]
+		if unit == "" || device == "" || known[unit] || !c.ownsContainer(ct) || ct.State == "exited" || ct.State == "dead" {
+			continue
+		}
+		w := StrandedGPUWorker{WorkUnitID: unit, LeafID: ct.Labels["lettuce.leaf-id"], ContainerID: ct.ID, DeviceID: device}
+		if ValidateWorkUnitID(unit) == nil {
+			w.WorkDir = filepath.Join(c.dataDir, "container-work", unit)
+		}
+		out = append(out, w)
+	}
+	return out, nil
 }
 
 // workUnitContainers returns this volunteer's own containers for one work

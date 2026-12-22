@@ -153,6 +153,25 @@ type Daemon struct {
 	gpuReservations runtime.GPUReservations
 	gpuRecoveryMu   sync.Mutex
 	retiringGPUs    map[string]PersistedTask
+	// persistMu makes taking an active-task snapshot and writing it one
+	// step, so an older snapshot can never replace a newer one on disk.
+	persistMu sync.Mutex
+	// While startup recovery runs, recovering holds the saved tasks it has
+	// not yet handed to a slot, and recoveringSince the saved file's
+	// timestamp. Every save in that window keeps both, so a crash part-way
+	// through recovery loses no worker's record. Guarded by gpuRecoveryMu.
+	recovering      map[string]PersistedTask
+	recoveringSince time.Time
+	// unlistedGPUContainers is set while the container engine has not yet
+	// answered the startup search for GPU containers no saved task names;
+	// nextStrandedSearch (Unix nanoseconds) spaces out the retries.
+	unlistedGPUContainers atomic.Bool
+	nextStrandedSearch    atomic.Int64
+	// launchMu is held for reading while a native process is started and
+	// handed to its slot; quitting, set under the write lock by
+	// suspend-and-quit, holds back any start after that.
+	launchMu sync.RWMutex
+	quitting bool
 	// A crash can leave a stale buffer entry for a unit already in a slot.
 	// Active state takes precedence during the two startup passes.
 	recoveredGPUUnits map[string]bool
@@ -812,16 +831,22 @@ func (d *Daemon) Run(ctx context.Context) error {
 		// no-op (these units must NOT be re-enqueued; they are no longer ours).
 		ClearBufferState(d.cfg.DataDir)
 
-		// Save preserved tasks to disk for next startup.
+		// Save preserved tasks to disk for next startup. From here on no
+		// other save may replace this one (saveActiveTasks).
 		preserved = d.withGPURetirements(preserved)
-		if len(preserved) > 0 {
-			if err := SaveActiveState(d.cfg.DataDir, preserved); err != nil {
-				d.logger.Error("failed to save active tasks for resume", "error", err)
-			} else {
-				d.logger.Info("saved active tasks for resume", "count", len(preserved))
+		err := retrySave(func() error {
+			d.persistMu.Lock()
+			defer d.persistMu.Unlock()
+			if len(preserved) == 0 {
+				ClearActiveState(d.cfg.DataDir)
+				return nil
 			}
-		} else {
-			ClearActiveState(d.cfg.DataDir)
+			return SaveActiveState(d.cfg.DataDir, preserved)
+		})
+		if err != nil {
+			d.logger.Error("failed to save active tasks for resume", "error", err)
+		} else if len(preserved) > 0 {
+			d.logger.Info("saved active tasks for resume", "count", len(preserved))
 		}
 
 		// Kill any remaining child processes via the process group.
@@ -1016,6 +1041,14 @@ func (d *Daemon) handleSlotResult(ctx context.Context, result SlotResult) {
 			)
 			return
 		}
+		if errors.Is(result.Err, errGPUWorkerNotRecorded) {
+			// The process was stopped because its record could not be
+			// written: a fault of this machine's disk, not of the leaf.
+			d.logger.Warn("GPU task stopped because its process could not be recorded on disk; returning the unit",
+				"work_unit_id", wu.ID, "slot", result.SlotID, "error", result.Err)
+			d.abandonUnit(wu, conn, result.Err.Error())
+			return
+		}
 		if runtime.IsEngineUnreachable(result.Err) {
 			// The container engine stopped answering under this unit (a create
 			// or start that the socket refused, a wait the engine dropped). That
@@ -1202,17 +1235,40 @@ func activeSeconds(wallClockSec int64, paused time.Duration) int64 {
 // a crash or force-kill. Called after every task start and completion — the file
 // is always up to date, no graceful shutdown needed.
 func (d *Daemon) persistActiveTasks() {
-	if d.slotManager == nil {
-		return
+	if err := d.saveActiveTasks(); err != nil && !errors.Is(err, errSaveAfterShutdown) {
+		d.logger.Warn("failed to persist active tasks", "error", err)
 	}
-	tasks := d.withGPURetirements(d.slotManager.GetActivePersistableTasks())
-	if len(tasks) > 0 {
-		if err := SaveActiveState(d.cfg.DataDir, tasks); err != nil {
-			d.logger.Warn("failed to persist active tasks", "error", err)
+}
+
+var errSaveAfterShutdown = errors.New("the volunteer is shutting down")
+
+// saveActiveTasks writes the active tasks, every pending GPU cleanup and,
+// during startup recovery, the saved tasks not yet resumed. A GPU worker is
+// launched only after this has succeeded with its record in the snapshot.
+//
+// Each attempt takes a fresh snapshot, so a retry never writes one older than
+// a save that succeeded meanwhile, and no lock is held between attempts.
+func (d *Daemon) saveActiveTasks() error {
+	sm := d.slotManager
+	if sm == nil {
+		return nil
+	}
+	return retrySave(func() error {
+		d.persistMu.Lock()
+		defer d.persistMu.Unlock()
+		// A shutdown saves the preserved tasks itself, after the slots
+		// have ended; no later save may replace that file, and no GPU
+		// worker may start on the strength of one.
+		if sm.shuttingDown.Load() {
+			return errSaveAfterShutdown
 		}
-	} else {
-		ClearActiveState(d.cfg.DataDir)
-	}
+		tasks, savedAt := d.savedSnapshot(sm.GetActivePersistableTasks())
+		if len(tasks) == 0 {
+			ClearActiveState(d.cfg.DataDir)
+			return nil
+		}
+		return saveActiveState(d.cfg.DataDir, &PersistedState{SavedAt: savedAt, Tasks: tasks})
+	})
 }
 
 // heldWorkUnitIDs returns the ids of every work unit this volunteer currently holds:
@@ -1414,9 +1470,8 @@ func (d *Daemon) fillSlots(ctx context.Context) {
 			if item.Runtime != nil && item.Prep != nil {
 				item.Runtime.Cleanup(item.Prep)
 			}
-		} else {
-			d.persistActiveTasks()
 		}
+		// StartSlot saved the new slot.
 		// End the handoff only now: on success the active slot carries the unit
 		// (set before StartSlot returned), on failure it was abandoned to the
 		// head — either way the accounting never saw it uncounted (TB-33).
@@ -4055,21 +4110,42 @@ func (d *Daemon) SuspendAndQuit() {
 	}
 	d.mu.Unlock()
 
+	// From here no native process starts, and one already starting has
+	// been handed to its slot, so the snapshot below names every worker
+	// this process leaves behind.
+	d.launchMu.Lock()
+	d.quitting = true
+	d.launchMu.Unlock()
+
 	// Suspend all running processes (NtSuspendProcess / SIGSTOP).
+	saved := true
 	if d.slotManager != nil {
 		d.slotManager.SuspendAll()
 		d.logger.Info("suspended all processes for quit",
 			"active_slots", d.slotManager.ActiveCount())
 
 		// Persist active tasks with PIDs so next launch can resume them.
-		d.persistActiveTasks()
+		if err := d.saveActiveTasks(); err != nil {
+			// The previous file is still on disk. A GPU worker it does not
+			// name is stopped: the next launch would not know of its card.
+			// Every other task stays frozen, as it would have been saved.
+			d.logger.Error("cannot save suspended tasks; stopping the GPU workers the saved file does not name", "error", err)
+			saved = d.stopUnrecordedGPUWorkers()
+		}
 	}
 
 	// Release children from process group so they survive daemon exit.
 	// On Windows: removes KILL_ON_JOB_CLOSE from the Job Object.
 	// On Unix: clears tracked pgids so Terminate() won't kill them.
+	// Only if a GPU worker without a record could not be stopped are all of
+	// them ended instead, since that one could hold a card the next launch
+	// gives to another task.
 	if d.processGroup != nil {
-		d.processGroup.ReleaseChildren()
+		if saved {
+			d.processGroup.ReleaseChildren()
+		} else {
+			d.processGroup.Terminate()
+		}
 	}
 
 	d.logger.Info("exiting daemon, orphan processes will survive frozen")
@@ -4079,6 +4155,29 @@ func (d *Daemon) SuspendAndQuit() {
 	// os.Exit skips all defers, which is intentional: the cleanup defer in
 	// Run() would call processGroup.Terminate() and kill everything.
 	osExitFunc(0)
+}
+
+// stopUnrecordedGPUWorkers stops each native GPU worker that the task file
+// on disk does not name with its PID, and reports whether every one of
+// them was seen to exit.
+func (d *Daemon) stopUnrecordedGPUWorkers() bool {
+	named := make(map[string]int)
+	if state, err := LoadActiveState(d.cfg.DataDir); err == nil && state != nil {
+		for _, pt := range state.Tasks {
+			named[pt.WorkUnitID] = pt.PID
+		}
+	}
+	all := true
+	for _, w := range d.slotManager.nativeGPUProcesses() {
+		if pid, ok := named[w.unit]; ok && pid == w.handle.PID() {
+			continue
+		}
+		if !stopSlotProcess(w.handle) {
+			d.logger.Error("could not stop a GPU worker the saved file does not name", "work_unit_id", w.unit, "pid", w.handle.PID())
+			all = false
+		}
+	}
+	return all
 }
 
 // IsRunning returns true if the daemon loop is active.
@@ -5615,9 +5714,21 @@ func (d *Daemon) resumePersistedTasks(ctx context.Context) {
 	if err != nil {
 		d.logger.Warn("failed to load persisted tasks", "error", err)
 		ClearActiveState(d.cfg.DataDir)
-		return
+		state = nil
 	}
+	// A crash can leave a GPU container that no saved task names. Its card
+	// is reserved before any slot can choose one, like a saved worker's.
+	known := make(map[string]bool)
+	if state != nil {
+		for _, pt := range state.Tasks {
+			known[pt.WorkUnitID] = true
+		}
+	}
+	stranded := d.protectStrandedGPUContainers(ctx, d.registeredContainerRuntime(), known)
 	if state == nil || len(state.Tasks) == 0 {
+		if stranded {
+			d.persistActiveTasks()
+		}
 		return
 	}
 
@@ -5661,16 +5772,37 @@ func (d *Daemon) resumePersistedTasks(ctx context.Context) {
 				waiting[pt.WorkUnitID] = pt
 			}
 		}
+		// A native GPU worker that may still run keeps its card from now
+		// until a slot supervises it again or its exit is confirmed. Every
+		// way the loop below can pass it by leaves it in waiting.
+		if pt.ExecutionSpec.GPURequired && persistedRuntime(pt.RuntimeName) == runtime.RuntimeNative && pt.PID > 0 {
+			if identifySavedWorker(pt, state.SavedAt) == workerGone {
+				pt.PID, pt.PIDStart = 0, ""
+			} else {
+				d.gpuReservations.HoldForRecovery(pt.WorkUnitID, pt.GPUDeviceID)
+				waiting[pt.WorkUnitID] = pt
+			}
+		}
 		runnable = append(runnable, pt)
 	}
 	state.Tasks = runnable
+	d.beginRecovery(state)
+	// releaseHeld ends a native worker's recovery hold once its exit is known.
+	releaseHeld := func(unit string) {
+		if held, ok := waiting[unit]; ok && persistedRuntime(held.RuntimeName) == runtime.RuntimeNative {
+			delete(waiting, unit)
+			d.gpuReservations.ReleaseAfterRecovery(unit)
+		}
+	}
 	resumed := 0
-	for i, pt := range state.Tasks {
+	for _, pt := range state.Tasks {
 		conn := serverByAddr[pt.ServerGRPCAddress]
 		rtName := persistedRuntime(pt.RuntimeName)
+		_, holding := waiting[pt.WorkUnitID]
 		if conn == nil || !conn.Config.TrustsRuntime(rtName) || (pt.PID > 0 && rtName != runtime.RuntimeNative) {
 			d.logger.Warn("skipping persisted task without current head trust", "work_unit_id", pt.WorkUnitID, "runtime", rtName)
-			if pt.PID > 0 && isProcessAliveFunc(pt.PID) {
+			// A GPU worker is retired below and keeps its card until it exits.
+			if !holding && pt.PID > 0 && isProcessAliveFunc(pt.PID) {
 				if err := retireArtifactProcess(ctx, pt, state.SavedAt); err != nil {
 					d.logger.Warn("could not stop suspended task", "error", err)
 				}
@@ -5685,18 +5817,44 @@ func (d *Daemon) resumePersistedTasks(ctx context.Context) {
 				continue
 			}
 			d.logger.Info("restarting from checkpoint to rebind shared files", "work_unit_id", pt.WorkUnitID)
-			pt.PID = 0
+			pt.PID, pt.PIDStart = 0, ""
+			releaseHeld(pt.WorkUnitID)
 		}
-		if pt.PID > 0 && isProcessAliveFunc(pt.PID) && (pt.ExecutionSpec.GPURequired || len(pt.ExecutionSpec.SharedArtifacts) > 0) && !ownsPersistedProcess(pt, state.SavedAt) {
-			d.logger.Warn("cannot verify saved worker identity, skipping restart", "work_unit_id", pt.WorkUnitID)
-			continue
+		// Never wake a process that is not verifiably the saved worker: its
+		// PID may have been reused. A verified worker is opened once, here,
+		// and from then on reached only through that handle.
+		var handle *savedProcess
+		if pt.PID > 0 && isProcessAliveFunc(pt.PID) {
+			identity := identifySavedWorker(pt, state.SavedAt)
+			if identity == workerVerified {
+				var err error
+				if handle, err = openSavedProcess(pt, state.SavedAt); err != nil {
+					identity = identifySavedWorker(pt, state.SavedAt)
+					if identity == workerVerified {
+						identity = workerUnverified
+					}
+				}
+			}
+			switch identity {
+			case workerGone:
+				pt.PID, pt.PIDStart = 0, ""
+				releaseHeld(pt.WorkUnitID)
+			case workerUnverified:
+				if pt.ExecutionSpec.GPURequired || len(pt.ExecutionSpec.SharedArtifacts) > 0 {
+					d.logger.Warn("cannot verify saved worker identity, skipping restart", "work_unit_id", pt.WorkUnitID)
+					continue
+				}
+				d.logger.Warn("cannot verify saved worker identity; running the task again without waking it", "work_unit_id", pt.WorkUnitID, "pid", pt.PID)
+				pt.PID, pt.PIDStart = 0, ""
+			}
 		}
 		// Try to resume a suspended orphan process by PID first.
 		// This handles the "tray quit" case: processes are frozen in memory,
 		// daemon exited, now we're back. Just wake them up.
-		if pt.PID > 0 && isProcessAliveFunc(pt.PID) {
+		if handle != nil {
 			slotID := d.slotManager.AvailableSlotID()
 			if slotID < 0 {
+				handle.Close()
 				d.logger.Warn("no slots available for PID resume", "pid", pt.PID)
 				break
 			}
@@ -5705,28 +5863,46 @@ func (d *Daemon) resumePersistedTasks(ctx context.Context) {
 			// previous session gave it (the cgroup or Job Object bookkeeping
 			// died with that session, so it cannot be changed), and it is
 			// booked at that grant again below.
-			handle := NewNativeProcessHandle(pt.PID)
 			var gpu *runtime.NativeRuntime
+			// rehold returns the card to the recovery hold: the worker is
+			// retired below, keeping it until the exit is confirmed.
+			rehold := func() {
+				if gpu != nil {
+					gpu.ReleaseGPU(pt.WorkUnitID)
+				}
+				d.gpuReservations.HoldForRecovery(pt.WorkUnitID, pt.GPUDeviceID)
+			}
 			if pt.ExecutionSpec.GPURequired {
 				gpu, _ = d.runtimeRegistry.GetRuntime(runtime.RuntimeNative).(*runtime.NativeRuntime)
+				// Hand the card from the recovery hold to the task itself.
+				// Nothing else can claim a card while recovery runs.
+				d.gpuReservations.ReleaseAfterRecovery(pt.WorkUnitID)
 				if gpu == nil ||
 					gpu.RestoreGPU(ctx, pt.WorkUnitID, pt.ExecutionSpec, pt.GPUDeviceID, pt.GPUGrantMB) != nil {
 					d.logger.Warn("cannot reclaim native GPU for suspended task", "work_unit_id", pt.WorkUnitID)
-					if err := retireArtifactProcess(ctx, pt, state.SavedAt); err != nil {
-						d.logger.Warn("could not stop suspended GPU task", "error", err)
-					}
+					gpu = nil
+					rehold()
+					handle.Close()
 					d.slotManager.ReturnSlotID(slotID)
 					continue
 				}
 			}
+			// The worker is verified, so its start token describes it. A
+			// record that lacked one gains it from here on.
+			if pt.PIDStart == "" {
+				pt.PIDStart = handle.start
+			}
 			if err := handle.Resume(); err != nil {
+				handle.Close()
+				d.slotManager.ReturnSlotID(slotID)
 				if gpu != nil {
-					_ = retireArtifactProcess(ctx, pt, state.SavedAt)
-					gpu.ReleaseGPU(pt.WorkUnitID)
+					d.logger.Warn("failed to resume GPU worker; keeping its GPU until it is confirmed stopped",
+						"pid", pt.PID, "error", err)
+					rehold()
+					continue
 				}
 				d.logger.Warn("failed to resume orphan process, will re-execute",
 					"pid", pt.PID, "error", err)
-				d.slotManager.ReturnSlotID(slotID)
 				// Fall through to normal re-execution below.
 			} else {
 				// Re-attach to process group so it's tracked.
@@ -5773,30 +5949,42 @@ func (d *Daemon) resumePersistedTasks(ctx context.Context) {
 					Conn:      conn,
 					WUResp:    &lettucev1.WorkUnitAssignment{}, // heartbeat interval removed
 					FetchedAt: time.Now(),
+					Worker:    &savedWorker{Task: pt, SavedAt: state.SavedAt, Process: handle},
 				}
 
 				// Booked at the grant it is still held to.
 				wu.CPUGrant = d.adoptedCPUGrant(wu, pt.CPUGrantCores)
 
+				// The slot takes the process handle with the unit, so
+				// suspend/resume works and every snapshot names its PID.
 				if startErr := d.slotManager.StartSlot(ctx, slotID, item, d); startErr != nil {
-					if gpu != nil {
-						_ = retireArtifactProcess(ctx, pt, state.SavedAt)
-						gpu.ReleaseGPU(pt.WorkUnitID)
-					}
 					d.logger.Warn("failed to start slot for resumed orphan",
 						"pid", pt.PID, "error", startErr)
+					handle.Close()
 					d.slotManager.ReturnSlotID(slotID)
+					if gpu != nil {
+						rehold()
+					}
 					continue
 				}
-
-				// Set the process handle on the slot so suspend/resume works.
-				d.slotManager.SetProcessHandle(slotID, handle)
+				delete(waiting, pt.WorkUnitID)
+				d.recovered(pt.WorkUnitID)
 
 				resumed++
 				d.logger.Info("resumed orphan process by PID",
 					"pid", pt.PID, "work_unit_id", pt.WorkUnitID)
 				continue
 			}
+		}
+
+		// A native GPU worker that was not handed to a slot above runs again
+		// only once its exit is confirmed; otherwise it is retired below.
+		if _, held := waiting[pt.WorkUnitID]; held && rtName == runtime.RuntimeNative {
+			if identifySavedWorker(pt, state.SavedAt) != workerGone {
+				continue
+			}
+			releaseHeld(pt.WorkUnitID)
+			pt.PID, pt.PIDStart = 0, ""
 		}
 
 		// Verify work directory still exists on disk.
@@ -5913,11 +6101,9 @@ func (d *Daemon) resumePersistedTasks(ctx context.Context) {
 			wu.CPUGrant = d.grantCPU(wu, d.waitingUnits())
 		}
 
-		var beforeLaunch func() error
-		if cr, ok := rt.(*runtime.ContainerRuntime); ok && wu.ExecutionSpec.GPURequired && adoptedBy == nil {
-			beforeLaunch = func() error { return d.bindGPUReplacement(state, i, cr) }
-		}
-		if startErr := d.slotManager.startSlot(ctx, slotID, item, d, beforeLaunch); startErr != nil {
+		// A replacement GPU worker may choose a new card or engine. StartSlot
+		// records it, beside every saved task not yet visited, before launch.
+		if startErr := d.slotManager.StartSlot(ctx, slotID, item, d); startErr != nil {
 			d.logger.Warn("failed to resume persisted task",
 				"work_unit_id", pt.WorkUnitID, "error", startErr)
 			d.slotManager.ReturnSlotID(slotID)
@@ -5934,6 +6120,7 @@ func (d *Daemon) resumePersistedTasks(ctx context.Context) {
 			// handle from now on, and persists its id again at the next quit.
 			d.slotManager.SetProcessHandle(slotID, NewContainerProcessHandle(adoptedBy.Client(), pt.ContainerID))
 		}
+		d.recovered(pt.WorkUnitID)
 
 		resumed++
 		d.logger.Info("resumed persisted task",
@@ -5945,9 +6132,12 @@ func (d *Daemon) resumePersistedTasks(ctx context.Context) {
 		)
 	}
 
+	// Every GPU worker passed by above, whatever the reason, keeps its card
+	// as a pending cleanup until its exit or removal is confirmed.
 	for _, pt := range waiting {
 		d.retireSavedGPU(ctx, pt, state.SavedAt, serverByAddr[pt.ServerGRPCAddress])
 	}
+	d.endRecovery()
 	// An adopted worker is already running while its slot waits for
 	// StartWork. Keep the live snapshot across another crash. The normal
 	// writer clears the file when no slots or pending cleanups remain.

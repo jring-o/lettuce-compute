@@ -2,7 +2,9 @@ package daemon
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"time"
@@ -38,6 +40,10 @@ type PersistedTask struct {
 	ElapsedAccruedSeconds int64 `json:"elapsed_accrued_seconds,omitempty"`
 	PausedAccruedSeconds  int64 `json:"paused_accrued_seconds,omitempty"`
 	PID                   int   `json:"pid,omitempty"` // OS PID for resuming suspended orphans
+	// PIDStart is the start time the OS reported for PID when it was
+	// recorded (processStartToken). A process that has taken the PID since
+	// reports a different one, so it is never mistaken for the worker.
+	PIDStart string `json:"pid_start,omitempty"`
 	// A frozen process already owns a device and retains its original
 	// allowance. Both must still fit before it can be woken.
 	GPUDeviceID string `json:"gpu_device_id,omitempty"`
@@ -146,6 +152,30 @@ func saveActiveState(dataDir string, state *PersistedState) error {
 		return closeErr
 	}
 	return os.Rename(f.Name(), activeTasksPath(dataDir))
+}
+
+// A write of the task list can be refused for a moment, as on Windows while
+// another program has the file open. retrySave tries up to saveAttempts
+// times, saveRetryDelay apart, about a second in all.
+const (
+	saveAttempts   = 5
+	saveRetryDelay = 200 * time.Millisecond
+)
+
+// retrySave runs save until it succeeds, fails for a reason another attempt
+// cannot change (a snapshot that cannot be encoded), or has been tried
+// saveAttempts times. It sleeps only between attempts: save takes and
+// releases any lock itself.
+func retrySave(save func() error) error {
+	for attempt := 1; ; attempt++ {
+		err := save()
+		var pathErr *fs.PathError
+		var linkErr *os.LinkError
+		if err == nil || attempt == saveAttempts || !errors.As(err, &pathErr) && !errors.As(err, &linkErr) {
+			return err
+		}
+		time.Sleep(saveRetryDelay)
+	}
 }
 
 // LoadActiveState reads previously saved in-progress tasks from disk.

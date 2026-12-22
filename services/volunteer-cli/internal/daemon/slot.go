@@ -32,6 +32,11 @@ var (
 	// result.Err as a no-submit outcome, which is exactly the drop behavior the
 	// removed Heartbeat fast-path used to give the #20 reassigned-out case.
 	errStartWorkDropped = errors.New("work unit dropped at run-start (no longer reserved for this volunteer)")
+
+	// errGPUWorkerNotRecorded ends a GPU task whose process could not be
+	// recorded on disk. The process was stopped before it could run
+	// unrecorded, so nothing else can mistake its card for a free one.
+	errGPUWorkerNotRecorded = errors.New("could not record the GPU task's process")
 )
 
 // startWorkTimeout bounds the run-start RPC so a slow/overloaded head can't stall
@@ -54,7 +59,10 @@ type ExecutionSlot struct {
 	resumedFromCkp bool
 	preserved      *PersistedTask // non-nil if work dir was preserved on shutdown
 	processHandle  ProcessHandle  // for suspend/resume
-	suspended      bool
+	// workerStart is the start token of the native process behind
+	// processHandle (processStartToken), saved with its PID.
+	workerStart string
+	suspended   bool
 	// userSuspended marks a task the volunteer suspended on its own (the
 	// per-task suspend verb). The automatic pauses leave it frozen when they
 	// end: the CPU time limit resumes work every few seconds, and a task the
@@ -167,24 +175,16 @@ func NewSlotManager(maxSlots int, logger *slog.Logger) *SlotManager {
 // StartSlot begins execution in the given slot with the provided pre-fetched item.
 // The slot goroutine handles: checkpoint restore, run-start (StartWork), execution,
 // cleanup.
+//
+// A slot that reserves a GPU is recorded on disk, with its card and the
+// engine or runtime that will hold it, before anything can launch on that
+// card. If that write fails the slot does not start and the card is free
+// again: a worker the next launch has no record of could otherwise share
+// its card with a new task.
 func (sm *SlotManager) StartSlot(ctx context.Context, slotID int, item *PreFetchItem, d *Daemon) error {
-	return sm.startSlot(ctx, slotID, item, d, nil)
-}
-
-// Restarting a saved GPU task needs a durable record of its new device
-// between reservation and launch. Never start if that write failed.
-func (sm *SlotManager) startSlot(ctx context.Context, slotID int, item *PreFetchItem, d *Daemon, beforeLaunch func() error) error {
 	releaseGPU, err := runtime.ReserveGPU(ctx, item.Runtime, item.WU, item.Prep)
 	if err != nil {
 		return err
-	}
-	if beforeLaunch != nil {
-		if err := beforeLaunch(); err != nil {
-			if releaseGPU != nil {
-				releaseGPU()
-			}
-			return err
-		}
 	}
 	slot := sm.slots[slotID]
 	slot.mu.Lock()
@@ -215,7 +215,33 @@ func (sm *SlotManager) startSlot(ctx context.Context, slotID int, item *PreFetch
 	slot.fetchedAt = item.FetchedAt
 	slot.totalPausedDur = 0
 	slot.pausedAt = time.Time{}
+	// A resumed native worker is already running: every snapshot from now
+	// on must carry its PID. Its slot reaches it only through the handle
+	// opened when it was identified.
+	slot.processHandle, slot.workerStart = nil, ""
+	if item.Prep != nil && item.Prep.OrphanPID > 0 {
+		slot.processHandle = NewNativeProcessHandle(item.Prep.OrphanPID)
+		if item.Worker != nil {
+			slot.workerStart = item.Worker.Task.PIDStart
+			if item.Worker.Process != nil {
+				slot.processHandle = item.Worker.Process
+			}
+		}
+	}
 	slot.mu.Unlock()
+
+	if releaseGPU != nil && d != nil {
+		if err := d.saveActiveTasks(); err != nil {
+			slot.mu.Lock()
+			slot.active, slot.wu, slot.prep, slot.rt, slot.conn = false, nil, nil, nil, nil
+			slot.processHandle, slot.workerStart = nil, ""
+			slot.mu.Unlock()
+			releaseGPU()
+			return fmt.Errorf("cannot record GPU task before launch: %w", err)
+		}
+	} else if d != nil {
+		d.persistActiveTasks()
+	}
 
 	go sm.runSlot(ctx, slot, item, d, releaseGPU)
 	return nil
@@ -230,6 +256,9 @@ func (sm *SlotManager) runSlot(ctx context.Context, slot *ExecutionSlot, item *P
 
 	var execResult *runtime.ExecutionResult
 	var execErr error
+	// orphanGone is set once a resumed native worker's exit is confirmed.
+	// Until then it keeps its card, whatever ended its supervision.
+	orphanGone := prep == nil || prep.OrphanPID <= 0
 
 	defer func() {
 		// Read the execution log BEFORE either branch below: the cleanup branch
@@ -262,8 +291,18 @@ func (sm *SlotManager) runSlot(ctx context.Context, slot *ExecutionSlot, item *P
 		shutting := sm.shuttingDown.Load()
 
 		// Both a refused adoption and failed cleanup after Execute can
-		// leave a live GPU worker. Keep its ownership across shutdown.
+		// leave a live GPU worker, and so can a resumed native worker that
+		// did not exit when stopped. Keep its ownership across shutdown.
 		var pending bool
+		if _, ok := rt.(*runtime.NativeRuntime); ok && wu.ExecutionSpec.GPURequired && d != nil && !orphanGone {
+			pending = true
+			restart = false
+			slot.mu.Lock()
+			pt := slot.persistedTask()
+			slot.mu.Unlock()
+			pt.RetireGPU = &gpuRetirement{SavedAt: time.Now(), Dropped: !errors.Is(execErr, context.Canceled)}
+			d.keepGPUWorker(pt)
+		}
 		if cr, ok := rt.(*runtime.ContainerRuntime); ok && wu.ExecutionSpec.GPURequired && d != nil {
 			if id, held := d.gpuReservations.PendingGPUCleanup(wu.ID); held {
 				pending = true
@@ -285,7 +324,7 @@ func (sm *SlotManager) runSlot(ctx context.Context, slot *ExecutionSlot, item *P
 			pt := slot.persistedTask()
 			// The runtime finished cleanup. A failed removal took the pending
 			// branch above, and a stopped native process has no PID to wake.
-			pt.PID, pt.GPUDeviceID, pt.GPUGrantMB = 0, "", 0
+			pt.PID, pt.PIDStart, pt.GPUDeviceID, pt.GPUGrantMB = 0, "", "", 0
 			pt.GPUContainerStopped = pt.GPUEngine != nil
 			if !pt.GPUContainerStopped {
 				pt.ContainerID = ""
@@ -320,6 +359,7 @@ func (sm *SlotManager) runSlot(ctx context.Context, slot *ExecutionSlot, item *P
 		slot.checkpoint = nil
 		slot.resumedFromCkp = false
 		slot.processHandle = nil
+		slot.workerStart = ""
 		slot.suspended = false
 		slot.userSuspended = false
 		slot.executing = false
@@ -332,6 +372,9 @@ func (sm *SlotManager) runSlot(ctx context.Context, slot *ExecutionSlot, item *P
 		slot.elapsedBase = 0
 		slot.pausedBase = 0
 		slot.mu.Unlock()
+		if item.Worker != nil && item.Worker.Process != nil {
+			item.Worker.Process.Close()
+		}
 
 		// Send result.
 		res := SlotResult{
@@ -402,10 +445,16 @@ func (sm *SlotManager) runSlot(ctx context.Context, slot *ExecutionSlot, item *P
 	}
 
 	// A resumed native process reserved its physical device before being
-	// unfrozen. Release on normal completion and a refused start alike.
+	// unfrozen. It is not this process's child, so its exit is not reported:
+	// release the card only once that exit has been seen, however the slot
+	// ends. An unconfirmed worker becomes a pending cleanup (above).
 	if prep != nil && prep.OrphanPID > 0 && wu.ExecutionSpec.GPURequired {
 		if nr, ok := rt.(*runtime.NativeRuntime); ok {
-			defer nr.ReleaseGPU(wu.ID)
+			defer func() {
+				if orphanGone {
+					nr.ReleaseGPU(wu.ID)
+				}
+			}()
 		}
 	}
 
@@ -443,7 +492,7 @@ func (sm *SlotManager) runSlot(ctx context.Context, slot *ExecutionSlot, item *P
 			sm.logger.Warn("run-start StartWork failed; dropping unit",
 				"work_unit_id", wu.ID, "slot", slot.ID, "error", swErr)
 			cancelExec()
-			sm.killDroppedOrphan(slot, wu, prep, rt)
+			orphanGone = sm.killDroppedOrphan(slot, wu, prep, rt, item.Worker)
 			execErr = errStartWorkDropped
 			return
 		}
@@ -451,7 +500,7 @@ func (sm *SlotManager) runSlot(ctx context.Context, slot *ExecutionSlot, item *P
 			sm.logger.Info("run-start denied (unit reassigned or reservation lapsed); dropping unit",
 				"work_unit_id", wu.ID, "slot", slot.ID, "message", swResp.GetMessage())
 			cancelExec()
-			sm.killDroppedOrphan(slot, wu, prep, rt)
+			orphanGone = sm.killDroppedOrphan(slot, wu, prep, rt, item.Worker)
 			execErr = errStartWorkDropped
 			return
 		}
@@ -461,10 +510,60 @@ func (sm *SlotManager) runSlot(ctx context.Context, slot *ExecutionSlot, item *P
 	slot.executing = true
 	slot.mu.Unlock()
 
-	// Wire process handle callbacks for suspend/resume.
+	// Wire process handle callbacks for suspend/resume. A native GPU
+	// worker's PID is on disk before Execute lets it run on: a crash after
+	// this point leaves a record the next launch can verify and wait for.
 	if prep != nil {
-		prep.PIDCallback = func(pid int) {
+		// The slot holds the new process's PID from the moment it exists, so
+		// a suspend, including suspend-and-quit, reaches it and every
+		// snapshot names it. Suspend-and-quit waits for a start in progress
+		// and holds back any later one: its slot stays active, so the task
+		// is saved with its work directory and starts at the next launch.
+		attach := func(pid int) {
+			start, _ := processStartFunc(pid)
+			slot.mu.Lock()
+			slot.workerStart = start
+			slot.mu.Unlock()
 			sm.attachProcessHandle(slot, NewNativeProcessHandle(pid))
+		}
+		prep.StartGuard = func(start func() (int, error)) (int, error) {
+			if d != nil {
+				d.launchMu.RLock()
+				if d.quitting {
+					d.launchMu.RUnlock()
+					<-execCtx.Done()
+					return 0, execCtx.Err()
+				}
+				defer d.launchMu.RUnlock()
+			}
+			pid, err := start()
+			if err == nil {
+				attach(pid)
+			}
+			return pid, err
+		}
+		prep.PIDCallback = func(pid int) error {
+			slot.mu.Lock()
+			attached := slot.processHandle != nil && slot.processHandle.PID() == pid
+			start := slot.workerStart
+			slot.mu.Unlock()
+			if !attached {
+				attach(pid)
+				slot.mu.Lock()
+				start = slot.workerStart
+				slot.mu.Unlock()
+			}
+			if d != nil && wu.ExecutionSpec.GPURequired {
+				// Without its start time a later launch could not tell this
+				// worker from another process that takes its PID.
+				if start == "" {
+					return fmt.Errorf("%w: its start time could not be read", errGPUWorkerNotRecorded)
+				}
+				if err := d.saveActiveTasks(); err != nil {
+					return fmt.Errorf("%w: %v", errGPUWorkerNotRecorded, err)
+				}
+			}
+			return nil
 		}
 		if cr, ok := rt.(*runtime.ContainerRuntime); ok {
 			prep.ContainerIDCallback = func(containerID string) {
@@ -477,9 +576,27 @@ func (sm *SlotManager) runSlot(ctx context.Context, slot *ExecutionSlot, item *P
 	if prep.OrphanPID > 0 {
 		// Orphan resume: process is already running (we resumed it from frozen).
 		// Poll until it exits instead of starting a new one.
-		execResult, execErr = waitForOrphan(execCtx, wu, prep)
+		alive := func() bool { return isProcessAliveFunc(prep.OrphanPID) }
+		if item.Worker != nil && item.Worker.Process != nil {
+			alive = item.Worker.Process.Alive
+		}
+		execResult, execErr = waitForOrphan(execCtx, wu, prep, alive)
+		// Any outcome but a cancellation or the deadline saw the process exit.
+		// Otherwise it is still running: restart, abort, shutdown and the
+		// deadline all stop it, and its card waits for the confirmed exit.
+		orphanGone = !errors.Is(execErr, context.Canceled) && !errors.Is(execErr, context.DeadlineExceeded)
+		if !orphanGone {
+			orphanGone = sm.stopResumedWorker(slot, wu, prep, item.Worker)
+		}
 	} else {
 		execResult, execErr = rt.Execute(execCtx, wu, prep)
+		// The process has been waited for, so its PID may already belong to
+		// another process: no later suspend may use it.
+		slot.mu.Lock()
+		if _, native := slot.processHandle.(*nativeProcessHandle); native {
+			slot.processHandle = nil
+		}
+		slot.mu.Unlock()
 	}
 
 	// Stop checkpoint manager once execution completes so a final checkpoint is saved.
@@ -493,20 +610,21 @@ func (sm *SlotManager) runSlot(ctx context.Context, slot *ExecutionSlot, item *P
 // avoid calling real system APIs.
 var isProcessAliveFunc = isProcessAlive
 
-// stopProcessFunc is the function used to terminate a PID. It defaults to the
-// platform-specific StopProcess. Tests override this to avoid signalling real
-// processes.
-var stopProcessFunc = StopProcess
+// savedWorkerStopGrace is how long a resumed native worker being stopped has
+// to write a final checkpoint before it is killed.
+const savedWorkerStopGrace = 10 * time.Second
 
-// killDroppedOrphan terminates a resumed orphan whose reservation lapsed at
-// run-start. A normal (non-orphan) drop has no process yet and is a no-op here;
-// only a resumed orphan (OrphanPID > 0) was already unfrozen and would otherwise
-// burn CPU unmonitored after runSlot deletes its work dir. An adopted container
+// killDroppedOrphan stops a resumed orphan whose reservation lapsed at
+// run-start and reports whether nothing of it can still be running. A normal
+// (non-orphan) drop has no process yet and is a no-op here; only a resumed
+// orphan (OrphanPID > 0) was already unfrozen and would otherwise burn CPU
+// unmonitored after runSlot deletes its work dir. An adopted container
 // (OrphanContainerID, TB-74) was likewise already unpaused; it is removed, since
-// nothing else would ever supervise it.
-func (sm *SlotManager) killDroppedOrphan(slot *ExecutionSlot, wu *runtime.WorkUnit, prep *runtime.PrepareResult, rt runtime.Runtime) {
+// nothing else would ever supervise it. A removal the engine does not confirm
+// leaves the card with a pending cleanup (DiscardResumedUnit).
+func (sm *SlotManager) killDroppedOrphan(slot *ExecutionSlot, wu *runtime.WorkUnit, prep *runtime.PrepareResult, rt runtime.Runtime, worker *savedWorker) bool {
 	if prep == nil {
-		return
+		return true
 	}
 	if prep.OrphanContainerID != "" {
 		if cr, ok := rt.(*runtime.ContainerRuntime); ok && cr != nil {
@@ -514,23 +632,50 @@ func (sm *SlotManager) killDroppedOrphan(slot *ExecutionSlot, wu *runtime.WorkUn
 				"work_unit_id", wu.ID, "slot", slot.ID, "container", prep.OrphanContainerID)
 			cr.DiscardResumedUnit(context.Background(), wu.ID)
 		}
-		return
+		return true
 	}
 	if prep.OrphanPID <= 0 {
-		return
+		return true
 	}
 	sm.logger.Info("terminating resumed orphan whose reservation lapsed at run-start",
 		"work_unit_id", wu.ID, "slot", slot.ID, "pid", prep.OrphanPID)
-	if err := stopProcessFunc(prep.OrphanPID); err != nil {
-		sm.logger.Warn("failed to kill resumed orphan on run-start drop",
-			"work_unit_id", wu.ID, "slot", slot.ID, "pid", prep.OrphanPID, "error", err)
+	return sm.stopResumedWorker(slot, wu, prep, worker)
+}
+
+// stopResumedWorker stops a resumed native worker after verifying it is the
+// process the saved record names, and reports whether its exit was seen. A
+// worker that cannot be verified is not signalled.
+func (sm *SlotManager) stopResumedWorker(slot *ExecutionSlot, wu *runtime.WorkUnit, prep *runtime.PrepareResult, worker *savedWorker) bool {
+	if worker == nil {
+		sm.logger.Warn("cannot verify resumed worker; leaving it unsignalled",
+			"work_unit_id", wu.ID, "slot", slot.ID, "pid", prep.OrphanPID)
+		return false
 	}
+	pt := worker.Task
+	pt.PID = prep.OrphanPID
+	ctx, cancel := context.WithTimeout(context.Background(), savedWorkerStopGrace+savedWorkerExitWait+time.Second)
+	defer cancel()
+	var err error
+	if worker.Process != nil {
+		err = worker.Process.stop(ctx, savedWorkerStopGrace)
+	} else {
+		err = stopSavedWorker(ctx, pt, worker.SavedAt, savedWorkerStopGrace)
+	}
+	if err != nil {
+		sm.logger.Warn("resumed worker not confirmed stopped",
+			"work_unit_id", wu.ID, "slot", slot.ID, "pid", pt.PID, "error", err)
+		return false
+	}
+	return true
 }
 
 // waitForOrphan polls a previously-frozen orphan process until it exits or the
 // context is cancelled. Used when resuming processes from a previous "tray quit"
 // session — the process is already running, we just need to wait for it to finish.
-func waitForOrphan(ctx context.Context, wu *runtime.WorkUnit, prep *runtime.PrepareResult) (*runtime.ExecutionResult, error) {
+//
+// alive reports whether the process is still running. It must ask the
+// process itself, not whichever process holds its PID now (savedProcess).
+func waitForOrphan(ctx context.Context, wu *runtime.WorkUnit, prep *runtime.PrepareResult, alive func() bool) (*runtime.ExecutionResult, error) {
 	// Bound the resume by the unit's deadline the same way Execute bounds a fresh run
 	// (native.go): a full deadline window per resume session, so a hung resumed process
 	// can't occupy the slot until the next daemon restart. The head's per-copy clock
@@ -549,20 +694,16 @@ func waitForOrphan(ctx context.Context, wu *runtime.WorkUnit, prep *runtime.Prep
 	for {
 		select {
 		case <-ctx.Done():
-			// Split on the cancellation cause. A deadline means the unit is out of time:
-			// nothing else will reap this process (we are not its parent), so kill it and
-			// fail. A plain cancel is daemon shutdown/stop — leave the process
-			// running-frozen so the preserve/resume path can adopt it again next session.
+			// Split on the cancellation cause: a deadline means the unit is out of
+			// time and fails. Either way the process is still running and is not
+			// this daemon's child; the slot stops it after verifying its identity
+			// (stopResumedWorker) and keeps its GPU until the exit is seen.
 			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-				if err := stopProcessFunc(prep.OrphanPID); err != nil {
-					slog.Warn("failed to kill orphan process after deadline",
-						"work_unit_id", wu.ID, "pid", prep.OrphanPID, "error", err)
-				}
-				return nil, fmt.Errorf("orphan resume: deadline (%ds) exceeded, process killed: %w", wu.DeadlineSeconds, context.DeadlineExceeded)
+				return nil, fmt.Errorf("orphan resume: deadline (%ds) exceeded: %w", wu.DeadlineSeconds, context.DeadlineExceeded)
 			}
 			return nil, ctx.Err()
 		case <-ticker.C:
-			if !isProcessAliveFunc(prep.OrphanPID) {
+			if !alive() {
 				// Process completed. Read output from work directory.
 				wallClock := int64(time.Since(start).Seconds())
 				outputPath := filepath.Join(prep.WorkDir, "output.dat")
@@ -983,6 +1124,11 @@ func (slot *ExecutionSlot) persistedTask() PersistedTask {
 	if slot.checkpoint != nil {
 		pt.CheckpointSequence = slot.checkpoint.Sequence()
 	}
+	// A native slot's card is on record from its reservation on, before
+	// there is a process to name.
+	if nr, ok := slot.rt.(*runtime.NativeRuntime); ok && slot.wu.ExecutionSpec.GPURequired {
+		pt.GPUDeviceID, pt.GPUGrantMB = nr.GPUGrant(slot.wu.ID)
+	}
 	if cr, ok := slot.rt.(*runtime.ContainerRuntime); ok && slot.wu.ExecutionSpec.GPURequired {
 		owner := cr.EngineID()
 		pt.GPUEngine = &owner
@@ -991,8 +1137,8 @@ func (slot *ExecutionSlot) persistedTask() PersistedTask {
 	}
 	if slot.processHandle != nil {
 		pt.PID = slot.processHandle.PID()
-		if nr, ok := slot.rt.(*runtime.NativeRuntime); ok && pt.PID > 0 && slot.wu.ExecutionSpec.GPURequired {
-			pt.GPUDeviceID, pt.GPUGrantMB = nr.GPUGrant(slot.wu.ID)
+		if pt.PID > 0 {
+			pt.PIDStart = slot.workerStart
 		}
 		if h, ok := slot.processHandle.(*containerProcessHandle); ok {
 			pt.ContainerID = h.ContainerID()
@@ -1149,6 +1295,53 @@ func (sm *SlotManager) AbortSlot(workUnitID string) error {
 		slot.mu.Unlock()
 	}
 	return ErrTaskNotFound
+}
+
+type slotProcess struct {
+	unit   string
+	handle ProcessHandle
+}
+
+// nativeGPUProcesses lists the processes of the active native GPU slots.
+func (sm *SlotManager) nativeGPUProcesses() []slotProcess {
+	var out []slotProcess
+	for _, slot := range sm.slots {
+		slot.mu.Lock()
+		if _, native := slot.rt.(*runtime.NativeRuntime); native && slot.active && slot.wu != nil &&
+			slot.wu.ExecutionSpec.GPURequired && slot.processHandle != nil && slot.processHandle.PID() > 0 {
+			out = append(out, slotProcess{unit: slot.wu.ID, handle: slot.processHandle})
+		}
+		slot.mu.Unlock()
+	}
+	return out
+}
+
+// stopSlotProcess kills a slot's native process and reports whether its
+// exit was seen. A resumed worker is reached through its opened handle; a
+// process this daemon started is its child, whose PID is not reused before
+// its slot has waited for it.
+func stopSlotProcess(h ProcessHandle) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), savedWorkerExitWait+time.Second)
+	defer cancel()
+	if p, ok := h.(*savedProcess); ok {
+		return p.stop(ctx, 0) == nil
+	}
+	w, err := openWorkerOSHandle(h.PID())
+	if err != nil {
+		return !isProcessAlive(h.PID())
+	}
+	defer w.close()
+	_ = w.signal(signalKill)
+	poll := time.NewTicker(20 * time.Millisecond)
+	defer poll.Stop()
+	for w.alive() {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-poll.C:
+		}
+	}
+	return true
 }
 
 // Size is the number of execution slots in the pool.

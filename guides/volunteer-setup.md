@@ -378,6 +378,32 @@ work files.
   remove just that task from the file's `tasks` array. Check that the
   file still contains all other tasks in valid JSON before restarting
   the volunteer. The head can reclaim the missing task on the next poll.
+- **A GPU stays reserved until its task has stopped.** Before a GPU task
+  can start, Lettuce records its card in `active-tasks.json`. For a native
+  task it also records the process ID and start time once the process has
+  started. If the file cannot be written within about a second, the task
+  does not start, or its new process is stopped, and the unit goes back to
+  the head. After a restart, every saved GPU process or container keeps its
+  card until Lettuce resumes it or confirms it has exited. This includes a
+  task that cannot be resumed (no free slot, a missing work directory,
+  withdrawn trust, a process Lettuce cannot identify) and a running GPU
+  container that no saved task names, once the engine has listed it.
+  Restarting or aborting a task resumed from an earlier session stops its
+  process first, and the card is reused only after the process has exited.
+
+  Lettuce recognizes a saved process by its process ID and recorded start
+  time. A process with that ID that started at another time is not the
+  task's process: Lettuce never signals it, and it does not keep the card
+  reserved. Tasks saved by an older client have no start time. For those,
+  a process that started more than ten minutes after the file was saved
+  is not the task's process either. Otherwise Lettuce compares the program
+  file and, on Linux, the work directory. If they do not match, for
+  example because the cached program was replaced, Lettuce leaves the
+  process alone. For a GPU task it then keeps the card reserved until that
+  process exits; if you end the process yourself, the card is released at
+  the next cleanup pass, about once a second while Lettuce is not paused,
+  without a restart. A task without a GPU instead runs again from its last
+  checkpoint.
 - **Moving the data dir changes your identity** unless you copy
   `identity.key`/`.pub` across — a new keypair is a new volunteer.
 

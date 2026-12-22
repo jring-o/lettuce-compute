@@ -21,7 +21,7 @@ func TestResumeNativeArtifactLink(t *testing.T) {
 			if !child.frozen(150 * time.Millisecond) {
 				t.Fatal("test child did not stop")
 			}
-			d, ctx, cancel := daemonForOrphan(t, child.pid)
+			d, ctx, cancel := daemonForOrphan(t, child)
 			defer cancel()
 			state, err := LoadActiveState(d.cfg.DataDir)
 			if err != nil {
@@ -73,7 +73,7 @@ func TestResumeNativeArtifactLink(t *testing.T) {
 
 func TestStaleArtifactLinkDoesNotKillReusedPID(t *testing.T) {
 	child := startSpinChild(t)
-	d, ctx, cancel := daemonForOrphan(t, child.pid)
+	d, ctx, cancel := daemonForOrphan(t, child)
 	defer cancel()
 	state, err := LoadActiveState(d.cfg.DataDir)
 	if err != nil {
@@ -95,4 +95,10 @@ func TestStaleArtifactLinkDoesNotKillReusedPID(t *testing.T) {
 	if d.slotManager.ActiveCount() != 0 {
 		t.Fatal("started job despite uncertain process identity")
 	}
+}
+
+// ownsPersistedProcess reports whether the saved record identifies the
+// process now holding its PID as the saved worker.
+func ownsPersistedProcess(pt PersistedTask, savedAt time.Time) bool {
+	return identifySavedWorker(pt, savedAt) == workerVerified
 }
