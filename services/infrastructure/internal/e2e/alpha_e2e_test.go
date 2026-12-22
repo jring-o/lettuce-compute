@@ -732,8 +732,8 @@ func createAndActivateProject(
 	// Update configs.
 	execCfg := leaf.ExecutionConfig{
 		Runtime:         "NATIVE",
-		Binaries:        map[string]string{"linux_amd64": "https://example.com/bin/linux-amd64"},
-		BinaryChecksums: map[string]string{"linux_amd64": "0000000000000000000000000000000000000000000000000000000000000000"},
+		Binaries:        map[string]string{"linux-amd64": "https://example.com/bin/linux-amd64"},
+		BinaryChecksums: map[string]string{"linux-amd64": "0000000000000000000000000000000000000000000000000000000000000000"},
 		MaxMemoryMB:     4096,
 		MaxDiskMB:       10240,
 		MaxCPUSeconds:   3600,
@@ -786,7 +786,6 @@ func registerVolunteer(t *testing.T, env *testEnv, ctx context.Context, pubKey [
 		PublicKey:   pubKey,
 		DisplayName: name,
 		Hardware: &lettucev1.HardwareCapabilities{
-			Os: "linux", CpuArch: "amd64",
 			CpuCores:      8,
 			CpuModel:      "Test CPU",
 			MaxCpuCores:   4,

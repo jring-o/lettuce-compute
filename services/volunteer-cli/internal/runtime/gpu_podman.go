@@ -6,7 +6,6 @@ import (
 	"os"
 	"path/filepath"
 	goruntime "runtime"
-	"strings"
 )
 
 // cdiSpecPaths are standard locations for the NVIDIA CDI specification.
@@ -32,38 +31,6 @@ func nvidiaCDIAvailable() bool {
 		}
 	}
 	return false
-}
-
-// nvidiaCDIAvailableForOS checks host CDI spec files only on Linux. On Windows
-// (WSL2 Docker Engine), GPU passthrough uses the Docker Engine API Driver "nvidia"
-// DeviceRequest (`--gpus`), never host-side /etc/cdi paths.
-func nvidiaCDIAvailableForOS(goos string) bool {
-	if goos != "linux" {
-		return false
-	}
-	return nvidiaCDIAvailable()
-}
-
-// ContainerBackendSupportsGPU reports whether a container backend/engine on goos
-// supports passing a GPU of the given vendor into an OCI container:
-//   - Linux: NVIDIA (CDI or nvidia-container-toolkit) and AMD (/dev/kfd + /dev/dri).
-//   - Windows: Docker Engine / Docker Desktop WSL2 (`backend == BackendDocker && engine != "podman"`)
-//     supports NVIDIA GPU passthrough via `--gpus` (`DeviceRequest{Driver: "nvidia"}`);
-//     Podman on Windows and AMD ROCm `/dev/kfd` on Windows do not.
-//   - macOS (darwin): Linux container VMs do not pass Apple Metal GPUs into OCI
-//     containers; Apple Silicon GPU leaves execute via the NATIVE runtime with
-//     verified executable binaries.
-func ContainerBackendSupportsGPU(goos string, backend ContainerBackend, engine string, vendor string) bool {
-	v := strings.ToLower(strings.TrimSpace(vendor))
-	eng := strings.ToLower(strings.TrimSpace(engine))
-	switch goos {
-	case "linux":
-		return v == "nvidia" || v == "amd"
-	case "windows":
-		return backend == BackendDocker && eng != "podman" && v == "nvidia"
-	default:
-		return false
-	}
 }
 
 // VerifyPodmanGPUSupport checks if NVIDIA Container Toolkit is configured for Podman.

@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"log/slog"
 	"os"
 	"path/filepath"
 	"time"
@@ -17,7 +16,7 @@ import (
 	"github.com/lettuce-compute/infrastructure/internal/types"
 )
 
-// PgxRepository implements Repository using pgx and a filesystem shared by head replicas.
+// PgxRepository implements Repository using pgx and local filesystem storage.
 type PgxRepository struct {
 	pool       *pgxpool.Pool
 	storageDir string
@@ -40,36 +39,31 @@ func (r *PgxRepository) Save(ctx context.Context, cp *Checkpoint, data []byte) e
 			map[string]string{"computed": computed, "provided": cp.ChecksumSHA256})
 	}
 
-	// Publish an immutable file before committing its name. A unique name keeps a
-	// retry, an interrupted save, or cleanup from overwriting another replica's
-	// bytes. Older sequence-only names remain readable through their stored keys.
-	dir := fmt.Sprintf("checkpoints/%s/%s/%s", cp.LeafID, cp.WorkUnitID, cp.VolunteerID)
-	absDir := filepath.Join(r.storageDir, dir)
-	if err := os.MkdirAll(absDir, 0o700); err != nil {
+	// Build storage key and filesystem path. The volunteer id is part of the key
+	// so concurrent redundancy copies — distinct volunteers computing the same
+	// work unit independently — never overwrite each other's checkpoint files.
+	storageKey := fmt.Sprintf("checkpoints/%s/%s/%s/%d.tar",
+		cp.LeafID, cp.WorkUnitID, cp.VolunteerID, cp.CheckpointSequence)
+	cp.StorageKey = storageKey
+	absPath := filepath.Join(r.storageDir, storageKey)
+
+	// Ensure directory exists.
+	if err := os.MkdirAll(filepath.Dir(absPath), 0o755); err != nil {
 		return apierror.Internal("failed to create checkpoint directory", err)
 	}
-	file, err := os.CreateTemp(absDir, fmt.Sprintf("%d-*.tar", cp.CheckpointSequence))
-	if err != nil {
-		return apierror.Internal("failed to create checkpoint file", err)
-	}
-	var keepFile bool
-	defer func() {
-		if !keepFile {
-			removeFile(ctx, file.Name())
-		}
-	}()
-	if _, err = file.Write(data); err == nil {
-		err = file.Sync()
-	}
-	if closeErr := file.Close(); err == nil {
-		err = closeErr
-	}
-	if err != nil {
+
+	// Write checkpoint data to filesystem.
+	if err := os.WriteFile(absPath, data, 0o644); err != nil {
 		return apierror.Internal("failed to write checkpoint file", err)
 	}
-	storageKey := dir + "/" + filepath.Base(file.Name())
-	cp.StorageKey = storageKey
-	cp.SizeBytes = int64(len(data))
+
+	// Clean up the new file if the DB transaction fails.
+	var committed bool
+	defer func() {
+		if !committed {
+			os.Remove(absPath)
+		}
+	}()
 
 	// Begin transaction for atomic DB operations.
 	tx, err := r.pool.Begin(ctx)
@@ -78,45 +72,35 @@ func (r *PgxRepository) Save(ctx context.Context, cp *Checkpoint, data []byte) e
 	}
 	defer tx.Rollback(ctx)
 
-	// Two replicas can pass the RPC's sequence check together. Lock the unit
-	// before comparing and swapping the published row, after the file I/O.
-	var terminal bool
-	if err := tx.QueryRow(ctx, "SELECT state IN ('VALIDATED','FAILED') FROM work_units WHERE id=$1 FOR UPDATE",
-		cp.WorkUnitID).Scan(&terminal); err != nil {
-		return apierror.Internal("failed to lock checkpoint work unit", err)
-	}
-	if terminal {
-		return apierror.Conflict("work unit finished during checkpoint upload", nil)
-	}
-
-	// Only replace this volunteer's checkpoint. Rolling back a stale upload
-	// restores the row as well as protecting the existing file.
+	// Delete this volunteer's existing checkpoint for the work unit (keep only its
+	// latest). Scoped by volunteer_id so saving one redundancy copy's checkpoint
+	// never deletes a corroborating volunteer's checkpoint for the same unit.
+	// First, find old checkpoint files to clean up.
 	rows, err := tx.Query(ctx, `
-		DELETE FROM file_uploads
-		WHERE work_unit_id = $1 AND volunteer_id = $2 AND file_type = 'CHECKPOINT'
-		RETURNING storage_key, checkpoint_sequence`, cp.WorkUnitID, cp.VolunteerID)
+		SELECT storage_key FROM file_uploads
+		WHERE work_unit_id = $1 AND volunteer_id = $2 AND file_type = 'CHECKPOINT'`,
+		cp.WorkUnitID, cp.VolunteerID)
 	if err != nil {
-		return apierror.Internal("failed to replace old checkpoint records", err)
+		return apierror.Internal("failed to query old checkpoints", err)
 	}
-	defer rows.Close()
 	var oldKeys []string
-	var latest int
 	for rows.Next() {
 		var key string
-		var seq int
-		if err := rows.Scan(&key, &seq); err != nil {
-			return apierror.Internal("failed to scan old checkpoint", err)
+		if err := rows.Scan(&key); err != nil {
+			rows.Close()
+			return apierror.Internal("failed to scan old checkpoint key", err)
 		}
-		latest = max(latest, seq)
 		oldKeys = append(oldKeys, key)
 	}
-	if err := rows.Err(); err != nil {
-		return apierror.Internal("failed to replace old checkpoint records", err)
-	}
-	// This is the check that holds when overlapping saves of one copy both
-	// passed the RPC's check. Report the stored sequence to the caller.
-	if len(oldKeys) > 0 && latest >= cp.CheckpointSequence {
-		return &StaleSequenceError{Latest: latest}
+	rows.Close()
+
+	// Delete old checkpoint DB records (this volunteer's only).
+	_, err = tx.Exec(ctx, `
+		DELETE FROM file_uploads
+		WHERE work_unit_id = $1 AND volunteer_id = $2 AND file_type = 'CHECKPOINT'`,
+		cp.WorkUnitID, cp.VolunteerID)
+	if err != nil {
+		return apierror.Internal("failed to delete old checkpoint records", err)
 	}
 
 	// Insert new checkpoint record.
@@ -151,22 +135,14 @@ func (r *PgxRepository) Save(ctx context.Context, cp *Checkpoint, data []byte) e
 		return apierror.Internal("failed to update work unit checkpoint metadata", err)
 	}
 
-	// A lost commit reply can mean the row is already visible to other
-	// replicas. Only remove the new file on a definite rollback.
-	keepFile = true
 	if err := tx.Commit(ctx); err != nil {
-		if errors.Is(err, pgx.ErrTxCommitRollback) {
-			keepFile = false
-		} else {
-			slog.WarnContext(ctx, "checkpoint commit outcome unknown, keeping file for reconciliation",
-				"work_unit_id", cp.WorkUnitID, "storage_key", cp.StorageKey)
-		}
 		return apierror.Internal("failed to commit checkpoint", err)
 	}
+	committed = true
 
 	// Clean up old checkpoint files (best effort, after commit).
 	for _, key := range oldKeys {
-		removeFile(ctx, filepath.Join(r.storageDir, key))
+		os.Remove(filepath.Join(r.storageDir, key))
 	}
 
 	return nil
@@ -195,7 +171,14 @@ func (r *PgxRepository) GetLatest(ctx context.Context, workUnitID types.ID) (*Ch
 		return nil, nil, apierror.Internal("failed to query checkpoint", err)
 	}
 
-	return r.readFile(ctx, &cp)
+	// Read data from filesystem.
+	absPath := filepath.Join(r.storageDir, cp.StorageKey)
+	data, err := os.ReadFile(absPath)
+	if err != nil {
+		return nil, nil, apierror.Internal("failed to read checkpoint file", err)
+	}
+
+	return &cp, data, nil
 }
 
 // LatestSequenceForVolunteer returns the highest checkpoint sequence this
@@ -238,42 +221,21 @@ func (r *PgxRepository) GetLatestForVolunteer(ctx context.Context, workUnitID, v
 		return nil, nil, apierror.Internal("failed to query volunteer checkpoint", err)
 	}
 
-	return r.readFile(ctx, &cp)
-}
-
-// A missing mount or incomplete restore must not hand a volunteer damaged
-// progress. Keep the database record: another replica may still have the
-// file, and a restored volume should immediately make it usable again.
-func (r *PgxRepository) readFile(ctx context.Context, cp *Checkpoint) (*Checkpoint, []byte, error) {
-	data, err := os.ReadFile(filepath.Join(r.storageDir, cp.StorageKey))
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	absPath := filepath.Join(r.storageDir, cp.StorageKey)
+	data, err := os.ReadFile(absPath)
+	if err != nil {
 		return nil, nil, apierror.Internal("failed to read checkpoint file", err)
 	}
-	if err == nil {
-		hash := sha256.Sum256(data)
-		if int64(len(data)) == cp.SizeBytes && hex.EncodeToString(hash[:]) == cp.ChecksumSHA256 {
-			return cp, data, nil
-		}
-		err = errors.New("checkpoint size or checksum mismatch")
-	}
-	slog.WarnContext(ctx, "checkpoint unavailable; check the shared checkpoint mount and restore the matching file from backup",
-		"work_unit_id", cp.WorkUnitID, "storage_key", cp.StorageKey, "error", err)
-	return nil, nil, nil
-}
 
-func removeFile(ctx context.Context, path string) {
-	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-		slog.WarnContext(ctx, "failed to remove checkpoint file", "path", path, "error", err)
-	}
+	return &cp, data, nil
 }
 
 // Delete removes all checkpoints for a work unit from both DB and filesystem.
 func (r *PgxRepository) Delete(ctx context.Context, workUnitID types.ID) error {
-	// Return exactly the files whose rows were removed, even if another
-	// replica saves a checkpoint concurrently.
+	// Find storage keys before deleting records.
 	rows, err := r.pool.Query(ctx, `
-		DELETE FROM file_uploads
-		WHERE work_unit_id = $1 AND file_type = 'CHECKPOINT' RETURNING storage_key`,
+		SELECT storage_key FROM file_uploads
+		WHERE work_unit_id = $1 AND file_type = 'CHECKPOINT'`,
 		workUnitID)
 	if err != nil {
 		return apierror.Internal("failed to query checkpoints for deletion", err)
@@ -289,13 +251,22 @@ func (r *PgxRepository) Delete(ctx context.Context, workUnitID types.ID) error {
 	}
 	rows.Close()
 
-	if err := rows.Err(); err != nil {
+	if len(keys) == 0 {
+		return nil
+	}
+
+	// Delete DB records.
+	_, err = r.pool.Exec(ctx, `
+		DELETE FROM file_uploads
+		WHERE work_unit_id = $1 AND file_type = 'CHECKPOINT'`,
+		workUnitID)
+	if err != nil {
 		return apierror.Internal("failed to delete checkpoint records", err)
 	}
 
 	// Remove files (best effort).
 	for _, key := range keys {
-		removeFile(ctx, filepath.Join(r.storageDir, key))
+		os.Remove(filepath.Join(r.storageDir, key))
 	}
 
 	return nil

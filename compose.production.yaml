@@ -116,8 +116,8 @@ services:
     # pool. Docker's default 10s grace SIGKILLed a healthy drain mid-flush; 45s
     # comfortably covers the 30s + 10s budget.
     stop_grace_period: 45s
-    # Same-host replicas share Postgres, Redis and the checkpoint volume.
-    # Set HEAD_REPLICAS in .env (default 1). Each replica
+    # Horizontal scale-out: the head is stateless behind Caddy, so the replica
+    # count is one number. Set HEAD_REPLICAS in .env (default 1). Each replica
     # auto-generates a distinct LETTUCE_HEAD_INSTANCE_ID at boot (do NOT pin one
     # — a shared id would collide dispatch-claim ownership), claims the units it
     # stages (claim-on-refill), shares the replay/rate-limit store via redis, and
@@ -200,8 +200,6 @@ services:
       # If you override this, set it to the CIDR your reverse proxy connects from.
       LETTUCE_TRUSTED_PROXIES: ${LETTUCE_TRUSTED_PROXIES:-172.16.0.0/12,10.0.0.0/8,192.168.0.0/16}
       # --- Layer 1 dispatch tuning (v0.2.0) ---
-      # Optional deterministic ordering within a priority band. Use the same seed on all replicas.
-      LETTUCE_HEAD_DISPATCH_SHUFFLE_SEED: ${LETTUCE_HEAD_DISPATCH_SHUFFLE_SEED:-}
       # All OPTIONAL: leave the matching variable unset in .env and the head uses
       # its built-in default (the loader ignores empty values). Forwarded here so
       # they are settable from .env without editing this file. Full table +
@@ -245,7 +243,6 @@ services:
       # keep the built-in defaults). Bounds NEW volunteer-account registrations per network
       # (IPv4 address / IPv6 /64) per UTC day; existing volunteers re-registering are never
       # affected. Full description + defaults: guides/head-setup.md (Registration creation cap).
-      LETTUCE_HEAD_REQUIRE_RESULT_COMPARISON: ${LETTUCE_HEAD_REQUIRE_RESULT_COMPARISON:-}
       LETTUCE_HEAD_REGISTRATION_CAP_ENABLED: ${LETTUCE_HEAD_REGISTRATION_CAP_ENABLED:-}
       LETTUCE_HEAD_REGISTRATION_CAP_PER_IP_PER_DAY: ${LETTUCE_HEAD_REGISTRATION_CAP_PER_IP_PER_DAY:-}
       # --- Registration proof-of-work --- OFF by default; all OPTIONAL (leave unset to keep
@@ -268,9 +265,6 @@ services:
       LETTUCE_HEAD_HOST_CAP_ACTIVE_DAYS: ${LETTUCE_HEAD_HOST_CAP_ACTIVE_DAYS:-}
     volumes:
       - ./keys:/keys:ro
-      # PostgreSQL stores the file names only. Before upgrading an existing
-      # head, copy active checkpoints as described in guides/head-setup.md.
-      - checkpoint_data:/app/data/checkpoints
     healthcheck:
       test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:8080/api/v1/health"]
       interval: 10s
@@ -377,7 +371,6 @@ services:
 
 volumes:
   postgres_data:
-  checkpoint_data:
   dashboard_data:
   registry_data:
   caddy_data:

@@ -233,15 +233,12 @@ func printActiveTasks(dataDir string) {
 	printFailingLeafs(sr.FailingLeafs)
 }
 
-// The daemon retains totals even after success or the end of a cooldown.
-// Report only a current failure streak or a pause imposed by the breaker.
-func printFailingLeafs(history []statusFailingLeaf) {
-	var failing []statusFailingLeaf
-	for _, leaf := range history {
-		if leaf.ConsecutiveFailures > 0 || leaf.Paused {
-			failing = append(failing, leaf)
-		}
-	}
+// printFailingLeafs reports leafs whose work reached this machine and failed
+// here. Silence about this was the whole of TB-10: a volunteer whose native
+// units were fetched, failed and abandoned dozens of times an hour saw no
+// completions and reasonably concluded no native work was ever sent. Nothing is
+// printed when nothing has failed, so a healthy volunteer's `status` is unchanged.
+func printFailingLeafs(failing []statusFailingLeaf) {
 	if len(failing) == 0 {
 		return
 	}

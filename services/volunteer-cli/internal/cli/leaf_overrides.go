@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -47,7 +46,7 @@ change is applied at once; otherwise it is saved for the next start.`,
 			return runLeafOverride(cmd, args, "cores")
 		},
 	}
-	cmd.Flags().String("server", "", "server name (default: all servers listing this slug, or all configured servers offline)")
+	cmd.Flags().String("server", "", "server name (applies to all if omitted)")
 	return cmd
 }
 
@@ -70,7 +69,7 @@ for the next start.`,
 			return runLeafOverride(cmd, args, "max_running")
 		},
 	}
-	cmd.Flags().String("server", "", "server name (default: all servers listing this slug, or all configured servers offline)")
+	cmd.Flags().String("server", "", "server name (applies to all if omitted)")
 	return cmd
 }
 
@@ -102,43 +101,16 @@ func runLeafOverride(cmd *cobra.Command, args []string, key string) error {
 	}
 	serverFilter, _ := cmd.Flags().GetString("server")
 
-	live, err := fetchHeadsFromAPI()
-	if err != nil && !isDaemonAbsent(err) {
-		return fmt.Errorf("cannot check the leaf list: %w", err)
-	}
-	var known []string
 	var changed []config.ServerConfig
-	// The management API applies a write to the first matching local name,
-	// even when the catalog distinguished two heads by address.
-	nameCount := make(map[string]int)
-	for _, srv := range cfg.Servers {
-		nameCount[srv.DisplayName()]++
-	}
-	matchedServer := false
 	for i := range cfg.Servers {
-		srv := &cfg.Servers[i]
-		name := srv.DisplayName()
+		name := cfg.Servers[i].DisplayName()
 		if serverFilter != "" && name != serverFilter {
 			continue
 		}
-		matchedServer = true
-		lp := &srv.LeafPreferences
+		lp := &cfg.Servers[i].LeafPreferences
 		m := &lp.Cores
 		if key == "max_running" {
 			m = &lp.MaxRunning
-		}
-		if live != nil {
-			slugs := live.slugsFor(*srv)
-			known = append(known, slugs...)
-			// A removed leaf or an earlier typo can leave a stale preference.
-			// Allow an explicit reset on that server, never a new setting.
-			reset := serverFilter != "" && value == 0 && (*m)[slug] > 0
-			if !reset && !slices.Contains(slugs, slug) {
-				continue
-			}
-		}
-		if nameCount[name] > 1 && (live != nil || serverFilter != "") {
-			return fmt.Errorf("multiple servers are named %q; give them distinct names before changing leaf settings", name)
 		}
 		if value > 0 {
 			if *m == nil {
@@ -151,59 +123,30 @@ func runLeafOverride(cmd *cobra.Command, args []string, key string) error {
 				*m = nil
 			}
 		}
-		changed = append(changed, *srv)
-	}
-	if !matchedServer {
-		return fmt.Errorf("no matching server found")
+		changed = append(changed, cfg.Servers[i])
 	}
 	if len(changed) == 0 {
-		if len(known) == 0 {
-			return fmt.Errorf("cannot find leaf %q: the daemon lists no leafs for the selected servers", slug)
-		}
-		slices.Sort(known)
-		return fmt.Errorf("unknown leaf %q on the selected servers. Known slugs: %s", slug, strings.Join(slices.Compact(known), ", "))
+		return fmt.Errorf("no matching server found")
 	}
 
-	if live != nil {
-		if err := applyLeafOverridesLive(changed, key); err != nil {
-			return fmt.Errorf("could not apply the change through the running daemon: %w", err)
+	if err := applyLeafOverridesLive(changed, key); err == nil {
+		for _, srv := range changed {
+			fmt.Println(describeLeafOverride(srv.DisplayName(), slug, key, value))
 		}
-	} else if err := cfg.Save(cfgPath); err != nil {
+		printLiveLeafCPU(changed, slug)
+		return nil
+	} else if !isDaemonAbsent(err) {
+		return fmt.Errorf("the running daemon refused the change: %w", err)
+	}
+
+	if err := cfg.Save(cfgPath); err != nil {
 		return fmt.Errorf("saving config: %w", err)
 	}
 	for _, srv := range changed {
 		fmt.Println(describeLeafOverride(srv.DisplayName(), slug, key, value))
 	}
-	if live != nil {
-		printLiveLeafCPU(changed, slug, key)
-	} else {
-		fmt.Printf("Offline: could not check the leaf slug %q. Saved to config.yaml; it takes effect when the daemon starts.\n", slug)
-	}
+	fmt.Println("Saved to config.yaml; it takes effect when the daemon starts.")
 	return nil
-}
-
-// The head supplies its display name. Prefer the configured gRPC address
-// when matching a live catalog to a local server.
-func (h leafsAPIHead) matchesServer(srv config.ServerConfig) bool {
-	if h.GRPCAddress != "" {
-		return strings.EqualFold(h.GRPCAddress, srv.GRPCAddress)
-	}
-	return h.Name == srv.DisplayName()
-}
-
-func (live *leafsAPIResponse) slugsFor(srv config.ServerConfig) []string {
-	var slugs []string
-	for _, head := range live.Heads {
-		if !head.matchesServer(srv) {
-			continue
-		}
-		for _, leaf := range head.Leafs {
-			if leaf.Slug != "" {
-				slugs = append(slugs, leaf.Slug)
-			}
-		}
-	}
-	return slugs
 }
 
 // describeLeafOverride is the one-line confirmation of a change.
@@ -252,30 +195,22 @@ func applyLeafOverridesLive(servers []config.ServerConfig, key string) error {
 // printLiveLeafCPU says what the change comes to, as the running daemon now
 // sees it: the cores each of the leaf's tasks is given and how many run at
 // once. Silent when the daemon's leaf list cannot be read.
-func printLiveLeafCPU(servers []config.ServerConfig, slug, key string) {
+func printLiveLeafCPU(servers []config.ServerConfig, slug string) {
 	resp, err := fetchHeadsFromAPI()
 	if err != nil {
 		return
 	}
 	for _, h := range resp.Heads {
 		for _, srv := range servers {
-			if !h.matchesServer(srv) {
+			if !strings.EqualFold(h.GRPCAddress, srv.GRPCAddress) && h.Name != srv.DisplayName() {
 				continue
 			}
 			for _, l := range h.Leafs {
 				if l.Slug != slug || l.CPU == nil {
 					continue
 				}
-				fmt.Printf("  Now on %s: each %s task is given %s. At most %d run at once. ",
+				fmt.Printf("  Now on %s: each %s task is given %s; at most %d run at once. Running tasks keep the cores they started with (`lettuce-volunteer tasks restart <id>` restarts one).\n",
 					h.Name, slug, coreRangeLabel(l.CPU.TaskCoresMin, l.CPU.TaskCoresMax), l.CPU.RunsAtOnce)
-				if key == "cores" {
-					fmt.Println("Running tasks keep the cores they started with (`lettuce-volunteer tasks restart <id>` restarts one).")
-				} else {
-					fmt.Println("A lower cap takes effect as running tasks finish.")
-				}
-				if note := leafCapNote(l.CPU); note != "" {
-					fmt.Printf("  %s\n", note)
-				}
 			}
 		}
 	}

@@ -280,14 +280,10 @@ work files.
   volume **and** the container image-store volume (where the multi-GB image
   layers land — see ["Where container images actually
   live"](#where-container-images-actually-live-vmlxc-users-read-this) below).
-  With the image already downloaded, the client still reserves space for
-  the task workspace and any missing shared files. It counts verified files
-  and partial transfers once toward disk usage. Before using a complete
-  file, the client checks the digest.
-
-  The daemon stays idle when no enabled leaf has enough disk space.
-  It logs one warning with the numbers and an example leaf. With enough
-  space for only some leaves, the daemon runs those that fit.
+  A leaf whose image is already downloaded needs only workspace headroom. When
+  every enabled leaf is blocked this way the daemon stays idle and logs a
+  one-time WARN naming the numbers and an example leaf; with a mix, the
+  affordable leafs keep working while the too-big one is skipped.
   `lettuce-volunteer doctor` reports free space, Lettuce's own measured usage,
   and — per leaf — whether fetching is currently gated, including the
   usage-plus-need arithmetic against your allowance. While the daemon runs,
@@ -304,8 +300,8 @@ work files.
   disk budget your client advertises to each head — a head only sends you a
   leaf whose declared disk requirement fits inside it, so a leaf needing 15 GB
   is never dispatched to a volunteer allowing 10 GB, no matter how much space
-  is actually free. The same allowance covers work folders, cached shared
-  files, partial downloads, and container images. Raising it to
+  is actually free. And the daemon keeps Lettuce's own footprint (work folders
+  plus downloaded container images) within the same number. Raising it to
   qualify for a bigger leaf is safe: it does **not** raise what must be free
   (that is always the leaf's own requirement, above). `lettuce-volunteer
   doctor` prints the allowance next to your memory and CPU limits and names any
@@ -333,77 +329,6 @@ work files.
   `lettuce-volunteer config set resource_limits.max_gpu_vram_pct <n>` and restart
   (or change it in the desktop app, which needs no restart). A leaf may also
   require a particular make of card, which the same commands report.
-- **Per-card settings.** A top-level `gpu_overrides` entry can select a
-  physical GPU by `device_id`. For NVIDIA, use `nvidia:` followed by the UUID
-  from `nvidia-smi -L`, including its `GPU-` prefix. For AMD on Linux, use
-  the PCI address, for example `amd:0000:03:00.0`. Set `disabled: true` to
-  withhold a card, or `max_vram_pct` to set its share for new tasks.
-  Older entries without `device_id` still use `index`, starting at zero.
-  On Linux the NVIDIA list now always comes before the AMD list. Older
-  versions could reverse the order on startup. On mixed systems, check
-  these entries before running work and replace each `index` with the
-  intended card's `device_id`. Save one entry per card. If a disabled card
-  has an NVIDIA UUID and the probe cannot read UUIDs, Lettuce skips
-  unidentified NVIDIA cards until it can tell them apart.
-- **Saved GPU tasks after an upgrade.** Older clients sometimes saved a
-  task without its original memory or compute capability requirements.
-  Lettuce returns those tasks to the head for reassignment. Before
-  returning a task, Lettuce checks whether a process or container could
-  still be using the GPU. It keeps that GPU reserved until it can confirm
-  the process or container has stopped. If the saved task does not
-  identify the card, all new GPU tasks wait for that check.
-  A restart can also leave a container without a slot if you lowered
-  the slot limit, withdrew trust, or lost the task's work directory.
-  Lettuce keeps the affected card reserved until the original Docker
-  or Podman engine confirms the container stopped. If that engine is
-  offline, start it so Lettuce can retry cleanup automatically. When
-  shutdown already confirmed removal, the task can restart on another
-  compatible engine.
-
-  Some older records omit the name of the original engine. Lettuce then
-  looks for a container with labels matching the task and your data
-  directory. An empty list on a different engine cannot establish that
-  the worker stopped.
-
-  Stop the volunteer before attempting manual recovery of a task whose
-  container has already disappeared. Make a backup copy of
-  `active-tasks.json` in the data directory. Look for the affected
-  container task with a `retire_gpu` entry. Search every engine this
-  volunteer used for containers bearing the task's `work_unit_id`,
-  including paused containers. For example, replace `ID` in
-  `docker ps -a --filter label=lettuce.work-unit-id=ID` or
-  `podman ps -a --filter label=lettuce.work-unit-id=ID`.
-  Leave the record in place if any engine is unavailable or still lists
-  the container. Only after confirming the worker is gone everywhere,
-  remove just that task from the file's `tasks` array. Check that the
-  file still contains all other tasks in valid JSON before restarting
-  the volunteer. The head can reclaim the missing task on the next poll.
-- **A GPU stays reserved until its task has stopped.** Before a GPU task
-  can start, Lettuce records its card in `active-tasks.json`. For a native
-  task it also records the process ID and start time once the process has
-  started. If the file cannot be written within about a second, the task
-  does not start, or its new process is stopped, and the unit goes back to
-  the head. After a restart, every saved GPU process or container keeps its
-  card until Lettuce resumes it or confirms it has exited. This includes a
-  task that cannot be resumed (no free slot, a missing work directory,
-  withdrawn trust, a process Lettuce cannot identify) and a running GPU
-  container that no saved task names, once the engine has listed it.
-  Restarting or aborting a task resumed from an earlier session stops its
-  process first, and the card is reused only after the process has exited.
-
-  Lettuce recognizes a saved process by its process ID and recorded start
-  time. A process with that ID that started at another time is not the
-  task's process: Lettuce never signals it, and it does not keep the card
-  reserved. Tasks saved by an older client have no start time. For those,
-  a process that started more than ten minutes after the file was saved
-  is not the task's process either. Otherwise Lettuce compares the program
-  file and, on Linux, the work directory. If they do not match, for
-  example because the cached program was replaced, Lettuce leaves the
-  process alone. For a GPU task it then keeps the card reserved until that
-  process exits; if you end the process yourself, the card is released at
-  the next cleanup pass, about once a second while Lettuce is not paused,
-  without a restart. A task without a GPU instead runs again from its last
-  checkpoint.
 - **Moving the data dir changes your identity** unless you copy
   `identity.key`/`.pub` across — a new keypair is a new volunteer.
 
@@ -796,20 +721,12 @@ You can set two things for any leaf, on top of the machine-wide limit:
 ./lettuce-volunteer leafs max-running grep none   # no cap of its own
 ```
 
-With the daemon running, these commands check the slug against its catalog and
-apply the change to every head that lists that leaf. Use `--server <name>` to
-choose one head. Give each head a distinct local name so the daemon can
-identify it when saving a change. You can also clear an old entry for a leaf
-it no longer lists. Offline, the client cannot check the slug. It saves the
-setting for the next start on every configured head unless you specify one.
-`lettuce-volunteer leafs list` shows the saved weights, cores, and caps offline.
-
-In the desktop app, **Cores per task** and **Run at most** sit under the leaf
-on the Projects page. The running daemon tells the app how many tasks fit
-within your machine's limits, including the container VM's CPU and memory
-budgets. If a saved cap exceeds that number, the app, `leafs list`, and
-`doctor` explain what limits it. In the live list, `*` marks a **CORES** or
-**AT ONCE** figure that matches your setting.
+In the desktop app the same two controls, **Cores per task** and **Run at most**,
+sit under the leaf on the Projects page. Add `--server <name>` to scope a command
+to one head. With the daemon running, a change is applied at once, without a
+restart; otherwise it is saved for the next start. `lettuce-volunteer leafs list`
+shows each leaf's **CORES** and **AT ONCE** (marked `*` where they are your
+setting), and `doctor` lists your settings and what they come to.
 
 Two things make this safe to use:
 
@@ -823,9 +740,8 @@ Two things make this safe to use:
   not plan for is how a client ends up requesting far more work than it can
   finish before the deadlines.
 
-Running tasks keep the cores they started with. Restart a task to apply a
-new core count immediately. A lower task cap takes effect as running tasks
-finish, without restarting any of them.
+Like the machine-wide limit, a change applies to tasks started afterwards; restart
+a running task to apply it now.
 
 ### CPU time — run part of the time
 
@@ -913,11 +829,9 @@ To size your machine:
    deadline is not fetched, and the notice says what would bring it back — usually more
    cores for its tasks. Settings that stretch a run (a lower CPU time limit, a narrower
    schedule) count against the deadline too.
-4. **Changes apply to tasks started afterwards.** After you change a core setting,
-   the app offers to restart tasks that were already running with a core count
-   outside their new range. Check each task's progress, elapsed time, and deadline
-   before choosing which to [restart](#restarting-a-task). A lower running task
-   limit takes effect as tasks finish. You can leave those tasks running.
+4. **Changes apply to tasks started afterwards.** When you save a CPU setting while tasks
+   are running, the app says so and offers to restart them with the new settings (see
+   [Restarting a task](#restarting-a-task)).
 
 ### Network bandwidth
 
@@ -1235,21 +1149,9 @@ own weight.
 
 ## Updating
 
-Older clients can still receive jobs without shared files. If the head
-reports that your build is outdated for work requiring shared files,
-update the client on each machine. Desktop users can update the app
-to get the bundled client. For the standalone CLI, run the command
-below and restart the daemon.
-
 ```bash
 ./lettuce-volunteer update     # downloads + verifies the latest release, then restart the daemon
 ```
-
-If the desktop app and CLI share a data directory, update both before
-switching between them. An older build can lose the file list when it
-opens a saved task. The head checks that list against the assigned
-program on every start and resume. It refuses the start if the files
-differ. Finish buffered and running tasks before downgrading.
 
 If you hit a problem this guide doesn't cover, run `lettuce-volunteer doctor`,
 then attach `~/.lettuce/logs/volunteer.log` when you report it.

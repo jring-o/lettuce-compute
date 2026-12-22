@@ -315,24 +315,7 @@ describe("ManagementClient", () => {
       expect(result.machine.runtimes).toEqual(["container", "wasm"]);
       expect(result.machine.gpu_vendors).toEqual([]);
       expect(result.machine.gpu_compute_capabilities).toEqual([]);
-      expect(result.machine.gpu_cards).toBeUndefined();
       expect(result.machine.max_disk_mb).toBe(10240);
-    });
-
-    it("preserves individual GPU offers and normalises omitted card fields", async () => {
-      const card = {
-        vendor: "nvidia", vram_mb: 8192, max_vram_pct: 50,
-        compute_capability: "8.6", supported_runtimes: ["NATIVE", "CONTAINER"],
-      };
-      respond({ machine: { ...machine, gpu_cards: [card, { vendor: "amd", supported_runtimes: null }] } });
-      expect((await client.headsAndMachine()).machine.gpu_cards).toEqual([
-        card,
-        { vendor: "amd", vram_mb: 0, max_vram_pct: 0, compute_capability: "", supported_runtimes: [] },
-      ]);
-      respond({ machine: { ...machine, gpu_cards: [] } });
-      expect((await client.headsAndMachine()).machine.gpu_cards).toEqual([]);
-      respond({ machine: { ...machine, gpu_cards: null } });
-      expect((await client.headsAndMachine()).machine.gpu_cards).toBeUndefined();
     });
 
     it("defaults the container-VM memory fields a daemon older than TB-63 does not send", async () => {

@@ -477,7 +477,6 @@ func (d *Daemon) wireRuntimeLimits(pg ProcessGroup, limiter resource.Limiter) {
 		return
 	}
 	for _, rt := range d.runtimeRegistry.runtimes {
-		d.wireArtifactBudget(rt)
 		d.wireRuntimeMemory(rt)
 		nr, ok := rt.(*runtime.NativeRuntime)
 		if !ok {

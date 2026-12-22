@@ -2,16 +2,8 @@
 // Runs in a dedicated Worker thread via `new Worker()`.
 
 import { BrowserWASI, WASIExitError } from "./wasi-shim";
-import { sha256Hex, verifiedArtifact } from "./artifact";
-import { bytesToBase64 } from "./identity";
+import { bytesToHex } from "./identity";
 import { dispatchGPUCompute } from "./webgpu-dispatch";
-import {
-  MAX_SIGNED_REQUEST_BYTES,
-  RequestTooLargeError,
-  base64Length,
-  resultRequestBytes,
-  utf8ByteLength,
-} from "./request-limit";
 import type {
   MainToWorkerMessage,
   WorkerToMainMessage,
@@ -25,29 +17,26 @@ function post(msg: WorkerToMainMessage): void {
   ctx.postMessage(msg);
 }
 
-let aborted = false;
-
-// The head stores JSON, so a shader's binary answer travels in this object.
-function gpuResultJSON(outputBase64: string): string {
-  return JSON.stringify({ gpu_output_base64: outputBase64 });
+async function sha256Hex(data: Uint8Array): Promise<string> {
+  const buf = new Uint8Array(data).buffer as ArrayBuffer;
+  const hash = await crypto.subtle.digest("SHA-256", buf);
+  return bytesToHex(new Uint8Array(hash));
 }
 
-// Compilation can be reused only after verifying this unit's download.
+let aborted = false;
+
+// Cache compiled WASM modules by URL to avoid redundant downloads and compilations
+// when processing multiple work units from the same leaf.
 // Bounded to MAX_MODULE_CACHE_SIZE entries to prevent unbounded memory growth.
 const MAX_MODULE_CACHE_SIZE = 8;
 const moduleCache = new Map<string, WebAssembly.Module>();
 
-async function getOrCompileModule(url: string, checksum?: string): Promise<WebAssembly.Module> {
-  if (!checksum || !/^[0-9a-f]{64}$/.test(checksum)) {
-    throw new Error("Missing or invalid WASM checksum");
-  }
-  const response = await fetch(url, { cache: "no-cache" });
-  if (!response.ok) throw new Error(`WASM download failed: ${response.status}`);
-  const bytes = await verifiedArtifact(response, checksum, "WASM");
-  const cached = moduleCache.get(checksum);
+async function getOrCompileModule(url: string): Promise<WebAssembly.Module> {
+  const cached = moduleCache.get(url);
   if (cached) return cached;
 
-  const wasmModule = await WebAssembly.compile(bytes);
+  const response = fetch(url);
+  const wasmModule = await WebAssembly.compileStreaming(response);
 
   // Evict oldest entry if cache is full (Map iteration order = insertion order).
   if (moduleCache.size >= MAX_MODULE_CACHE_SIZE) {
@@ -57,7 +46,7 @@ async function getOrCompileModule(url: string, checksum?: string): Promise<WebAs
     }
   }
 
-  moduleCache.set(checksum, wasmModule);
+  moduleCache.set(url, wasmModule);
   return wasmModule;
 }
 
@@ -114,7 +103,7 @@ async function executeWorkUnit(
 
   let wasmModule: WebAssembly.Module;
   try {
-    wasmModule = await getOrCompileModule(wasmUrl, workUnit.execution_spec.binary_checksums?.wasm);
+    wasmModule = await getOrCompileModule(wasmUrl);
   } catch (err) {
     post({
       type: "error",
@@ -149,17 +138,6 @@ async function executeWorkUnit(
     wasi.setMemory(wasmMemory);
   }
 
-  const measure = (): ExecutionMetrics => {
-    const wallClockSeconds = Math.round((performance.now() - startTime) / 1000);
-    return {
-      wall_clock_seconds: wallClockSeconds,
-      cpu_seconds_user: wallClockSeconds, // Approximate — no per-thread CPU tracking in browsers.
-      peak_memory_mb: wasmMemory
-        ? Math.ceil(wasmMemory.buffer.byteLength / (1024 * 1024))
-        : 0,
-    };
-  };
-
   if (aborted) {
     post({ type: "error", message: "aborted", fatal: false });
     return;
@@ -188,63 +166,52 @@ async function executeWorkUnit(
     return;
   }
 
-  // An external shader is the final computation. Its input comes from
-  // WASM, whose entry point has already returned. Only CPU jobs use the
-  // module's output.dat or stdout as the result.
-  const shader = workUnit.execution_spec.binaries?.wgsl;
-  let output: Uint8Array;
-  if (workUnit.execution_spec.gpu_required && shader !== undefined) {
-    try {
-      if (!gpuEnabled) throw new Error("GPU computation is disabled");
-      if (!shader.trim()) throw new Error("Missing WGSL shader URL");
-      if (wasi.getExitCode() !== 0) throw new Error("WASM input preparation failed");
-      const input = wasi.getFileContents("/work/gpu_input.bin");
-      if (!input?.byteLength) throw new Error("Missing or empty /work/gpu_input.bin");
-
-      // The answer has the input's length, so the size of the request that
-      // will carry it is known before the shader runs. Only the metrics can
-      // still grow, which makes this a lower bound: refuse here only when
-      // even that cannot fit, and leave the exact check to the client.
-      const minimumRequest = resultRequestBytes(
-        workUnit.work_unit_id,
-        utf8ByteLength(gpuResultJSON("")) + base64Length(input.byteLength),
-        wasi.getExitCode(),
-        measure()
-      );
-      if (minimumRequest > MAX_SIGNED_REQUEST_BYTES) {
-        throw new RequestTooLargeError(minimumRequest, true);
+  // Handle WebGPU dispatch if needed.
+  if (
+    gpuEnabled &&
+    workUnit.execution_spec.gpu_required &&
+    workUnit.execution_spec.binaries?.wgsl
+  ) {
+    const gpuInput = wasi.getFileContents("/work/gpu_input.bin");
+    if (gpuInput && gpuInput.length > 0) {
+      try {
+        const gpuOutput = await dispatchGPUCompute({
+          wgslShaderUrl: workUnit.execution_spec.binaries.wgsl,
+          inputData: gpuInput,
+          outputSize: gpuInput.length,
+        });
+        // Write GPU output back to in-memory FS for WASM to read.
+        // Store directly at /work/gpu_output.bin — the WASM module already ran;
+        // gpu_output.bin simply becomes part of the output.
+        preopens["/work"]["gpu_output.bin"] = gpuOutput;
+      } catch (err) {
+        post({
+          type: "error",
+          message: `WebGPU dispatch failed: ${err}`,
+          fatal: true,
+        });
+        return;
       }
-
-      const bytes = await dispatchGPUCompute({
-        wgslShaderUrl: shader,
-        wgslChecksum: workUnit.execution_spec.binary_checksums?.wgsl,
-        inputData: input,
-        outputSize: input.byteLength,
-      });
-      if (bytes.byteLength !== input.byteLength) throw new Error("Incomplete GPU readback");
-      // The head stores JSON. Hash and send the exact UTF-8 bytes of the
-      // envelope, preserving arbitrary binary data in its base64 field.
-      output = new TextEncoder().encode(gpuResultJSON(bytesToBase64(bytes)));
-    } catch (err) {
-      const message =
-        err instanceof RequestTooLargeError
-          ? `Refused before the GPU run: ${err.message}`
-          : `WebGPU dispatch failed: ${err}`;
-      post({ type: "error", message, fatal: true });
-      return;
     }
-  } else {
-    const file = wasi.getFileContents("/work/output.dat");
-    output = file?.byteLength ? file : wasi.getStdout();
   }
 
-  const metrics = measure();
-  const checksum = await sha256Hex(new Uint8Array(output).buffer);
-
-  if (aborted) {
-    post({ type: "error", message: "aborted", fatal: false });
-    return;
+  // Collect output: prefer /work/output.dat, fall back to stdout.
+  let output = wasi.getFileContents("/work/output.dat");
+  if (!output || output.length === 0) {
+    output = wasi.getStdout();
   }
+
+  const endTime = performance.now();
+  const wallClockSeconds = Math.round((endTime - startTime) / 1000);
+  const checksum = await sha256Hex(output);
+
+  const metrics: ExecutionMetrics = {
+    wall_clock_seconds: wallClockSeconds,
+    cpu_seconds_user: wallClockSeconds, // Approximate — no per-thread CPU tracking in browsers.
+    peak_memory_mb: wasmMemory
+      ? Math.ceil(wasmMemory.buffer.byteLength / (1024 * 1024))
+      : 0,
+  };
 
   post({
     type: "result",

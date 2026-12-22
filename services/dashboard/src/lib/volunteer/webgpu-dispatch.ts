@@ -1,7 +1,5 @@
 // WebGPU compute dispatch for browser volunteer GPU workloads.
 
-import { verifiedArtifact } from "./artifact";
-
 // Cached GPU device — reused across dispatches to avoid expensive adapter/device
 // negotiation on every work unit (can take 50-200ms per request).
 let cachedDevice: GPUDevice | null = null;
@@ -66,7 +64,6 @@ export async function isWebGPUAvailable(): Promise<boolean> {
 
 export async function dispatchGPUCompute(options: {
   wgslShaderUrl: string;
-  wgslChecksum?: string;
   inputData: Uint8Array;
   outputSize: number;
 }): Promise<Uint8Array> {
@@ -82,12 +79,7 @@ export async function dispatchGPUCompute(options: {
         `Failed to fetch WGSL shader: ${shaderResp.status} ${shaderResp.statusText}`
       );
     }
-    const wgslCode = options.wgslChecksum === undefined
-      ? await shaderResp.text()
-      : new TextDecoder().decode(await verifiedArtifact(shaderResp, options.wgslChecksum, "WGSL"));
-    // WebGPU can report invalid WGSL, bindings, or dispatch commands without
-    // throwing. Reject the submission before mapping any stale or zero bytes.
-    device.pushErrorScope("validation");
+    const wgslCode = await shaderResp.text();
     const shaderModule = device.createShaderModule({ code: wgslCode });
 
     // Create pipeline.
@@ -96,26 +88,20 @@ export async function dispatchGPUCompute(options: {
       compute: { module: shaderModule, entryPoint: "main" },
     });
 
-    // Buffer writes and copies require multiples of four. Padding is
-    // internal to WebGPU and must never enter the volunteer's result.
-    const inputSize = Math.ceil(inputData.byteLength / 4) * 4;
-    const copySize = Math.ceil(outputSize / 4) * 4;
-    const upload = inputSize === inputData.byteLength ? inputData : new Uint8Array(inputSize);
-    if (upload !== inputData) upload.set(inputData);
-
+    // Create buffers.
     const inputBuffer = device.createBuffer({
-      size: inputSize,
+      size: Math.max(inputData.byteLength, 4),
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
     });
-    device.queue.writeBuffer(inputBuffer, 0, upload as unknown as BufferSource);
+    device.queue.writeBuffer(inputBuffer, 0, inputData as unknown as BufferSource);
 
     const outputBuffer = device.createBuffer({
-      size: copySize,
+      size: Math.max(outputSize, 4),
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
     });
 
     const stagingBuffer = device.createBuffer({
-      size: copySize,
+      size: Math.max(outputSize, 4),
       usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
     });
 
@@ -141,15 +127,13 @@ export async function dispatchGPUCompute(options: {
     pass.end();
 
     // Copy output to staging for readback.
-    encoder.copyBufferToBuffer(outputBuffer, 0, stagingBuffer, 0, copySize);
+    encoder.copyBufferToBuffer(outputBuffer, 0, stagingBuffer, 0, outputSize);
     device.queue.submit([encoder.finish()]);
-    const error = await device.popErrorScope();
-    if (error) throw new Error(`Invalid WebGPU computation: ${error.message}`);
 
     // Read back results.
     await stagingBuffer.mapAsync(GPUMapMode.READ);
     const resultData = new Uint8Array(
-      stagingBuffer.getMappedRange().slice(0, outputSize)
+      stagingBuffer.getMappedRange().slice(0)
     );
     stagingBuffer.unmap();
 

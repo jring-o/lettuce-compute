@@ -185,7 +185,7 @@ func TestReapStaleImages_StartupAcrossWantedRepos(t *testing.T) {
 	mock := &MockDockerClient{
 		ImageIDFn: idResolver(map[string]string{
 			beyblade + ":v3-checkpoint": "sha256:bb-current",
-			grep + ":1.2":               "sha256:grep-current",
+			grep + ":1.2":              "sha256:grep-current",
 		}),
 		ImageListFn: func(_ context.Context) ([]ImageSummary, error) {
 			return []ImageSummary{
@@ -270,38 +270,5 @@ func TestImageInRepo_NoSiblingPrefixMatch(t *testing.T) {
 	member := ImageSummary{RepoDigests: []string{"lbry.science/beyblade@sha256:x"}}
 	if !imageInRepo(member, repo) {
 		t.Error("a repo-digest-named image must be recognized as part of the repo")
-	}
-}
-
-func TestWantedImageBytes_CommonBaseWithoutLayerIDs(t *testing.T) {
-	const repo = "ghcr.io/example/model-ensemble"
-	const baseLayer int64 = 4 << 30 // 4 GiB shared CUDA/llama.cpp base
-	const uniqueA int64 = 5 << 30   // 5 GiB model A
-	const uniqueB int64 = 6 << 30   // 6 GiB model B
-	const uniqueC int64 = 4 << 30   // 4 GiB model C
-
-	mock := &MockDockerClient{
-		ImageListFn: func(_ context.Context) ([]ImageSummary, error) {
-			return []ImageSummary{
-				{ID: "sha256:a", RepoTags: []string{repo + ":gemma"}, Size: baseLayer + uniqueA, SharedSize: baseLayer},
-				{ID: "sha256:b", RepoTags: []string{repo + ":qwen"}, Size: baseLayer + uniqueB, SharedSize: baseLayer},
-				{ID: "sha256:c", RepoTags: []string{repo + ":ministral"}, Size: baseLayer + uniqueC, SharedSize: baseLayer},
-			}, nil
-		},
-	}
-	cr := reaperTestRuntime(t, mock)
-	cr.SetWantedImages(func() []string {
-		return []string{repo + ":gemma", repo + ":qwen", repo + ":ministral"}
-	})
-
-	got, ok := cr.WantedImageBytes(context.Background())
-	if !ok {
-		t.Fatal("WantedImageBytes returned ok=false")
-	}
-	// Even if the images happen to share the same base, this response
-	// contains no layer identities to distinguish it from disjoint layers.
-	want := 3*baseLayer + uniqueA + uniqueB + uniqueC
-	if got != want {
-		t.Fatalf("WantedImageBytes = %d, want conservative bound %d", got, want)
 	}
 }

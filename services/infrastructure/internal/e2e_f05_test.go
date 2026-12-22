@@ -234,8 +234,8 @@ func TestE2EF05Lifecycle(t *testing.T) {
 	// --- Step 3: Update with execution + validation configs ---
 	execCfg := leaf.ExecutionConfig{
 		Runtime:         "NATIVE",
-		Binaries:        map[string]string{"linux_amd64": "https://example.com/bin/linux-amd64"},
-		BinaryChecksums: map[string]string{"linux_amd64": "0000000000000000000000000000000000000000000000000000000000000000"},
+		Binaries:        map[string]string{"linux-amd64": "https://example.com/bin/linux-amd64"},
+		BinaryChecksums: map[string]string{"linux-amd64": "0000000000000000000000000000000000000000000000000000000000000000"},
 		GPUType:         "ANY",
 		MaxMemoryMB:     4096,
 		MaxDiskMB:       10240,
@@ -300,7 +300,6 @@ func TestE2EF05Lifecycle(t *testing.T) {
 		PublicKey:   pubKey1,
 		DisplayName: "E2E Volunteer 1",
 		Hardware: &lettucev1.HardwareCapabilities{
-			Os: "linux", CpuArch: "amd64",
 			CpuCores:      8,
 			CpuModel:      "AMD Ryzen 7",
 			MaxCpuCores:   4,
@@ -410,7 +409,6 @@ func TestE2EF05Lifecycle(t *testing.T) {
 		PublicKey:   pubKey2,
 		DisplayName: "E2E Volunteer 2",
 		Hardware: &lettucev1.HardwareCapabilities{
-			Os: "linux", CpuArch: "amd64",
 			CpuCores:      4,
 			CpuModel:      "Intel i5",
 			MaxCpuCores:   2,
@@ -487,7 +485,6 @@ func TestE2EF05Lifecycle(t *testing.T) {
 		PublicKey:   pubKey3,
 		DisplayName: "E2E Volunteer 3",
 		Hardware: &lettucev1.HardwareCapabilities{
-			Os: "linux", CpuArch: "amd64",
 			CpuCores:      2,
 			CpuModel:      "Test CPU",
 			MaxCpuCores:   1,

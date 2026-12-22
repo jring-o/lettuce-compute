@@ -2,8 +2,6 @@ package runtime
 
 import (
 	"context"
-	"math"
-	"slices"
 	"strings"
 )
 
@@ -157,90 +155,36 @@ func (c *ContainerRuntime) reapRepos(ctx context.Context, keep, repos map[string
 	}
 }
 
-// WantedImageBytes estimates storage for the volunteer's enabled image
-// repositories, including superseded copies until they are reclaimed.
+// WantedImageBytes sums the on-disk bytes of every cached image belonging to a
+// repository the volunteer currently wants cached (SetWantedImages). Superseded
+// copies in those repositories are counted too — they occupy the volunteer's
+// max_disk_gb allowance until the reaper reclaims them, so an honest usage
+// figure must include them (TB-24). Returns ok=false when the wanted set is not
+// installed or the engine cannot be listed: unknown, never zero.
 func (c *ContainerRuntime) WantedImageBytes(ctx context.Context) (int64, bool) {
-	return c.WantedImageBytesIncluding(ctx, "")
-}
-
-// WantedImageBytesIncluding also accounts for the image of a specific
-// assignment, which may be pinned to an old repository or run by an audit
-// worker without a list of enabled leaves. This never changes the keep set
-// used by the reaper. An unmeasurable assigned image returns ok=false.
-func (c *ContainerRuntime) WantedImageBytesIncluding(ctx context.Context, extra string) (int64, bool) {
-	if c.wantedImages == nil && extra == "" {
+	if c.wantedImages == nil {
 		return 0, false
 	}
 	repos := make(map[string]bool)
-	if c.wantedImages != nil {
-		for _, ref := range c.wantedImages() {
-			if repo := repoFromImageRef(ref); repo != "" {
-				repos[repo] = true
-			}
+	for _, ref := range c.wantedImages() {
+		if repo := repoFromImageRef(ref); repo != "" {
+			repos[repo] = true
 		}
 	}
-	if len(repos) == 0 && extra == "" {
+	if len(repos) == 0 {
 		return 0, true // no container leaf enabled: known-zero image usage
 	}
 	images, err := c.dockerClient.ImageList(ctx)
 	if err != nil {
 		return 0, false
 	}
-	// An engine can normalise a short ref or report only the digest. Resolve
-	// that alias by content ID if no reference in the list matches exactly.
-	matchesExtra := func(img ImageSummary) bool {
-		return extra != "" && (img.ID == extra || slices.Contains(img.RepoTags, extra) || slices.Contains(img.RepoDigests, extra))
-	}
-	if extra != "" && !slices.ContainsFunc(images, matchesExtra) {
-		extraID, err := c.dockerClient.ImageID(ctx, extra)
-		if err != nil || extraID == "" {
-			return 0, false
-		}
-		matchesExtra = func(img ImageSummary) bool { return img.ID == extraID }
-	}
-	found := extra == ""
-	var matched []ImageSummary
-	for _, img := range images {
-		if matchesExtra(img) {
-			found = true
-		} else if _, ok := matchRepo(img, repos); !ok {
-			continue
-		}
-		if img.Size <= 0 {
-			return 0, false
-		}
-		matched = append(matched, img)
-	}
-	if !found {
-		return 0, false
-	}
-	return DedupedImageBytes(matched), true
-}
-
-// DedupedImageBytes conservatively sums full sizes once per image ID.
-// SharedSize may refer to disjoint layers or to images outside this set.
-// Only an identical nonempty ID proves that two entries are the same image.
-func DedupedImageBytes(images []ImageSummary) int64 {
 	var total int64
-	counted := make(map[string]int64)
 	for _, img := range images {
-		size := img.Size
-		if size <= 0 {
-			continue
+		if _, ok := matchRepo(img, repos); ok {
+			total += img.Size
 		}
-		if img.ID != "" {
-			if size <= counted[img.ID] {
-				continue
-			}
-			size -= counted[img.ID]
-			counted[img.ID] = img.Size
-		}
-		if size > math.MaxInt64-total {
-			return math.MaxInt64
-		}
-		total += size
 	}
-	return total
+	return total, true
 }
 
 // matchRepo returns the repository from repos that img belongs to, and whether

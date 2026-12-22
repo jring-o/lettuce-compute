@@ -25,7 +25,7 @@ A production head is six containers behind one domain, all traffic on port 443:
 | Container | What it does |
 |-----------|--------------|
 | **postgres** | PostgreSQL database — stores leafs, work units, results, volunteers |
-| **infrastructure** | Go server — task distribution, result validation, credit tracking. Same-host replicas share a checkpoint volume. Scale with `--scale infrastructure=N` (default 1). |
+| **infrastructure** | Go server — task distribution, result validation, credit tracking. Runs as N stateless replicas — scale with `--scale infrastructure=N` (default 1). |
 | **redis** | Shared store for the cross-replica replay dedup + rate-limit buckets. Used when you run more than one `infrastructure` replica (see [Horizontal scale-out](#horizontal-scale-out)). |
 | **dashboard** | Next.js web app — public leaf browser + admin console |
 | **registry** | OCI image registry — hosts container images for container leafs |
@@ -573,23 +573,6 @@ wget -qO profile.pb.gz --header "Authorization: Bearer $LETTUCE_ADMIN_API_KEY" "
 
 ### Update to the latest version
 
-**Before upgrading from schema 32 or earlier**, let in-flight work on
-unversioned leaves finish before changing those leaves or publishing
-their first versions. Update all head replicas together. See the
-[migration 33 notes](migrations.md#preserving-unversioned-work).
-
-**Plan the return to the previous release before upgrading.** The
-`v0.14.1` head cannot start on a database at schema 38.
-Rehearse [restoring the previous release](migrations.md#returning-to-the-previous-release)
-with its database and checkpoint files before running `up -d`.
-Preserve any writes since the upgrade in a separate backup before restoring.
-
-**First upgrade from container-local checkpoints.** Before replacing *any*
-infrastructure container, follow [Move existing checkpoints](#move-existing-checkpoints)
-below. The old containers hold the only copies of those files. Even one
-replica can lose progress on recreation. If upgrading from an older logging
-setup, save the logs as described below before recreating the containers too.
-
 ```bash
 git pull
 docker compose -f compose.production.yaml build infrastructure
@@ -601,10 +584,6 @@ Migrations run automatically on startup (booting several replicas at once is
 safe — the migration runner takes an internal advisory lock, so exactly one
 replica applies them and the others wait; see
 [guides/migrations.md](migrations.md)).
-
-The migration runner marks the target schema version as dirty before each
-upgrade or downgrade. If the head finds that flag at startup, check the
-original failure using the [recovery guide](migrations.md#recovering-from-a-dirty-schema).
 
 **The first update that moves the head's log to the journal** (the
 `x-head-logging` anchor in `compose.production.yaml`) recreates the head one
@@ -702,7 +681,6 @@ the only one you should actively calibrate is `target_request_rate_per_sec`.
 
 | Key (env) | Default | What it does |
 |-----------|---------|--------------|
-| `dispatch_shuffle_seed` (`LETTUCE_HEAD_DISPATCH_SHUFFLE_SEED`) | empty | Within each priority band, consider older units first. A nonempty seed orders candidates by the hash of the seed, leaf ID, and unit ID. Use the same seed on every replica. |
 | `max_batch_per_request` (`LETTUCE_HEAD_MAX_BATCH_PER_REQUEST`) | `64` | Safety ceiling on how many work units one work request may return. This is a cap, not the limiter — the actual batch is sized by each volunteer's work-buffer deficit and per-unit duration estimate, and bounded by the room left under its machine's in-flight cap and in its own buffer. |
 | `max_inflight_per_volunteer` (`LETTUCE_HEAD_MAX_INFLIGHT_PER_VOLUNTEER`) | `10` | Max live copies (running + buffered) one machine may hold across all units, for every machine too small to earn more (see `max_inflight_per_core`). Also caps how deep a volunteer's hours-based work buffer can fill. With the reliability quota on (the default), a new machine starts at 2 (`LETTUCE_HEAD_RELIABILITY_QUOTA_FLOOR`) and reaches this cap after about five of its units validate. Every work reply states the machine's cap and how many copies it holds, so a current volunteer asks for no more than the room left and does not ask at all while it holds its cap. A machine refused because of it is told so, with the figure and how many it holds, and does not ask again until one of its copies finishes. |
 | `max_inflight_per_core` (`LETTUCE_HEAD_MAX_INFLIGHT_PER_CORE`) | `2` | Lets a bigger machine hold more. Its ceiling is this many copies per CPU core and per GPU it advertises, or `max_inflight_per_volunteer` when that is more, so at the defaults a machine with 5 cores and GPUs or fewer keeps the flat cap of 10. A machine climbs above the flat cap only as its work validates: one more copy per validated unit past the first five, up to its ceiling. Timeouts, abandons and disagreements lower it again, and an idle machine's allowance decays over days. A machine that lowers its advertised cores gets the lower ceiling from its next request. With the reliability quota off (`LETTUCE_HEAD_RELIABILITY_QUOTA_ENABLED=false`) every machine keeps the flat cap. Set it **negative** (e.g. `-1`) to give every machine the flat cap. A higher ceiling lets one machine hold more of a leaf's units at once, so on a leaf that needs a second volunteer's result, those units wait longer for one. |
@@ -746,72 +724,17 @@ client IP (and per authenticated key) rather than sharing one proxy-IP bucket.
 The per-pubkey limiter sits *after* auth, so it does not shed
 signature-verification cost — the per-IP ceiling is the only pre-auth layer.
 
-### Separating related work
-
-For a custom leaf, give related units the same `correlation_group` in
-`POST /api/v1/leafs/{leaf_id}/work-units/bulk`. Use `correlation_campaign`
-to reuse group labels across independent studies. For example, one leaf
-can submit a measurement and another leaf can request a check of it.
-Include the same two labels on both work units.
-
-```json
-{
-  "work_units": [
-    {
-      "parameters": {"sample": 42},
-      "correlation_campaign": "spring-survey",
-      "correlation_group": "sample-42"
-    }
-  ]
-}
-```
-
-The head takes the owner from the leaf. A group spans leaves only when
-the owner, campaign, and group label all match on this head. Omitting
-the campaign selects that owner's default campaign. Omit both fields
-for independent work. Each label permits up to 128 UTF-8 bytes, with no
-ASCII control characters or leading or trailing whitespace. A campaign
-requires a group. You can filter the leaf's work-unit list by either
-field. Use `?correlation_campaign=` for the default campaign.
-
-The head keeps related units apart by account, linked identity, and
-registered host ID. A live or completed copy, or a pending or agreed
-result, excludes that contributor from the other units in the group.
-A failed or returned copy without a contribution releases its claim.
-Before accepting a late answer from the same volunteer, the head checks
-the group again. A conflicting late answer earns no credit and carries no
-validation penalty.
-Two registrations can belong to one physical computer, so the head
-cannot guarantee that two machines did the work.
-
-The bulk response lists work-unit IDs in input order. The head rejects
-`shuffle_seed` on uploads. Operators can set `dispatch_shuffle_seed`
-above for a repeatable order among eligible candidates. Actual delivery
-also depends on availability, priority, and which replica answers.
-
 ### Dispatch cache
 
-The head selects work from an **in-process dispatch cache**. A background
-refiller fetches queued units into memory. The head commits the first
-reservation in Postgres before replying. It writes later ordinary copies
-asynchronously in batches. For grouped work, it confirms each reservation
-before replying, so two replicas cannot both send related units to one
-contributor. For leaves that require homogeneous redundancy, the head
-records the hardware class in the transaction that commits the first
-successful reservation. Before sending each later copy, the head checks
-for a match with that hardware class. Several copies of one unit can
-run at once (see *Redundancy and the dispatch cache* below).
-
-The program for each copy depends on the version the head saved for that
-unit. For new units on a leaf with published versions, the catalog and
-dispatch cache use the active version. Changes to a draft take effect for
-new units when you activate the edited version. Before sending each copy,
-the head checks the unit's program in Postgres. At first dispatch, the
-head saves the version ID or execution configuration in the reservation
-transaction. For later copies, the head reads that saved program. If the
-head cannot confirm the program, it withholds the copy. Under database
-pressure, volunteers can receive less work even with units in the ready pool.
-
+To keep Postgres off the work-request hot path, the head serves assignments from
+an **in-process dispatch cache**: a background refiller bulk-fetches queued units
+into memory, work requests are answered from that in-memory pool (no database
+round-trip on the hot path), and the resulting reservations are written back to
+Postgres asynchronously in batches. Each hand-out lands as a **per-copy** reservation
+row, so one unit can have several copies in flight at once (see *Redundancy and the
+dispatch cache* below). Under sustained overload the head serves from the cache until
+it empties, then **sheds** — it returns a fast "back off and retry" to volunteers
+(which obey a short local backoff) instead of letting database connections pile up.
 Run-start is an explicit step (the volunteer tells the head a buffered copy has begun
 executing), and **liveness is deadline-based**: a copy not submitted by its deadline is
 dropped and the unit redispatches a fresh copy, and a buffered copy not started before
@@ -1042,20 +965,6 @@ all are OPTIONAL and take the defaults below when unset.
 | `registration_pow_difficulty_bits` (`LETTUCE_HEAD_REGISTRATION_POW_DIFFICULTY_BITS`) | `20` | Required leading zero bits of the solution digest (~2^20 ≈ 1M hash attempts, about a second of native single-thread work). Must be in `[8, 32]` — below 8 the puzzle is effectively free, above 32 the expected client work stretches to minutes-to-hours. |
 | `registration_pow_challenge_ttl_seconds` (`LETTUCE_HEAD_REGISTRATION_POW_CHALLENGE_TTL_SECONDS`) | `600` (10m) | How long an issued challenge stays redeemable. Must be `>= 60` so a slow browser or a loaded machine can still solve and submit within the window. |
 
-### Requiring a result comparison method
-
-Set `head.require_result_comparison` or
-`LETTUCE_HEAD_REQUIRE_RESULT_COMPARISON=true` on every replica to
-require `EXACT` or `NUMERIC_TOLERANCE`. The default is false. Before
-enabling it, pause or reconfigure every active leaf using `NONE`.
-The head checks active leaves at startup and refuses to start if any
-conflict. It also checks leaf updates, activation, and resume.
-
-This setting controls the comparison method. The number of copies,
-quorum, and audit sampling rate are separate choices. A schema can
-accompany either comparison method. Leaves with `NONE` cannot be
-audited by comparison. See [output checks](first-leaf.md#check-output-structure-and-compare-copies).
-
 ### Result-audit enforcement (advanced, default off)
 
 Heads can re-execute a random sample of validated work on operator-vetted **trusted
@@ -1196,83 +1105,10 @@ is lost.
 > volunteers to run `lettuce-volunteer update` and restart. Updated clients re-register,
 > receive an issued id automatically, and continue with no manual steps.
 
-### Move existing checkpoints
-
-For the first upgrade, pull the code and build the new images but wait to run
-`up`. Use the same Compose project name and host as the old deployment. In a
-maintenance window, stop every writer, including the dashboard and all
-infrastructure replicas. Keep the stopped containers until you verify the backup.
-These examples use Bash and Docker Compose from the repository root.
-Keep the backup outside the repository on a protected filesystem.
-
-```bash
-set -euo pipefail
-umask 077
-dc() { docker compose -f compose.production.yaml "$@"; }
-backup=$(mktemp -d "$HOME/lettuce-backup.XXXXXXXX")
-echo "$backup"
-dc stop dashboard infrastructure
-dc exec -T postgres psql -X -v ON_ERROR_STOP=1 -U lettuce -d lettuce -Atc \
-  'SELECT version, dirty FROM schema_migrations' > "$backup/schema-version"
-dc exec -T postgres pg_dump -U lettuce lettuce > "$backup/backup.sql"
-dc exec -T postgres psql -X -v ON_ERROR_STOP=1 -U lettuce -d lettuce -Atc \
-  "SELECT checksum_sha256 || '  ' || storage_key FROM file_uploads WHERE file_type = 'CHECKPOINT'" \
-  > "$backup/checksums"
-dc ps -aq infrastructure
-```
-
-Check `schema-version` against the expected clean version before upgrading.
-An empty `checksums` means there is no published checkpoint to move.
-Keep the empty checksum list with the database dump. With no checkpoints
-to move, skip the file transfer and checkpoint restore.
-Otherwise, repeat this copy for **each** stopped replica using its ID
-from the last command. A replica that never saved a checkpoint
-may have no such directory. Keep each copy separate.
-
-```bash
-replica=REPLACE_WITH_CONTAINER_ID
-mkdir "$backup/$replica"
-docker cp "$replica:/app/data/checkpoints/." "$backup/$replica/"
-```
-
-Collect just the files matching the database. If two replicas have the same
-path with different bytes, only the copy with the recorded digest qualifies.
-Stop on any missing or mismatched file and recover it from another replica or
-backup before proceeding. Keep the old containers until verification passes.
-
-```bash
-mkdir "$backup/staged"
-while read -r digest file; do
-  for src in "$backup"/*/"$file"; do
-    if [ -f "$src" ] && [ "$(sha256sum < "$src" | cut -d' ' -f1)" = "$digest" ]; then
-      install -D -m 600 "$src" "$backup/staged/$file"
-      break
-    fi
-  done
-done < "$backup/checksums"
-(cd "$backup/staged" && sha256sum -c "$backup/checksums")
-tar -C "$backup/staged" -cf "$backup/checkpoints.tar" checkpoints
-```
-
-Use [Restore checkpoint files](#restore-checkpoint-files) to populate the new
-volume, then finish the update with `dc up -d`. Never run a mix of old
-container-local writers and new shared-volume writers during this move.
-
 ### Horizontal scale-out
 
-Replicas share PostgreSQL and the same writable checkpoint files. Production
-Compose mounts `checkpoint_data` at `/app/data/checkpoints` on every replica.
-Each database storage key is relative to that root, including its leading
-`checkpoints/` directory. Use the same Compose project and engine for
-all replicas. Keep the volume when updating or restarting. Avoid `down -v`.
-
-**Multiple hosts.** A local volume with the same name on a second host holds
-different data. Before enabling resumable jobs across hosts, mount the same
-durable, read-write filesystem at the checkpoint root on *every* host. The
-filesystem must make closed writes visible to every reader and allow UID/GID
-10001:10001 to create, read, and remove files. Check this by saving through
-one replica and restoring through another after a restart. Without shared
-storage, keep all replicas on one host.
+The head is **stateless** and can run as **N replicas** behind Caddy against one
+shared Postgres. The replica count is a single number.
 
 ```bash
 # In .env:
@@ -1288,7 +1124,7 @@ docker compose -f compose.production.yaml up -d --build --scale infrastructure=2
 > on the `up` command. (Docker Compose v2 honors `HEAD_REPLICAS` via `deploy.replicas`;
 > `--scale` works on both, so prefer it.)
 
-Caddy fans out volunteer gRPC and the REST API across all
+That's the whole change. Caddy fans out volunteer gRPC and the REST API across all
 replicas automatically (dynamic upstreams), so you never edit the `Caddyfile` to
 scale. Each replica:
 
@@ -1376,60 +1212,14 @@ keyed on the proxy IP and the whole fleet is throttled together.
 
 ### Back up
 
-Keep three things together. Back up PostgreSQL and the checkpoint volume
-at the same point in time. Protect the signing key separately as described
-below. A database dump stores checkpoint paths and checksums only.
-
-For a consistent backup of an upgraded deployment, run the first command
-block in [Move existing checkpoints](#move-existing-checkpoints) to stop
-writers and save the dump and checksum list. Then run the following.
-Keep the archive, checksum list, and dump together off the host.
+Two things need backing up, and they are not equivalent. The database can be dumped
+and restored routinely; the signing key is a single irreplaceable file.
 
 ```bash
-dc run --rm --no-deps -T --entrypoint sh infrastructure -ec \
-  'cd /app/data/checkpoints && tar -cf - .' > "$backup/checkpoints.tar"
+# Database
+docker compose -f compose.production.yaml exec postgres \
+  pg_dump -U lettuce lettuce > backup.sql
 ```
-
-After a routine backup, resume the stopped services with
-`dc start infrastructure dashboard`. For an upgrade or recovery, keep
-writers stopped until you have verified the matching database and files.
-
-#### Restore checkpoint files
-
-Keep the dashboard and all infrastructure replicas stopped during restoration.
-For disaster recovery, restore
-the matching database dump first. For the first upgrade, leave the existing
-database in place. Use the `dc` function above and set `backup` to the
-directory containing the archive and checksum list. The new image prepares
-the mount for UID/GID 10001:10001. Restore as that user to an **empty**
-volume. If the ownership check fails, fix the mount on the storage host
-before starting any replica.
-
-```bash
-dc run --rm --no-deps -T --entrypoint sh infrastructure -ec '
-  cd /app/data/checkpoints
-  test "$(stat -c %u:%g .)" = 10001:10001
-  test -w . && test -z "$(ls -A .)" || exit 1
-  tar -xf -
-' < "$backup/checkpoints.tar"
-if [ -s "$backup/checksums" ]; then
-  dc run --rm --no-deps -T --entrypoint sh infrastructure -ec \
-    'cd /app/data/checkpoints && sha256sum -c -' < "$backup/checksums"
-fi
-```
-
-The head keeps the latest checkpoint per work unit and volunteer. A newer
-save replaces that volunteer's older file. Cleanup after a CLI submission
-is best effort. A browser submission or background check can finish a unit
-without removing its checkpoints. Before backup, check the volume for files
-absent from the checksum list and review checkpoint rows on finished units.
-Keep any uncertain files until you verify the database and backup together.
-
-A `checkpoint unavailable` warning names a missing or damaged file.
-Check that every replica sees the same mount, verify that file against the
-database checksum, and restore the matching bytes from backup. Volunteers
-without a usable checkpoint can restart from the beginning. A later save or
-cleanup can supersede the old row, so check it before restoring a single file.
 
 #### Signing key — backup & restore
 

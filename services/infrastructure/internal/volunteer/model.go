@@ -79,12 +79,11 @@ func EffectiveStanding(standing string, benchedUntil *time.Time, now time.Time) 
 
 // GpuInfo describes a single GPU available on a volunteer machine.
 type GpuInfo struct {
-	SupportedRuntimes []string `json:"supported_runtimes,omitempty"`
-	Model             string   `json:"model"`
-	Vendor            string   `json:"vendor"`
-	VRAMMB            int      `json:"vram_mb"`
-	MaxVRAMPct        int      `json:"max_vram_pct"`
-	ComputeCapability string   `json:"compute_capability"`
+	Model             string `json:"model"`
+	Vendor            string `json:"vendor"`
+	VRAMMB            int    `json:"vram_mb"`
+	MaxVRAMPct        int    `json:"max_vram_pct"`
+	ComputeCapability string `json:"compute_capability"`
 }
 
 // HardwareCapabilities describes the hardware a volunteer makes available.
@@ -209,7 +208,6 @@ func HardwareCapabilitiesFromProto(pb *lettucev1.HardwareCapabilities) HardwareC
 
 	for _, g := range pb.Gpus {
 		hw.GPUs = append(hw.GPUs, GpuInfo{
-			SupportedRuntimes: g.SupportedRuntimes,
 			Model:             g.Model,
 			Vendor:            g.Vendor,
 			VRAMMB:            int(g.VramMb),
@@ -242,7 +240,6 @@ func HardwareCapabilitiesToProto(hw HardwareCapabilities) *lettucev1.HardwareCap
 
 	for _, g := range hw.GPUs {
 		pb.Gpus = append(pb.Gpus, &lettucev1.GpuInfo{
-			SupportedRuntimes: g.SupportedRuntimes,
 			Model:             g.Model,
 			Vendor:            g.Vendor,
 			VramMb:            int32(g.VRAMMB),

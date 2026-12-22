@@ -331,51 +331,7 @@ func (r *PgxRepository) List(ctx context.Context, filters LeafListFilters, page 
 // Update modifies an existing leaf. All mutable fields are overwritten.
 // The slug is NOT regenerated — it stays the same even if the name changes.
 func (r *PgxRepository) Update(ctx context.Context, p *Leaf) error {
-	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
-	if err != nil {
-		return apierror.Internal("failed to begin leaf update", err)
-	}
-	defer tx.Rollback(context.Background())
-
-	// FOR UPDATE conflicts with the foreign-key lock on new work units.
-	// Check for outstanding work in a separate statement so an insert we
-	// waited for is visible. Keep the lock through the settings change.
-	// Compare only the result contract. For example, a leaf must still
-	// be able to revoke permission to fetch external outputs immediately.
-	var changed bool
-	err = tx.QueryRow(ctx, `
-		SELECT EXISTS (
-			SELECT 1 FROM unnest(ARRAY[
-				'comparison_mode', 'numeric_tolerance', 'compare_fields', 'ignore_fields',
-				'compare_all_fields', 'output_schema', 'agreement_threshold',
-				'redundancy_factor', 'target_copies', 'min_quorum'
-			]) AS fields(key)
-			WHERE COALESCE(validation_config->key, 'null'::jsonb)
-				<> COALESCE(($2::jsonb)->key, 'null'::jsonb)
-		) OR COALESCE((data_config->>'max_output_size_bytes')::bigint, 0) > $3
-		FROM leafs WHERE id = $1 FOR UPDATE`,
-		p.ID, p.ValidationConfig, p.DataConfig.MaxOutputSizeBytes).Scan(&changed)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return apierror.NotFound("leaf", p.ID.String())
-	}
-	if err != nil {
-		return apierror.Internal("failed to lock leaf for update", err)
-	}
-	if changed {
-		// A queued unit can already have live copies or a pending result.
-		var outstanding bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS (
-			SELECT 1 FROM work_units WHERE leaf_id = $1 AND state NOT IN ('VALIDATED', 'FAILED')
-		)`, p.ID).Scan(&outstanding); err != nil {
-			return apierror.Internal("failed to check outstanding work", err)
-		}
-		if outstanding {
-			return apierror.Conflict("finish outstanding work before changing result checks or lowering the output size limit",
-				map[string]string{"code": "OUTSTANDING_WORK"})
-		}
-	}
-
-	updated, err := scanLeaf(tx.QueryRow(ctx, `
+	tag, err := r.pool.Exec(ctx, `
 		UPDATE leafs SET
 			name = $2,
 			description = $3,
@@ -392,7 +348,7 @@ func (r *PgxRepository) Update(ctx context.Context, p *Leaf) error {
 			visibility = $14,
 			results_visibility = $15,
 			stats_cache_seconds = $16
-		WHERE id = $1 RETURNING `+leafColumns,
+		WHERE id = $1`,
 		p.ID,
 		p.Name,
 		p.Description,
@@ -409,12 +365,18 @@ func (r *PgxRepository) Update(ctx context.Context, p *Leaf) error {
 		p.Visibility,
 		p.ResultsVisibility,
 		p.StatsCacheSeconds,
-	))
+	)
 	if err != nil {
 		return apierror.Internal("failed to update leaf", err)
 	}
-	if err := tx.Commit(ctx); err != nil {
-		return apierror.Internal("failed to commit leaf update", err)
+	if tag.RowsAffected() == 0 {
+		return apierror.NotFound("leaf", p.ID.String())
+	}
+
+	// Re-read to get updated_at from the trigger.
+	updated, err := r.GetByID(ctx, p.ID)
+	if err != nil {
+		return err
 	}
 	*p = *updated
 	return nil
@@ -437,19 +399,6 @@ func (r *PgxRepository) Delete(ctx context.Context, id types.ID) error {
 	}
 	if tag.RowsAffected() == 0 {
 		return apierror.NotFound("leaf", id.String())
-	}
-	return nil
-}
-
-// CheckComparisonPolicy prevents an operator from unknowingly allowing
-// previously active single-result leaves under a stricter new policy.
-func (r *PgxRepository) CheckComparisonPolicy(ctx context.Context) error {
-	var incompatible bool
-	if err := r.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM leafs WHERE state='ACTIVE' AND validation_config->>'comparison_mode'=$1)`, ComparisonNone).Scan(&incompatible); err != nil {
-		return err
-	}
-	if incompatible {
-		return fmt.Errorf("pause or reconfigure active leaves using NONE before enabling require_result_comparison")
 	}
 	return nil
 }

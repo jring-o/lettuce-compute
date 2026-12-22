@@ -275,10 +275,8 @@ sets `checkpointing_enabled` and the unit runs as a single copy.
 
 Any language works. Ship the unit as a WASM module, a container image, or a native binary. GPU leafs must be container or
 WASM, since native binaries get no device passthrough. Publish a SHA-256 checksum for every
-artifact. The head requires checksums for native binaries and WASM modules. Both the
-volunteer client and the browser verify a WASM module before running it. The browser
-also verifies a WGSL shader when its author supplies a checksum. For browser
-jobs that require an external shader, see the [WebGPU result format](guides/first-leaf.md#browser-webgpu-results).
+artifact. The head requires them for native binaries, and the `lettuce-volunteer` client refuses to run an unverified
+WASM module even where the head does not insist on one. A browser tab runs the module with no checksum check.
 
 You then choose how the head decides that two answers agree.
 
@@ -317,7 +315,7 @@ See [guides/first-leaf.md](guides/first-leaf.md) for a full walkthrough and two 
 
 | Service | Role |
 |---|---|
-| **infrastructure** (Go, REST + gRPC) | Dispatch, validation, credit, and attestations. The production Compose stack shares a checkpoint volume among replicas on one host. Replicas on separate hosts need shared storage. |
+| **infrastructure** (Go, REST + gRPC) | Dispatch, validation, credit, attestations. Runs as N replicas, but each keeps checkpoint files on its own disk. |
 | **postgres** | Leafs, work units, results, volunteers, credit ledger |
 | **redis** | Shared replay-dedup and rate-limit state across replicas |
 | **dashboard** (Next.js) | Accounts and API keys, visualization, browser volunteering, public leaf browser |
@@ -340,9 +338,9 @@ to a `lettuce-volunteer` work request, including
 After an overload or rate-limit refusal the client waits about 30 seconds on its own, and browser
 volunteers retry every 10 seconds.
 The `lettuce-volunteer` client requests work in batches and holds a buffer measured in hours, making zero requests while
-it is full. The head selects work in memory and writes reservations asynchronously.
-Each assignment also needs a database check to confirm the program it should run.
-If that check fails, the head withholds the assignment even when the pool has work.
+it is full. Its requests are served from an in-memory pool with reservations written back
+asynchronously; under sustained overload the head serves from that pool until it empties, then sheds
+fast rather than letting database connections pile up.
 
 Buffered work is leased rather than started. The run deadline begins only when a unit actually
 runs, and a unit not returned by its deadline is reassigned. A buffered copy not started within one

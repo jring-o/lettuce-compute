@@ -84,7 +84,6 @@ func TestSampleAudit_ExactUnpinnedEnqueues(t *testing.T) {
 	enq := &fakeEnqueuer{}
 	e := auditEngine(enq, true, 1.0, nil)
 	proj := auditLeaf(leaf.ComparisonExact)
-	proj.ValidationConfig.OutputSchema = json.RawMessage(`{"type":"object","required":["x"]}`)
 	wu := auditUnit(proj.ID, "")
 	r := auditResult(wu.ID, "raw-checksum", json.RawMessage(`{"x":1}`))
 
@@ -140,7 +139,6 @@ func TestSampleAudit_NumericPinnedEnqueues(t *testing.T) {
 	enq := &fakeEnqueuer{}
 	e := auditEngine(enq, true, 1.0, nil)
 	proj := auditLeaf(leaf.ComparisonNumericTolerance)
-	proj.ValidationConfig.OutputSchema = json.RawMessage(`{"type":"object","required":["v"]}`)
 	tol := 0.25
 	proj.ValidationConfig.NumericTolerance = &tol
 	wu := auditUnit(proj.ID, "GenuineIntel/linux/amd64")

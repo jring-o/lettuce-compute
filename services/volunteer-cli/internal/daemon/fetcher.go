@@ -3,7 +3,6 @@ package daemon
 import (
 	"context"
 	"crypto/ed25519"
-	"errors"
 	"fmt"
 	"log/slog"
 	"math/rand"
@@ -1094,7 +1093,7 @@ func (f *Fetcher) fetchRound(ctx context.Context) (fetchRound, error) {
 			// after repeated abandons, skip it BEFORE issuing RequestWorkUnit.
 			// This pre-request skip is the load-bearing stop for the
 			// grab->abandon churn and the head-side reassignment burn.
-			if reqRt := requiredRuntimeForLeaf(leaf); reqRt != "" && f.runtimePaused(reqRt) {
+			if reqRt := requiredRuntimeForLeaf(leaf); f.runtimePaused(reqRt) {
 				f.logger.Debug("fetcher: skipping leaf for paused runtime", "server", head.Name, "leaf_slug", leaf.Slug, "runtime", reqRt)
 				continue
 			}
@@ -1134,7 +1133,7 @@ func (f *Fetcher) fetchRound(ctx context.Context) (fetchRound, error) {
 			// A leaf whose units cannot finish before their deadline on this
 			// machine is not asked for; the daemon's notice names it and what
 			// would help (deadline_skip.go).
-			if !leaf.HasPinnedAlternatives && f.leafDeadlineGateFn != nil {
+			if f.leafDeadlineGateFn != nil {
 				if ok, reason := f.leafDeadlineGateFn(leaf); !ok {
 					f.logger.Debug("fetcher: skipping leaf this machine cannot finish before its deadline", "server", head.Name, "leaf_slug", leaf.Slug, "reason", reason)
 					continue
@@ -1257,7 +1256,7 @@ func (f *Fetcher) ask(ctx context.Context, head *ServerConnection, leaf CachedLe
 		estSec = f.leafEstSecondsFn(leaf)
 	}
 	maxAssignments := int32(1)
-	if f.batchSizeFn != nil && !leaf.HasPinnedAlternatives {
+	if f.batchSizeFn != nil {
 		maxAssignments = f.batchSizeFn(leaf, estSec, share)
 	}
 	// TB-34 batch feedback: after a round whose tail this buffer returned, cap the
@@ -1291,15 +1290,14 @@ func (f *Fetcher) ask(ctx context.Context, head *ServerConnection, leaf CachedLe
 	f.logger.Debug("fetcher: requesting work unit", "server", head.Name, "leaf_id", leaf.ID, "leaf_slug", leaf.Slug, "max_assignments", maxAssignments, "share", share, "held", len(heldIDs))
 	f.selector.NoteAsked(head.Name, leafKey(leaf))
 	resp, err := head.Client.RequestWorkUnit(ctx, &lettucev1.RequestWorkUnitRequest{
-		VolunteerId:             head.VolunteerID,
-		PublicKey:               f.pubKey,
-		HostId:                  head.HostID,
-		LeafIds:                 leafIDs,
-		BlockedLeafIds:          blockedIDs,
-		MaxAssignments:          maxAssignments,
-		CurrentAvailable:        f.currentHardware(),
-		HeldWorkUnitIds:         heldIDs,
-		SupportsSharedArtifacts: true,
+		VolunteerId:      head.VolunteerID,
+		PublicKey:        f.pubKey,
+		HostId:           head.HostID,
+		LeafIds:          leafIDs,
+		BlockedLeafIds:   blockedIDs,
+		MaxAssignments:   maxAssignments,
+		CurrentAvailable: f.currentHardware(),
+		HeldWorkUnitIds:  heldIDs,
 	})
 	if err != nil {
 		st, ok := status.FromError(err)
@@ -1555,17 +1553,8 @@ func (f *Fetcher) bufferBatch(ctx context.Context, head *ServerConnection, leaf 
 			continue
 		}
 
-		if leaf.HasPinnedAlternatives && f.runtimePaused(runtimeKeyForWU(wu)) {
-			f.giveBackWorkUnit(ctx, head, wu, "runtime temporarily paused")
-			continue
-		}
 		rt, selErr := f.registry.SelectRuntime(wu)
 		if selErr != nil {
-			if native, ok := f.registry.GetRuntime(runtime.RuntimeNative).(*runtime.NativeRuntime); ok && runtimeKeyForWU(wu) == runtime.RuntimeNative && !native.CanHandle(&wu.ExecutionSpec) {
-				// No executable for this platform says nothing about runtime health.
-				f.giveBackWorkUnit(ctx, head, wu, selErr.Error())
-				continue
-			}
 			f.logger.Warn("fetcher: no runtime for work unit", "work_unit_id", wu.ID, "runtime", wu.Runtime, "error", selErr)
 			// ESCALATION (#15 fix 4): capability category A — no registered or
 			// capable runtime for this unit's required runtime.
@@ -1589,26 +1578,12 @@ func (f *Fetcher) bufferBatch(ctx context.Context, head *ServerConnection, leaf 
 		}
 		f.logger.Debug("fetcher: selected runtime", "work_unit_id", wu.ID, "runtime_type", fmt.Sprintf("%T", rt))
 
-		// An earlier pin can use a different image and shared files. Apply
-		// the disk gate to those bytes before work directories or pulls.
-		if leaf.HasPinnedAlternatives && f.leafDiskGateFn != nil {
-			if ok, reason := f.leafDiskGateFn(leaf.assignmentShape(wu)); !ok {
-				f.giveBackWorkUnit(ctx, head, wu, reason)
-				returned++
-				continue
-			}
-		}
-
 		f.logger.Debug("fetcher: preparing work unit", "work_unit_id", wu.ID)
 		// A buffered (reserved) unit is leased purely via its reservation window
 		// (reserved_until), not a per-task heartbeat, so a long image pull no longer
 		// needs a keep-alive to look alive. Prepare directly.
 		prep, prepErr := rt.Prepare(ctx, wu)
 		if prepErr != nil {
-			if errors.Is(prepErr, runtime.ErrArtifactSpace) {
-				f.giveBackWorkUnit(ctx, head, wu, prepErr.Error())
-				continue
-			}
 			if runtime.IsEngineUnreachable(prepErr) {
 				// The container engine did not answer the ping: an OUTAGE of the
 				// runtime, not a failure of this unit or this leaf. The unit was
@@ -1834,9 +1809,6 @@ func isContainerUnit(wu *runtime.WorkUnit) bool {
 // a wasm binary is present and no image; else native. Used to decide whether a
 // leaf must be skipped because its runtime is paused.
 func requiredRuntimeForLeaf(leaf CachedLeafInfo) string {
-	if leaf.HasPinnedAlternatives {
-		return "" // wait for the runtime on the pinned copy
-	}
 	spec := leaf.ExecutionSpec
 	if spec == nil {
 		return "native"

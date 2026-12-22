@@ -258,25 +258,19 @@ func TestDispatchCache_RedundancyTwoDispatchesParallelCopiesToDistinctVolunteers
 		t.Fatalf("vol B got a different unit %s, want the same unit %s dispatched in parallel", wuB, wuA)
 	}
 
-	// The two reservations can land in separate flushes. Wait for both,
-	// then verify the unit still has exactly those two live copies.
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		var live, reserved int
-		if err := env.pool.QueryRow(ctx, `
-			SELECT count(*), count(DISTINCT volunteer_id) FILTER (
-				WHERE started_at IS NULL AND volunteer_id IN ($2, $3))
-			FROM work_unit_assignment_history WHERE work_unit_id = $1 AND outcome IS NULL`,
-			wuA, volA, volB).Scan(&live, &reserved); err != nil {
-			t.Fatalf("count live copies: %v", err)
-		}
-		if live == 2 && reserved == 2 {
-			break
-		}
-		if live > 2 || time.Now().After(deadline) {
-			t.Fatalf("expected one reserved copy for each volunteer, got %d live copies for %d expected volunteers", live, reserved)
-		}
-		time.Sleep(50 * time.Millisecond)
+	// Two distinct live copies of the one unit now exist concurrently (the parallel-copy
+	// case), and the unit is still QUEUED.
+	if got := pollReservedVolunteer(t, ctx, env, wuA, 5*time.Second); got == "" {
+		t.Fatal("no flushed RESERVED copy landed for the redundancy-2 unit")
+	}
+	var liveCopies int
+	if err := env.pool.QueryRow(ctx,
+		"SELECT COUNT(DISTINCT volunteer_id) FROM work_unit_assignment_history WHERE work_unit_id = $1 AND outcome IS NULL",
+		wuA).Scan(&liveCopies); err != nil {
+		t.Fatalf("count live copies: %v", err)
+	}
+	if liveCopies != 2 {
+		t.Fatalf("expected 2 distinct live copies of the unit (parallel dispatch), got %d", liveCopies)
 	}
 	if st := pollWorkUnitState(t, ctx, env, wuA, "QUEUED", time.Second); st != "QUEUED" {
 		t.Fatalf("unit must stay QUEUED while its two copies run, got %q", st)

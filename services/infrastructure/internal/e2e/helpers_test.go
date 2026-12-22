@@ -290,7 +290,6 @@ func createBetaLeaf(t *testing.T, env *betaEnv, ctx context.Context, userID type
 func registerBetaVolunteer(t *testing.T, env *betaEnv, ctx context.Context, pubKey []byte, name string, gpus []*lettucev1.GpuInfo) string {
 	t.Helper()
 	hw := &lettucev1.HardwareCapabilities{
-		Os: "linux", CpuArch: "amd64",
 		CpuCores:        8,
 		CpuModel:        "Test CPU",
 		MaxCpuCores:     4,
@@ -392,8 +391,8 @@ func assertCreditExists(t *testing.T, pool *pgxpool.Pool, ctx context.Context, v
 func defaultExecConfig() leaf.ExecutionConfig {
 	return leaf.ExecutionConfig{
 		Runtime:         "NATIVE",
-		Binaries:        map[string]string{"linux_amd64": "https://example.com/bin/linux-amd64"},
-		BinaryChecksums: map[string]string{"linux_amd64": "0000000000000000000000000000000000000000000000000000000000000000"},
+		Binaries:        map[string]string{"linux-amd64": "https://example.com/bin/linux-amd64"},
+		BinaryChecksums: map[string]string{"linux-amd64": "0000000000000000000000000000000000000000000000000000000000000000"},
 		MaxMemoryMB:     4096,
 		MaxDiskMB:       10240,
 		MaxCPUSeconds:   3600,

@@ -189,15 +189,8 @@ func main() {
 	// trustPolicy below). The zero policy (gate off, the default) leaves every dispatch query
 	// byte-for-byte as before, so this is safe to wire unconditionally.
 	wuRepo := workunit.NewPgxWorkUnitRepository(pool).
-		WithTrustDispatch(server.TrustDispatchFromHeadConfig(&cfg.Head)).
-		WithDispatchShuffleSeed(cfg.Head.EffectiveDispatchShuffleSeed())
+		WithTrustDispatch(server.TrustDispatchFromHeadConfig(&cfg.Head))
 	leafRepo := leaf.NewPgxRepository(pool)
-	if cfg.Head.RequireResultComparison {
-		if err := leafRepo.CheckComparisonPolicy(ctx); err != nil {
-			slog.Error("cannot apply head comparison policy", "error", err)
-			os.Exit(1)
-		}
-	}
 	assignRepo := assignment.NewPgxRepository(pool)
 	resultRepo := result.NewPgxRepository(pool)
 	batchRepo := workunit.NewPgxBatchRepository(pool)
@@ -470,7 +463,6 @@ func main() {
 			MaintenanceAdmissionCap: cfg.Head.EffectiveMaintenanceAdmissionCap(),
 			FlushIntervalMs:         cfg.Head.EffectiveFlushIntervalMs(),
 			FlushBatchSize:          cfg.Head.EffectiveFlushBatchSize(),
-			DispatchShuffleSeed:     cfg.Head.EffectiveDispatchShuffleSeed(),
 			// Layer 3: claim-on-refill. The instance id (configured or auto-generated)
 			// is this replica's dispatch-claim owner; the bulk refill stamps it on each
 			// staged unit so no other replica can double-hand it. Always set, so a

@@ -14,7 +14,6 @@ import {
 import { useConfig } from "@/hooks/use-config";
 import { RunPreviewCard } from "@/components/run-preview-card";
 import { RestartRunningTasksNote } from "@/components/restart-running-tasks-note";
-import { clearTaskRestarts, useTaskRestarts } from "@/hooks/use-task-restarts";
 import { restartLettuce, useOnDaemonRestart } from "@/hooks/use-restart-required";
 import { useMetrics, useSystemMetrics } from "@/hooks/use-metrics";
 import { useClient, useApiQuery } from "@/hooks/use-api";
@@ -121,7 +120,7 @@ export function runningTasksCaption(limit: number): string {
   if (limit <= 0) {
     return "No limit: as many tasks run at once as your CPU and memory limits hold. Set a number to run fewer.";
   }
-  return `At most ${limit} task${limit === 1 ? "" : "s"} run at once, even when your CPU and memory limits hold more. A lower limit takes effect as running tasks finish.`;
+  return `At most ${limit} task${limit === 1 ? "" : "s"} run at once, even when your CPU and memory limits hold more. Applies to tasks started afterwards.`;
 }
 
 /** The sentence under the Network Bandwidth slider: what the figure holds, and what it cannot. */
@@ -425,9 +424,9 @@ function LogFolder() {
 
 export function SettingsPage() {
   const { config, isLoading, updateConfig, toast, refetch } = useConfig();
-  // Both settings refresh the preview, but only a core change can affect a running task.
+  // Bumped when a CPU setting is saved: the preview is asked again, and the
+  // note about running tasks is shown.
   const [cpuSettingsSaved, setCpuSettingsSaved] = useState(0);
-  const { tasks, coresSaved, dismiss } = useTaskRestarts("settings");
   const { metrics } = useMetrics(5000);
   const { system } = useSystemMetrics(3000);
   const { data: headsResp, refetch: refetchHeads } = useApiQuery(
@@ -618,12 +617,10 @@ export function SettingsPage() {
           displayValue={`${config.resource_limits.max_cpu_cores} / ${totalCores} cores`}
           usagePct={system?.cpu_usage_pct}
           onChange={async (v) => {
-            const saved = await updateConfig({
+            await updateConfig({
               resource_limits: { ...config.resource_limits, max_cpu_cores: v },
             });
-            if (!saved) return;
             setCpuSettingsSaved((n) => n + 1);
-            void coresSaved();
           }}
         />
         <p className="text-xs text-muted-foreground">
@@ -654,7 +651,7 @@ export function SettingsPage() {
         )}
 
         <RunPreviewCard refreshKey={cpuSettingsSaved} page="settings" />
-        {tasks.length > 0 && <RestartRunningTasksNote tasks={tasks} onDone={dismiss} />}
+        <RestartRunningTasksNote show={cpuSettingsSaved > 0} />
 
         <ResourceSlider
           label="Memory"
@@ -772,8 +769,7 @@ export function SettingsPage() {
           step={1}
           displayValue={runningTasksLimit > 0 ? `${runningTasksLimit}` : "No limit"}
           onChange={async (v) => {
-            if (!await updateConfig({ max_running_tasks: v })) return;
-            clearTaskRestarts();
+            await updateConfig({ max_running_tasks: v });
             setCpuSettingsSaved((n) => n + 1);
           }}
         />

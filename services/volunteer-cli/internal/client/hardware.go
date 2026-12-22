@@ -87,42 +87,25 @@ func DetectHardwareWithGPUs(cfg *config.Config) (*lettucev1.HardwareCapabilities
 	}
 
 	var (
-		resMu    sync.Mutex
-		cpuModel = "unknown"
+		cpuModel string
 		memMB    int32
 		diskMB   int64
 		detected []*gpudetect.GpuDetectionResult
+		gpus     []*lettucev1.GpuInfo
 	)
 
 	var wg sync.WaitGroup
 	wg.Add(4)
+	go func() { defer wg.Done(); cpuModel = runWithFallback("cpu_model", detectCPUModel, "unknown") }()
+	go func() { defer wg.Done(); memMB = runWithFallback("memory_mb", detectTotalMemoryMB, int32(0)) }()
 	go func() {
 		defer wg.Done()
-		v := runWithFallback("cpu_model", detectCPUModel, "unknown")
-		resMu.Lock()
-		cpuModel = v
-		resMu.Unlock()
+		diskMB = runWithFallback("disk_mb", func() int64 { return detectDiskAvailableMB(cfg.DataDir) }, int64(0))
 	}()
 	go func() {
 		defer wg.Done()
-		v := runWithFallback("memory_mb", detectTotalMemoryMB, int32(0))
-		resMu.Lock()
-		memMB = v
-		resMu.Unlock()
-	}()
-	go func() {
-		defer wg.Done()
-		v := runWithFallback("disk_mb", func() int64 { return detectDiskAvailableMB(cfg.DataDir) }, int64(0))
-		resMu.Lock()
-		diskMB = v
-		resMu.Unlock()
-	}()
-	go func() {
-		defer wg.Done()
-		v := runWithFallback("gpus", gpudetect.DetectGPUs, []*gpudetect.GpuDetectionResult{})
-		resMu.Lock()
-		detected = v
-		resMu.Unlock()
+		detected = runWithFallback("gpus", gpudetect.DetectGPUs, []*gpudetect.GpuDetectionResult{})
+		gpus = ApplyGPUConfig(cfg, detected)
 	}()
 
 	// Wait with an overall ceiling — individual sub-detections each have their
@@ -139,29 +122,20 @@ func DetectHardwareWithGPUs(cfg *config.Config) (*lettucev1.HardwareCapabilities
 			"timeout", gpudetect.DetectHardwareTimeout)
 	}
 
-	resMu.Lock()
-	curCPUModel := cpuModel
-	curMemMB := memMB
-	curDiskMB := diskMB
-	curDetected := detected
-	resMu.Unlock()
-
-	if curDetected == nil {
-		curDetected = []*gpudetect.GpuDetectionResult{}
-	}
-	NormalizeGPUMemory(curDetected, curMemMB)
-	gpus := ApplyGPUConfig(cfg, curDetected)
 	if gpus == nil {
 		gpus = []*lettucev1.GpuInfo{}
+	}
+	if detected == nil {
+		detected = []*gpudetect.GpuDetectionResult{}
 	}
 
 	hw := &lettucev1.HardwareCapabilities{
 		CpuCores:         int32(runtime.NumCPU()),
-		CpuModel:         curCPUModel,
+		CpuModel:         cpuModel,
 		MaxCpuCores:      int32(cfg.ResourceLimits.MaxCPUCores),
-		MemoryTotalMb:    curMemMB,
+		MemoryTotalMb:    memMB,
 		MaxMemoryMb:      int32(cfg.ResourceLimits.MaxMemoryMB),
-		DiskAvailableMb:  curDiskMB,
+		DiskAvailableMb:  diskMB,
 		MaxDiskMb:        int64(cfg.ResourceLimits.MaxDiskGB) * 1024,
 		MaxBandwidthMbps: int32(cfg.ResourceLimits.MaxBandwidthMbps),
 		Gpus:             gpus,
@@ -171,10 +145,10 @@ func DetectHardwareWithGPUs(cfg *config.Config) (*lettucev1.HardwareCapabilities
 		// on architectures without CPUID — which is how Apple Silicon (arm64) is classified.
 		Os:        runtime.GOOS,
 		CpuArch:   runtime.GOARCH,
-		CpuVendor: detectCPUVendor(curCPUModel),
+		CpuVendor: detectCPUVendor(cpuModel),
 	}
 	SetHostBudgets(hw, cfg.ResourceLimits)
-	return hw, curDetected
+	return hw, detected
 }
 
 // SetHostBudgets fills an advertisement's host budgets (TB-85) from the
@@ -261,47 +235,24 @@ func runWithFallback[T any](label string, fn func() T, fallback T) (out T) {
 // report machines eligible that the head refuses, which is the defect class this
 // belongs to (TB-21).
 func ApplyGPUConfig(cfg *config.Config, detected []*gpudetect.GpuDetectionResult) []*lettucev1.GpuInfo {
-	cards := ConfiguredGPUs(cfg, detected)
-	gpus := make([]*lettucev1.GpuInfo, 0, len(cards))
-	for _, g := range cards {
-		gpus = append(gpus, &lettucev1.GpuInfo{
-			Model:             g.Model,
-			Vendor:            g.Vendor,
-			VramMb:            g.VRAMMB,
-			MaxVramPct:        int32(g.MaxVRAMPct),
-			ComputeCapability: g.ComputeCapability,
-		})
-	}
-	return gpus
-}
-
-// ConfiguredGPUs supplies the same filtered cards to registration and the
-// executor. Keep physical addresses local, including for live config changes.
-func ConfiguredGPUs(cfg *config.Config, detected []*gpudetect.GpuDetectionResult) []*gpudetect.GpuDetectionResult {
 	if cfg.ResourceLimits.MaxGPUVRAMPct == 0 {
-		return nil
+		return []*lettucev1.GpuInfo{}
 	}
-	var gpus []*gpudetect.GpuDetectionResult
-	for i, g := range gpudetect.IndexedGPUs(detected) {
+
+	var gpus []*lettucev1.GpuInfo
+
+	for i, g := range detected {
 		maxVRAMPct := cfg.ResourceLimits.MaxGPUVRAMPct
 		disabled := false
 
 		for _, ov := range cfg.GPUOverrides {
-			// Windows registry fallback can identify a card's vendor but
-			// lacks the UUID. Never guess which card the volunteer withheld.
-			if ov.Disabled && g.Vendor == "nvidia" &&
-				strings.HasPrefix(strings.ToLower(ov.DeviceID), "nvidia:gpu-") &&
-				!strings.HasPrefix(strings.ToLower(g.DeviceID), "nvidia:gpu-") {
-				disabled = true
-				break
-			}
-			if (ov.DeviceID != "" && strings.EqualFold(ov.DeviceID, g.DeviceID)) || (ov.DeviceID == "" && ov.Index == i) {
+			if ov.Index == i {
 				if ov.Disabled {
 					disabled = true
-					break
 				} else if ov.MaxVRAMPct > 0 {
 					maxVRAMPct = ov.MaxVRAMPct
 				}
+				break
 			}
 		}
 
@@ -309,20 +260,17 @@ func ConfiguredGPUs(cfg *config.Config, detected []*gpudetect.GpuDetectionResult
 			continue
 		}
 
-		g.MaxVRAMPct = maxVRAMPct
-		gpus = append(gpus, g)
+		gpus = append(gpus, &lettucev1.GpuInfo{
+			Model:             g.Model,
+			Vendor:            g.Vendor,
+			VramMb:            g.VRAMMB,
+			MaxVramPct:        int32(maxVRAMPct),
+			ComputeCapability: g.ComputeCapability,
+		})
+	}
+
+	if gpus == nil {
+		return []*lettucev1.GpuInfo{}
 	}
 	return gpus
-}
-
-// NormalizeGPUMemory fills missing Apple unified memory before applying a volunteer's GPU share.
-func NormalizeGPUMemory(detected []*gpudetect.GpuDetectionResult, memoryMB int32) {
-	// Apple Silicon uses unified memory (gpu_darwin.go reports VRAMMB == 0).
-	// Backfill physical unified memory so min_gpu_vram_mb and max_gpu_vram_pct
-	// work for macOS Metal leaves without changing parseSystemProfilerGPUs.
-	for _, g := range detected {
-		if g != nil && strings.EqualFold(g.Vendor, "apple") && g.VRAMMB <= 0 && memoryMB > 0 {
-			g.VRAMMB = memoryMB
-		}
-	}
 }

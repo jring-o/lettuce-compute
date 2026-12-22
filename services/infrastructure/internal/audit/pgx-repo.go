@@ -279,12 +279,12 @@ func (r *PgxAuditsRepository) Enqueue(ctx context.Context, a *Audit) error {
 	return nil
 }
 
-// Claim atomically claims the oldest QUEUED job matching the runner's hardware class
-// and shared file support, respecting MaxConcurrentClaims per runner. The lease is
+// Claim atomically claims the oldest QUEUED job the runner is eligible for (required_hr_class
+// NULL or equal to runnerHRClass), respecting MaxConcurrentClaims per runner. The lease is
 // computed in-SQL as now() + max(unit deadline_seconds, LeaseFloor). The SKIP LOCKED subquery
 // is the claim-queue idiom: two concurrent runners get two different jobs. Returns (nil, nil)
 // when nothing is claimable (no eligible job, or the runner is at its concurrency cap).
-func (r *PgxAuditsRepository) Claim(ctx context.Context, runnerID types.ID, runnerHRClass string, supportsSharedArtifacts bool) (*Audit, error) {
+func (r *PgxAuditsRepository) Claim(ctx context.Context, runnerID types.ID, runnerHRClass string) (*Audit, error) {
 	leaseFloorSecs := int(LeaseFloor.Seconds())
 	// The lease derives from the claimed row's own unit deadline, read via a correlated
 	// scalar subquery rather than an UPDATE ... FROM join — a join would put work_units in
@@ -317,7 +317,6 @@ func (r *PgxAuditsRepository) Claim(ctx context.Context, runnerID types.ID, runn
 			SELECT c.id FROM result_audits c
 			WHERE c.status = 'QUEUED'
 			  AND (c.required_hr_class IS NULL OR c.required_hr_class = $2)
-			  AND ($5::boolean OR c.execution_snapshot->'shared_artifacts'->0 IS NULL)
 			  AND (c.confirms_audit_id IS NULL OR (
 				NOT EXISTS (
 					SELECT 1 FROM result_audits root
@@ -344,7 +343,7 @@ func (r *PgxAuditsRepository) Claim(ctx context.Context, runnerID types.ID, runn
 			WHERE h.claimed_by = $1 AND h.status = 'CLAIMED'
 		  ) < $4
 		RETURNING `+auditColumns,
-		runnerID, runnerHRClass, leaseFloorSecs, MaxConcurrentClaims, supportsSharedArtifacts,
+		runnerID, runnerHRClass, leaseFloorSecs, MaxConcurrentClaims,
 	)
 	claimed, err := scanAudit(row)
 	if err != nil {

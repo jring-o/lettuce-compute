@@ -21,19 +21,6 @@ func probRes(subject string, score int) *result.Result {
 	return r
 }
 
-func TestSingleResultRespectsTrustAndStanding(t *testing.T) {
-	candidates := []*result.Result{probRes("paused", 99), subjRes("first", 4), subjRes("second", 10)}
-	policy := RedundancyPolicy{MinQuorum: 1, TargetCopies: 1, MinTrustedCorroborators: 1, TrustFloor: 10}
-	pending, selected := DecisionResults(leaf.ComparisonNone, policy, candidates, candidates)
-	if len(pending) != 1 || len(selected) != 1 || selected[0] != candidates[2] || pending[0] != selected[0] {
-		t.Fatal("expected only the trusted, countable candidate to vote")
-	}
-	pending, selected = DecisionResults(leaf.ComparisonNone, policy, candidates[:2], candidates[:2])
-	if len(pending) != 2 || len(selected) != 0 {
-		t.Fatal("an ineligible attempt must not be selected")
-	}
-}
-
 func TestStandingCountable(t *testing.T) {
 	if !StandingCountable(&result.Result{}) {
 		t.Error("nil StandingAtSubmit (legacy row) should be countable")

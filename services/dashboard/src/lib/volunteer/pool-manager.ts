@@ -4,7 +4,6 @@ import type { VolunteerIdentity } from "./identity";
 import { bytesToBase64 } from "./identity";
 import { createVolunteerClient } from "./client";
 import type { VolunteerClient } from "./client";
-import { RequestTooLargeError, resultRequest } from "./request-limit";
 import type {
   WorkUnitResponse,
   WorkerToMainMessage,
@@ -18,9 +17,6 @@ export interface PoolManagerOptions {
   leafIds?: string[];
   gpuEnabled: boolean;
   onProgress?: (stats: PoolStats) => void;
-  // Called with the reason when a work unit fails in its worker or its result
-  // cannot be submitted. A worker that crashes without a message is not reported.
-  onWorkUnitFailed?: (workUnitId: string, message: string) => void;
 }
 
 export interface PoolStats {
@@ -183,9 +179,6 @@ export class PoolManager {
         console.error("[Lettuce Worker Error]", msg.message, msg.fatal ? "(fatal)" : "(non-fatal)");
         if (msg.fatal) {
           this.stats.failedWorkUnits++;
-          if (ws.currentWorkUnit) {
-            this.options.onWorkUnitFailed?.(ws.currentWorkUnit.work_unit_id, msg.message);
-          }
         }
         ws.busy = false;
         ws.currentWorkUnit = null;
@@ -206,23 +199,19 @@ export class PoolManager {
   ): Promise<void> {
     const wu = ws.currentWorkUnit;
     if (wu) {
-      // Submit result to server. A result whose request would exceed the
-      // head's limit is never sent; the unit counts as failed like any other
-      // that cannot complete, and the pool moves on to the next one.
+      // Submit result to server.
       try {
         const outputBase64 = bytesToBase64(new Uint8Array(msg.output));
-        await this.client.submitResult(
-          resultRequest(wu.work_unit_id, outputBase64, msg.checksum, msg.exitCode, msg.metrics)
-        );
+        await this.client.submitResult({
+          work_unit_id: wu.work_unit_id,
+          output_data: outputBase64,
+          output_checksum: msg.checksum,
+          exit_code: msg.exitCode,
+          metrics: msg.metrics,
+        });
         this.stats.completedWorkUnits++;
-      } catch (err) {
+      } catch {
         this.stats.failedWorkUnits++;
-        const reason =
-          err instanceof RequestTooLargeError
-            ? `Result not submitted: ${err.message}`
-            : `Result submission failed: ${err instanceof Error ? err.message : String(err)}`;
-        console.error("[Lettuce Submit Error]", reason);
-        this.options.onWorkUnitFailed?.(wu.work_unit_id, reason);
       }
 
       if (ws.startedAt) {

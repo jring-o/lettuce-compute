@@ -29,30 +29,15 @@ func WorkUnitFromProto(a *lettucev1.WorkUnitAssignment) *WorkUnit {
 	}
 
 	if spec := a.GetExecutionSpec(); spec != nil {
-		var files []SharedArtifact
-		if pbArts := spec.GetSharedArtifacts(); len(pbArts) > 0 {
-			files = make([]SharedArtifact, len(pbArts))
-			for i, ma := range pbArts {
-				files[i] = SharedArtifact{
-					Name:      ma.GetName(),
-					URL:       ma.GetUrl(),
-					SHA256:    ma.GetSha256(),
-					SizeBytes: ma.GetSizeBytes(),
-				}
-			}
-		}
 		wu.ExecutionSpec = ExecutionSpec{
-			Binaries:             spec.GetBinaries(),
-			BinaryChecksums:      spec.GetBinaryChecksums(),
-			SharedArtifacts:      files,
-			Image:                spec.GetImage(),
-			GPURequired:          spec.GetGpuRequired(),
-			GPUType:              spec.GetGpuType(),
-			MinGPUVRAMMB:         spec.GetMinGpuVramMb(),
-			GPUComputeCapability: spec.GetGpuComputeCapability(),
-			MaxMemoryMB:          spec.GetMaxMemoryMb(),
-			MaxDiskMB:            spec.GetMaxDiskMb(),
-			NetworkAccess:        spec.GetNetworkAccess(),
+			Binaries:        spec.GetBinaries(),
+			BinaryChecksums: spec.GetBinaryChecksums(),
+			Image:           spec.GetImage(),
+			GPURequired:     spec.GetGpuRequired(),
+			GPUType:         spec.GetGpuType(),
+			MaxMemoryMB:     spec.GetMaxMemoryMb(),
+			MaxDiskMB:       spec.GetMaxDiskMb(),
+			NetworkAccess:   spec.GetNetworkAccess(),
 		}
 	}
 

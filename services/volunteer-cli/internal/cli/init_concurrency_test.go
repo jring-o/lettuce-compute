@@ -14,12 +14,6 @@ import (
 // An earlier init scaled a task count to the CPU cores, which let the daemon
 // run several memory-bound containers at once and oversubscribe RAM.
 func TestInitNonInteractive_DoesNotAutoScaleConcurrency(t *testing.T) {
-	oldProbe := detectGPUsFunc
-	detectGPUsFunc = func() []*rtdetect.GpuDetectionResult {
-		t.Fatal("non-interactive init probed GPUs to propose disk space")
-		return nil
-	}
-	t.Cleanup(func() { detectGPUsFunc = oldProbe })
 	dir := t.TempDir()
 	cfgFile := filepath.Join(dir, "config.yaml")
 

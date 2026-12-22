@@ -2,12 +2,7 @@ package cli
 
 import (
 	"context"
-	"github.com/lettuce-compute/volunteer-cli/internal/config"
-	"github.com/lettuce-compute/volunteer-cli/internal/daemon"
-	"github.com/lettuce-compute/volunteer-cli/internal/runtime"
 	"log/slog"
-	goruntime "runtime"
-	"slices"
 	"testing"
 	"time"
 
@@ -22,7 +17,6 @@ func quietLogger() *slog.Logger { return slog.New(slog.DiscardHandler) }
 // per-call response/error slices (index by call count; past the end it returns a
 // benign default). It records requests and call counts for assertions.
 type fakeAuditClient struct {
-	lastClaim  *lettucev1.ClaimAuditJobRequest
 	claimResps []*lettucev1.ClaimAuditJobResponse
 	claimErrs  []error
 	claimCalls int
@@ -32,8 +26,7 @@ type fakeAuditClient struct {
 	submitCalls int
 }
 
-func (f *fakeAuditClient) ClaimAuditJob(_ context.Context, req *lettucev1.ClaimAuditJobRequest) (*lettucev1.ClaimAuditJobResponse, error) {
-	f.lastClaim = req
+func (f *fakeAuditClient) ClaimAuditJob(_ context.Context, _ *lettucev1.ClaimAuditJobRequest) (*lettucev1.ClaimAuditJobResponse, error) {
 	i := f.claimCalls
 	f.claimCalls++
 	if i < len(f.claimErrs) && f.claimErrs[i] != nil {
@@ -200,9 +193,6 @@ func TestAuditRunnerOnceEmptyQueueExits(t *testing.T) {
 	if f.claimCalls != 1 {
 		t.Errorf("claim called %d times, want 1", f.claimCalls)
 	}
-	if !f.lastClaim.GetSupportsSharedArtifacts() {
-		t.Error("audit claim omitted shared file support")
-	}
 }
 
 // A claim refused with PermissionDenied (not a registered runner) is terminal.
@@ -290,63 +280,5 @@ func TestTruncateForWire(t *testing.T) {
 	}
 	if got := truncateForWire(string(long), maxErrorMessageBytes); len(got) != maxErrorMessageBytes {
 		t.Errorf("len = %d, want %d", len(got), maxErrorMessageBytes)
-	}
-}
-
-type auditTrustProbe struct {
-	runtime.Runtime
-	prepared bool
-}
-
-func (p *auditTrustProbe) Name() string                            { return "native" }
-func (p *auditTrustProbe) CanHandle(_ *runtime.ExecutionSpec) bool { return true }
-func (p *auditTrustProbe) Prepare(ctx context.Context, wu *runtime.WorkUnit) (*runtime.PrepareResult, error) {
-	p.prepared = true
-	return nil, context.Canceled
-}
-func TestAuditRejectsUntrustedRuntimeBeforePrepare(t *testing.T) {
-	probe := &auditTrustProbe{}
-	reg := daemon.NewRuntimeRegistry()
-	reg.Register(probe)
-	cl := &fakeAuditClient{}
-	runner := auditRunner{client: cl, registry: reg, logger: quietLogger()}
-	job := &lettucev1.AuditJob{AuditId: "check", LeaseExpiresUnix: time.Now().Add(time.Hour).Unix(),
-		Assignment: &lettucev1.WorkUnitAssignment{WorkUnitId: "work", Runtime: "NATIVE", ExecutionSpec: &lettucev1.ExecutionSpec{GpuRequired: true}}}
-	runner.processJob(t.Context(), job)
-	if probe.prepared || cl.submitCalls != 1 || !cl.submitReqs[0].ExecutionFailed {
-		t.Fatalf("untrusted audit reached Prepare=%t", probe.prepared)
-	}
-}
-
-func TestAuditGPUInventoryFollowsSelectedHead(t *testing.T) {
-	cfg := config.Defaults()
-	cfg.Servers = []config.ServerConfig{{TrustedRuntimes: []string{"CONTAINER"}}, {TrustedRuntimes: []string{"NATIVE"}}}
-	cfg.ResourceLimits.MaxGPUVRAMPct = 75
-	registry := daemon.NewRuntimeRegistry()
-	cr := runtime.NewContainerRuntimeWithClient(t.TempDir(), quietLogger(), nil)
-	cr.SetGPUPlatformForTest("linux")
-	cr.SetBackend(runtime.BackendDocker)
-	registry.Register(cr)
-	nr := runtime.NewNativeRuntime(t.TempDir(), quietLogger())
-	registry.Register(nr)
-	detected := []*runtime.GpuDetectionResult{{Vendor: "nvidia", DeviceID: "nvidia:GPU-audit", VRAMMB: 32768, ComputeCapability: "8.6"}}
-	devices := configureAuditGPUs(registry, cfg, detected)
-	spec := runtime.ExecutionSpec{GPURequired: true, GPUType: "NVIDIA", MinGPUVRAMMB: 24576, GPUComputeCapability: "8.6"}
-	if len(devices) != 1 || !slices.Equal(devices[0].SupportedRuntimes, []string{"CONTAINER"}) || !cr.CanRunGPU(spec, true) || nr.CanRunGPU(spec, true) {
-		t.Fatal("audit ignored selected head's grants or failed to initialize container inventory")
-	}
-	if goruntime.GOOS == "linux" || goruntime.GOOS == "windows" {
-		cfg.Servers[0].TrustedRuntimes = []string{"NATIVE", "CONTAINER"}
-		devices = configureAuditGPUs(registry, cfg, detected)
-		if !slices.Contains(devices[0].SupportedRuntimes, "NATIVE") || !nr.CanRunGPU(spec, true) {
-			t.Fatal("trusted native audit has no usable device")
-		}
-		if err := nr.RestoreGPU(t.Context(), "running", spec, "nvidia:GPU-audit", 24576); err != nil {
-			t.Fatal(err)
-		}
-		if cr.CanRunGPU(spec, true) {
-			t.Error("audit runtimes did not share their GPU reservations")
-		}
-		nr.ReleaseGPU("running")
 	}
 }

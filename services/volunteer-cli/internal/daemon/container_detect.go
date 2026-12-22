@@ -623,7 +623,7 @@ func MachineSizeFor(rl config.ResourceLimits) (cpus, memMB, diskGB int) {
 
 // constructContainerRuntime is the production construction step: the backend
 // connection plus every knob start-up applies (BG-16 booked disk clamp, BG-13
-// hardening, Podman's GPU readiness). The memory ceiling is
+// hardening, the GPU list, Podman's GPU readiness). The memory ceiling is
 // applied by Build (applyContainerMemoryBudget) once the engine's VM size is
 // known, so it is not set here.
 func (f *ContainerRuntimeFactory) constructContainerRuntime(backend runtime.BackendInfo) (runtime.Runtime, error) {
@@ -635,6 +635,9 @@ func (f *ContainerRuntimeFactory) constructContainerRuntime(backend runtime.Back
 	cr.SetMaxGPUVRAMPct(f.cfg.ResourceLimits.MaxGPUVRAMPct)
 	cr.SetDiskCeilingMB(f.cfg.ResourceLimits.MaxDiskGB * 1024)
 	cr.SetHardeningConfig(f.cfg.ResourceLimits.MaxPids, f.cfg.ContainerCapAdd, f.cfg.ContainerGPURelaxUser)
+	if gpus := runtime.DetectGPUs(); len(gpus) > 0 {
+		cr.SetGPUs(gpus)
+	}
 	if backend.Backend == runtime.BackendPodman {
 		runtime.EnsurePodmanGPUReady(f.logger)
 	}
@@ -869,18 +872,7 @@ func (d *Daemon) RedetectContainerRuntime(ctx context.Context, forceMachineSetup
 // runtime present at start (#58, #60); then every head is flagged for
 // re-registration and the no-runnable-leaf verdict is re-evaluated (TB-60).
 func (d *Daemon) registerContainerRuntime(ctx context.Context, rt runtime.Runtime, backend runtime.BackendInfo) {
-	d.wireArtifactBudget(rt)
-	d.wireGPUReservations(rt)
-	// The engine may still run a GPU container from before the daemon
-	// started. Keep its card, until the engine removes it, before the new
-	// runtime can be given work.
-	if cr, ok := rt.(*runtime.ContainerRuntime); ok && cr != nil && d.IsRunning() && d.slotManager != nil && d.prefetchQueue != nil {
-		if d.protectStrandedGPUContainers(ctx, cr, d.ownedWorkUnitIDs()) {
-			d.persistActiveTasks()
-		}
-	}
 	d.runtimeRegistry.Register(rt)
-	d.refreshGPUInventory()
 	// The runtime was built with the start-up memory ceiling; give it the
 	// daemon's live memory budget (TB-79). Its CPU comes with each unit's
 	// grant.
@@ -1110,7 +1102,6 @@ func (d *Daemon) retireContainerRuntime(backend runtime.BackendInfo, errText str
 	d.containerOutage = &containerOutage{since: time.Now(), backend: backend, err: errText}
 	d.containerOutageMu.Unlock()
 
-	d.refreshGPUInventory()
 	d.markRuntimesChanged()
 	d.refreshRuntimeBlocked()
 

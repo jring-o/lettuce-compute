@@ -62,8 +62,8 @@ func graceStartedUnit(t *testing.T, pool *pgxpool.Pool, grpcClient lettucev1.Vol
 
 	execCfg := leaf.ExecutionConfig{
 		Runtime:         "NATIVE",
-		Binaries:        map[string]string{"linux_amd64": "https://example.com/bin/linux-amd64"},
-		BinaryChecksums: map[string]string{"linux_amd64": "0000000000000000000000000000000000000000000000000000000000000000"},
+		Binaries:        map[string]string{"linux-amd64": "https://example.com/bin/linux-amd64"},
+		BinaryChecksums: map[string]string{"linux-amd64": "0000000000000000000000000000000000000000000000000000000000000000"},
 		GPUType:         "ANY",
 		MaxMemoryMB:     4096,
 		MaxDiskMB:       10240,
@@ -115,7 +115,6 @@ func graceStartedUnit(t *testing.T, pool *pgxpool.Pool, grpcClient lettucev1.Vol
 		PublicKey:   pubKey,
 		DisplayName: "E2E Grace Volunteer",
 		Hardware: &lettucev1.HardwareCapabilities{
-			Os: "linux", CpuArch: "amd64",
 			CpuCores: 8, CpuModel: "Test CPU", MaxCpuCores: 4, MemoryTotalMb: 16384, MaxMemoryMb: 8192,
 		},
 		AvailableRuntimes: []string{"NATIVE"},

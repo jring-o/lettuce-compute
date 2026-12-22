@@ -531,12 +531,9 @@ type RequestWorkUnitRequest struct {
 	// REFUSED (FailedPrecondition, pinned "unknown or revoked host id" prefix) — the
 	// client should re-register to acquire a valid id. Signed under the identity key
 	// via the request signature.
-	HostId string `protobuf:"bytes,8,opt,name=host_id,json=hostId,proto3" json:"host_id,omitempty"`
-	// This requester can fetch and verify every file in ExecutionSpec.shared_artifacts
-	// before execution. Omission limits this request to programs without those files.
-	SupportsSharedArtifacts bool `protobuf:"varint,9,opt,name=supports_shared_artifacts,json=supportsSharedArtifacts,proto3" json:"supports_shared_artifacts,omitempty"`
-	unknownFields           protoimpl.UnknownFields
-	sizeCache               protoimpl.SizeCache
+	HostId        string `protobuf:"bytes,8,opt,name=host_id,json=hostId,proto3" json:"host_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *RequestWorkUnitRequest) Reset() {
@@ -623,13 +620,6 @@ func (x *RequestWorkUnitRequest) GetHostId() string {
 		return x.HostId
 	}
 	return ""
-}
-
-func (x *RequestWorkUnitRequest) GetSupportsSharedArtifacts() bool {
-	if x != nil {
-		return x.SupportsSharedArtifacts
-	}
-	return false
 }
 
 type RequestWorkUnitResponse struct {
@@ -1066,16 +1056,11 @@ func (x *SubmitResultResponse) GetMessage() string {
 // clears the reservation column, writes the active assignment history row, and
 // starts the deadline clock (assigned_at = now).
 type StartWorkRequest struct {
-	state       protoimpl.MessageState `protogen:"open.v1"`
-	WorkUnitId  string                 `protobuf:"bytes,1,opt,name=work_unit_id,json=workUnitId,proto3" json:"work_unit_id,omitempty"`
-	VolunteerId string                 `protobuf:"bytes,2,opt,name=volunteer_id,json=volunteerId,proto3" json:"volunteer_id,omitempty"`
-	// Omit for no files. Otherwise send the raw SHA-256 of the local file
-	// count followed, in assignment order, by each name, URL, lowercase
-	// sha256 string, and size_bytes. Prefix each UTF-8 string with its
-	// byte length. Encode count, lengths, and sizes as big-endian uint64.
-	SharedArtifactsSha256 []byte `protobuf:"bytes,3,opt,name=shared_artifacts_sha256,json=sharedArtifactsSha256,proto3" json:"shared_artifacts_sha256,omitempty"`
-	unknownFields         protoimpl.UnknownFields
-	sizeCache             protoimpl.SizeCache
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	WorkUnitId    string                 `protobuf:"bytes,1,opt,name=work_unit_id,json=workUnitId,proto3" json:"work_unit_id,omitempty"`
+	VolunteerId   string                 `protobuf:"bytes,2,opt,name=volunteer_id,json=volunteerId,proto3" json:"volunteer_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *StartWorkRequest) Reset() {
@@ -1120,13 +1105,6 @@ func (x *StartWorkRequest) GetVolunteerId() string {
 		return x.VolunteerId
 	}
 	return ""
-}
-
-func (x *StartWorkRequest) GetSharedArtifactsSha256() []byte {
-	if x != nil {
-		return x.SharedArtifactsSha256
-	}
-	return nil
 }
 
 type StartWorkResponse struct {
@@ -1182,16 +1160,12 @@ func (x *StartWorkResponse) GetMessage() string {
 }
 
 type SaveCheckpointRequest struct {
-	state          protoimpl.MessageState `protogen:"open.v1"`
-	WorkUnitId     string                 `protobuf:"bytes,1,opt,name=work_unit_id,json=workUnitId,proto3" json:"work_unit_id,omitempty"`
-	VolunteerId    string                 `protobuf:"bytes,2,opt,name=volunteer_id,json=volunteerId,proto3" json:"volunteer_id,omitempty"`
-	PublicKey      string                 `protobuf:"bytes,3,opt,name=public_key,json=publicKey,proto3" json:"public_key,omitempty"`
-	CheckpointData []byte                 `protobuf:"bytes,4,opt,name=checkpoint_data,json=checkpointData,proto3" json:"checkpoint_data,omitempty"` // opaque blob, max size configurable (default 100 MB)
-	// Must be greater than the latest sequence the head stores for this
-	// volunteer's copy of the work unit. Otherwise the head answers
-	// ALREADY_EXISTS with an ErrorInfo detail (reason
-	// CHECKPOINT_SEQUENCE_STALE) whose metadata "latest_sequence" holds it.
-	CheckpointSequence int32 `protobuf:"varint,5,opt,name=checkpoint_sequence,json=checkpointSequence,proto3" json:"checkpoint_sequence,omitempty"`
+	state              protoimpl.MessageState `protogen:"open.v1"`
+	WorkUnitId         string                 `protobuf:"bytes,1,opt,name=work_unit_id,json=workUnitId,proto3" json:"work_unit_id,omitempty"`
+	VolunteerId        string                 `protobuf:"bytes,2,opt,name=volunteer_id,json=volunteerId,proto3" json:"volunteer_id,omitempty"`
+	PublicKey          string                 `protobuf:"bytes,3,opt,name=public_key,json=publicKey,proto3" json:"public_key,omitempty"`
+	CheckpointData     []byte                 `protobuf:"bytes,4,opt,name=checkpoint_data,json=checkpointData,proto3" json:"checkpoint_data,omitempty"`              // opaque blob, max size configurable (default 100 MB)
+	CheckpointSequence int32                  `protobuf:"varint,5,opt,name=checkpoint_sequence,json=checkpointSequence,proto3" json:"checkpoint_sequence,omitempty"` // must be > current sequence for this work unit
 	unknownFields      protoimpl.UnknownFields
 	sizeCache          protoimpl.SizeCache
 }
@@ -1608,9 +1582,6 @@ type GpuInfo struct {
 	VramMb            int32                  `protobuf:"varint,3,opt,name=vram_mb,json=vramMb,proto3" json:"vram_mb,omitempty"`
 	MaxVramPct        int32                  `protobuf:"varint,4,opt,name=max_vram_pct,json=maxVramPct,proto3" json:"max_vram_pct,omitempty"`
 	ComputeCapability string                 `protobuf:"bytes,5,opt,name=compute_capability,json=computeCapability,proto3" json:"compute_capability,omitempty"`
-	// Runtimes that can bind this specific enabled device. No entries means
-	// the client cannot guarantee placement. Runtime trust is checked separately.
-	SupportedRuntimes []string `protobuf:"bytes,6,rep,name=supported_runtimes,json=supportedRuntimes,proto3" json:"supported_runtimes,omitempty"`
 	unknownFields     protoimpl.UnknownFields
 	sizeCache         protoimpl.SizeCache
 }
@@ -1678,13 +1649,6 @@ func (x *GpuInfo) GetComputeCapability() string {
 		return x.ComputeCapability
 	}
 	return ""
-}
-
-func (x *GpuInfo) GetSupportedRuntimes() []string {
-	if x != nil {
-		return x.SupportedRuntimes
-	}
-	return nil
 }
 
 type ExecutionMetadata struct {
@@ -1834,15 +1798,8 @@ type ExecutionSpec struct {
 	// runtime leafs a checksum is REQUIRED for every binaries entry; for
 	// wasm/viz/container it is optional but verified when present.
 	BinaryChecksums map[string]string `protobuf:"bytes,8,rep,name=binary_checksums,json=binaryChecksums,proto3" json:"binary_checksums,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
-	// Immutable named inputs shared across work units. The client verifies
-	// the size and SHA-256 before exposing each file read-only.
-	SharedArtifacts []*SharedArtifact `protobuf:"bytes,9,rep,name=shared_artifacts,json=sharedArtifacts,proto3" json:"shared_artifacts,omitempty"`
-	// Match the same physical card at dispatch, local admission and resume.
-	// Its configured VRAM allowance must cover the minimum.
-	MinGpuVramMb         int32  `protobuf:"varint,10,opt,name=min_gpu_vram_mb,json=minGpuVramMb,proto3" json:"min_gpu_vram_mb,omitempty"`
-	GpuComputeCapability string `protobuf:"bytes,11,opt,name=gpu_compute_capability,json=gpuComputeCapability,proto3" json:"gpu_compute_capability,omitempty"`
-	unknownFields        protoimpl.UnknownFields
-	sizeCache            protoimpl.SizeCache
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *ExecutionSpec) Reset() {
@@ -1931,95 +1888,6 @@ func (x *ExecutionSpec) GetBinaryChecksums() map[string]string {
 	return nil
 }
 
-func (x *ExecutionSpec) GetSharedArtifacts() []*SharedArtifact {
-	if x != nil {
-		return x.SharedArtifacts
-	}
-	return nil
-}
-
-func (x *ExecutionSpec) GetMinGpuVramMb() int32 {
-	if x != nil {
-		return x.MinGpuVramMb
-	}
-	return 0
-}
-
-func (x *ExecutionSpec) GetGpuComputeCapability() string {
-	if x != nil {
-		return x.GpuComputeCapability
-	}
-	return ""
-}
-
-type SharedArtifact struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Name          string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`                             // safe, single-segment file name
-	Url           string                 `protobuf:"bytes,2,opt,name=url,proto3" json:"url,omitempty"`                               // HTTPS download URL
-	Sha256        string                 `protobuf:"bytes,3,opt,name=sha256,proto3" json:"sha256,omitempty"`                         // required 64-char lowercase hex SHA-256 digest
-	SizeBytes     int64                  `protobuf:"varint,4,opt,name=size_bytes,json=sizeBytes,proto3" json:"size_bytes,omitempty"` // optional expected byte size (0 = bounded by DefaultMaxSharedArtifactBytes)
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *SharedArtifact) Reset() {
-	*x = SharedArtifact{}
-	mi := &file_proto_lettuce_v1_volunteer_proto_msgTypes[21]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *SharedArtifact) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*SharedArtifact) ProtoMessage() {}
-
-func (x *SharedArtifact) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_lettuce_v1_volunteer_proto_msgTypes[21]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use SharedArtifact.ProtoReflect.Descriptor instead.
-func (*SharedArtifact) Descriptor() ([]byte, []int) {
-	return file_proto_lettuce_v1_volunteer_proto_rawDescGZIP(), []int{21}
-}
-
-func (x *SharedArtifact) GetName() string {
-	if x != nil {
-		return x.Name
-	}
-	return ""
-}
-
-func (x *SharedArtifact) GetUrl() string {
-	if x != nil {
-		return x.Url
-	}
-	return ""
-}
-
-func (x *SharedArtifact) GetSha256() string {
-	if x != nil {
-		return x.Sha256
-	}
-	return ""
-}
-
-func (x *SharedArtifact) GetSizeBytes() int64 {
-	if x != nil {
-		return x.SizeBytes
-	}
-	return 0
-}
-
 // LeafResourceRequirements is what a leaf demands of a MACHINE, as distinct from
 // ExecutionSpec's per-unit sandbox limits. Dispatch matches these against the
 // volunteer's advertised resource_limits (min_disk_mb against max_disk_gb*1024,
@@ -2068,7 +1936,7 @@ type LeafResourceRequirements struct {
 
 func (x *LeafResourceRequirements) Reset() {
 	*x = LeafResourceRequirements{}
-	mi := &file_proto_lettuce_v1_volunteer_proto_msgTypes[22]
+	mi := &file_proto_lettuce_v1_volunteer_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2080,7 +1948,7 @@ func (x *LeafResourceRequirements) String() string {
 func (*LeafResourceRequirements) ProtoMessage() {}
 
 func (x *LeafResourceRequirements) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_lettuce_v1_volunteer_proto_msgTypes[22]
+	mi := &file_proto_lettuce_v1_volunteer_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2093,7 +1961,7 @@ func (x *LeafResourceRequirements) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LeafResourceRequirements.ProtoReflect.Descriptor instead.
 func (*LeafResourceRequirements) Descriptor() ([]byte, []int) {
-	return file_proto_lettuce_v1_volunteer_proto_rawDescGZIP(), []int{22}
+	return file_proto_lettuce_v1_volunteer_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *LeafResourceRequirements) GetMinDiskMb() int64 {
@@ -2153,7 +2021,7 @@ type GetHeadInfoRequest struct {
 
 func (x *GetHeadInfoRequest) Reset() {
 	*x = GetHeadInfoRequest{}
-	mi := &file_proto_lettuce_v1_volunteer_proto_msgTypes[23]
+	mi := &file_proto_lettuce_v1_volunteer_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2165,7 +2033,7 @@ func (x *GetHeadInfoRequest) String() string {
 func (*GetHeadInfoRequest) ProtoMessage() {}
 
 func (x *GetHeadInfoRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_lettuce_v1_volunteer_proto_msgTypes[23]
+	mi := &file_proto_lettuce_v1_volunteer_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2178,7 +2046,7 @@ func (x *GetHeadInfoRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetHeadInfoRequest.ProtoReflect.Descriptor instead.
 func (*GetHeadInfoRequest) Descriptor() ([]byte, []int) {
-	return file_proto_lettuce_v1_volunteer_proto_rawDescGZIP(), []int{23}
+	return file_proto_lettuce_v1_volunteer_proto_rawDescGZIP(), []int{22}
 }
 
 type GetHeadInfoResponse struct {
@@ -2194,7 +2062,7 @@ type GetHeadInfoResponse struct {
 
 func (x *GetHeadInfoResponse) Reset() {
 	*x = GetHeadInfoResponse{}
-	mi := &file_proto_lettuce_v1_volunteer_proto_msgTypes[24]
+	mi := &file_proto_lettuce_v1_volunteer_proto_msgTypes[23]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2206,7 +2074,7 @@ func (x *GetHeadInfoResponse) String() string {
 func (*GetHeadInfoResponse) ProtoMessage() {}
 
 func (x *GetHeadInfoResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_lettuce_v1_volunteer_proto_msgTypes[24]
+	mi := &file_proto_lettuce_v1_volunteer_proto_msgTypes[23]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2219,7 +2087,7 @@ func (x *GetHeadInfoResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetHeadInfoResponse.ProtoReflect.Descriptor instead.
 func (*GetHeadInfoResponse) Descriptor() ([]byte, []int) {
-	return file_proto_lettuce_v1_volunteer_proto_rawDescGZIP(), []int{24}
+	return file_proto_lettuce_v1_volunteer_proto_rawDescGZIP(), []int{23}
 }
 
 func (x *GetHeadInfoResponse) GetName() string {
@@ -2279,16 +2147,13 @@ type LeafInfo struct {
 	// Machine requirements dispatch gates on. Absent (nil) from a pre-TB-15 head,
 	// which the client must read as "unknown", not as "no requirement".
 	ResourceRequirements *LeafResourceRequirements `protobuf:"bytes,13,opt,name=resource_requirements,json=resourceRequirements,proto3" json:"resource_requirements,omitempty"`
-	// Some queued copies use an earlier program. The current spec alone
-	// cannot rule out a match. Request one copy and check its actual spec.
-	HasPinnedAlternatives bool `protobuf:"varint,14,opt,name=has_pinned_alternatives,json=hasPinnedAlternatives,proto3" json:"has_pinned_alternatives,omitempty"`
-	unknownFields         protoimpl.UnknownFields
-	sizeCache             protoimpl.SizeCache
+	unknownFields        protoimpl.UnknownFields
+	sizeCache            protoimpl.SizeCache
 }
 
 func (x *LeafInfo) Reset() {
 	*x = LeafInfo{}
-	mi := &file_proto_lettuce_v1_volunteer_proto_msgTypes[25]
+	mi := &file_proto_lettuce_v1_volunteer_proto_msgTypes[24]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2300,7 +2165,7 @@ func (x *LeafInfo) String() string {
 func (*LeafInfo) ProtoMessage() {}
 
 func (x *LeafInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_lettuce_v1_volunteer_proto_msgTypes[25]
+	mi := &file_proto_lettuce_v1_volunteer_proto_msgTypes[24]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2313,7 +2178,7 @@ func (x *LeafInfo) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LeafInfo.ProtoReflect.Descriptor instead.
 func (*LeafInfo) Descriptor() ([]byte, []int) {
-	return file_proto_lettuce_v1_volunteer_proto_rawDescGZIP(), []int{25}
+	return file_proto_lettuce_v1_volunteer_proto_rawDescGZIP(), []int{24}
 }
 
 func (x *LeafInfo) GetId() string {
@@ -2407,13 +2272,6 @@ func (x *LeafInfo) GetResourceRequirements() *LeafResourceRequirements {
 	return nil
 }
 
-func (x *LeafInfo) GetHasPinnedAlternatives() bool {
-	if x != nil {
-		return x.HasPinnedAlternatives
-	}
-	return false
-}
-
 type AbandonWorkUnitRequest struct {
 	state       protoimpl.MessageState `protogen:"open.v1"`
 	WorkUnitId  string                 `protobuf:"bytes,1,opt,name=work_unit_id,json=workUnitId,proto3" json:"work_unit_id,omitempty"`
@@ -2433,7 +2291,7 @@ type AbandonWorkUnitRequest struct {
 
 func (x *AbandonWorkUnitRequest) Reset() {
 	*x = AbandonWorkUnitRequest{}
-	mi := &file_proto_lettuce_v1_volunteer_proto_msgTypes[26]
+	mi := &file_proto_lettuce_v1_volunteer_proto_msgTypes[25]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2445,7 +2303,7 @@ func (x *AbandonWorkUnitRequest) String() string {
 func (*AbandonWorkUnitRequest) ProtoMessage() {}
 
 func (x *AbandonWorkUnitRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_lettuce_v1_volunteer_proto_msgTypes[26]
+	mi := &file_proto_lettuce_v1_volunteer_proto_msgTypes[25]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2458,7 +2316,7 @@ func (x *AbandonWorkUnitRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AbandonWorkUnitRequest.ProtoReflect.Descriptor instead.
 func (*AbandonWorkUnitRequest) Descriptor() ([]byte, []int) {
-	return file_proto_lettuce_v1_volunteer_proto_rawDescGZIP(), []int{26}
+	return file_proto_lettuce_v1_volunteer_proto_rawDescGZIP(), []int{25}
 }
 
 func (x *AbandonWorkUnitRequest) GetWorkUnitId() string {
@@ -2506,7 +2364,7 @@ type AbandonWorkUnitResponse struct {
 
 func (x *AbandonWorkUnitResponse) Reset() {
 	*x = AbandonWorkUnitResponse{}
-	mi := &file_proto_lettuce_v1_volunteer_proto_msgTypes[27]
+	mi := &file_proto_lettuce_v1_volunteer_proto_msgTypes[26]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2518,7 +2376,7 @@ func (x *AbandonWorkUnitResponse) String() string {
 func (*AbandonWorkUnitResponse) ProtoMessage() {}
 
 func (x *AbandonWorkUnitResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_lettuce_v1_volunteer_proto_msgTypes[27]
+	mi := &file_proto_lettuce_v1_volunteer_proto_msgTypes[26]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2531,7 +2389,7 @@ func (x *AbandonWorkUnitResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AbandonWorkUnitResponse.ProtoReflect.Descriptor instead.
 func (*AbandonWorkUnitResponse) Descriptor() ([]byte, []int) {
-	return file_proto_lettuce_v1_volunteer_proto_rawDescGZIP(), []int{27}
+	return file_proto_lettuce_v1_volunteer_proto_rawDescGZIP(), []int{26}
 }
 
 func (x *AbandonWorkUnitResponse) GetRequeued() bool {
@@ -2558,7 +2416,7 @@ type GetMyContributionRequest struct {
 
 func (x *GetMyContributionRequest) Reset() {
 	*x = GetMyContributionRequest{}
-	mi := &file_proto_lettuce_v1_volunteer_proto_msgTypes[28]
+	mi := &file_proto_lettuce_v1_volunteer_proto_msgTypes[27]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2570,7 +2428,7 @@ func (x *GetMyContributionRequest) String() string {
 func (*GetMyContributionRequest) ProtoMessage() {}
 
 func (x *GetMyContributionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_lettuce_v1_volunteer_proto_msgTypes[28]
+	mi := &file_proto_lettuce_v1_volunteer_proto_msgTypes[27]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2583,7 +2441,7 @@ func (x *GetMyContributionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetMyContributionRequest.ProtoReflect.Descriptor instead.
 func (*GetMyContributionRequest) Descriptor() ([]byte, []int) {
-	return file_proto_lettuce_v1_volunteer_proto_rawDescGZIP(), []int{28}
+	return file_proto_lettuce_v1_volunteer_proto_rawDescGZIP(), []int{27}
 }
 
 type GetMyContributionResponse struct {
@@ -2606,7 +2464,7 @@ type GetMyContributionResponse struct {
 
 func (x *GetMyContributionResponse) Reset() {
 	*x = GetMyContributionResponse{}
-	mi := &file_proto_lettuce_v1_volunteer_proto_msgTypes[29]
+	mi := &file_proto_lettuce_v1_volunteer_proto_msgTypes[28]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2618,7 +2476,7 @@ func (x *GetMyContributionResponse) String() string {
 func (*GetMyContributionResponse) ProtoMessage() {}
 
 func (x *GetMyContributionResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_lettuce_v1_volunteer_proto_msgTypes[29]
+	mi := &file_proto_lettuce_v1_volunteer_proto_msgTypes[28]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2631,7 +2489,7 @@ func (x *GetMyContributionResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetMyContributionResponse.ProtoReflect.Descriptor instead.
 func (*GetMyContributionResponse) Descriptor() ([]byte, []int) {
-	return file_proto_lettuce_v1_volunteer_proto_rawDescGZIP(), []int{29}
+	return file_proto_lettuce_v1_volunteer_proto_rawDescGZIP(), []int{28}
 }
 
 func (x *GetMyContributionResponse) GetVolunteerId() string {
@@ -2693,7 +2551,7 @@ type WorkStatus struct {
 
 func (x *WorkStatus) Reset() {
 	*x = WorkStatus{}
-	mi := &file_proto_lettuce_v1_volunteer_proto_msgTypes[30]
+	mi := &file_proto_lettuce_v1_volunteer_proto_msgTypes[29]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2705,7 +2563,7 @@ func (x *WorkStatus) String() string {
 func (*WorkStatus) ProtoMessage() {}
 
 func (x *WorkStatus) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_lettuce_v1_volunteer_proto_msgTypes[30]
+	mi := &file_proto_lettuce_v1_volunteer_proto_msgTypes[29]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2718,7 +2576,7 @@ func (x *WorkStatus) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WorkStatus.ProtoReflect.Descriptor instead.
 func (*WorkStatus) Descriptor() ([]byte, []int) {
-	return file_proto_lettuce_v1_volunteer_proto_rawDescGZIP(), []int{30}
+	return file_proto_lettuce_v1_volunteer_proto_rawDescGZIP(), []int{29}
 }
 
 func (x *WorkStatus) GetByLeaf() []*LeafWorkStatus {
@@ -2754,7 +2612,7 @@ type LeafWorkStatus struct {
 
 func (x *LeafWorkStatus) Reset() {
 	*x = LeafWorkStatus{}
-	mi := &file_proto_lettuce_v1_volunteer_proto_msgTypes[31]
+	mi := &file_proto_lettuce_v1_volunteer_proto_msgTypes[30]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2766,7 +2624,7 @@ func (x *LeafWorkStatus) String() string {
 func (*LeafWorkStatus) ProtoMessage() {}
 
 func (x *LeafWorkStatus) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_lettuce_v1_volunteer_proto_msgTypes[31]
+	mi := &file_proto_lettuce_v1_volunteer_proto_msgTypes[30]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2779,7 +2637,7 @@ func (x *LeafWorkStatus) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LeafWorkStatus.ProtoReflect.Descriptor instead.
 func (*LeafWorkStatus) Descriptor() ([]byte, []int) {
-	return file_proto_lettuce_v1_volunteer_proto_rawDescGZIP(), []int{31}
+	return file_proto_lettuce_v1_volunteer_proto_rawDescGZIP(), []int{30}
 }
 
 func (x *LeafWorkStatus) GetLeafId() string {
@@ -2873,7 +2731,7 @@ type LeafContribution struct {
 
 func (x *LeafContribution) Reset() {
 	*x = LeafContribution{}
-	mi := &file_proto_lettuce_v1_volunteer_proto_msgTypes[32]
+	mi := &file_proto_lettuce_v1_volunteer_proto_msgTypes[31]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2885,7 +2743,7 @@ func (x *LeafContribution) String() string {
 func (*LeafContribution) ProtoMessage() {}
 
 func (x *LeafContribution) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_lettuce_v1_volunteer_proto_msgTypes[32]
+	mi := &file_proto_lettuce_v1_volunteer_proto_msgTypes[31]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2898,7 +2756,7 @@ func (x *LeafContribution) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LeafContribution.ProtoReflect.Descriptor instead.
 func (*LeafContribution) Descriptor() ([]byte, []int) {
-	return file_proto_lettuce_v1_volunteer_proto_rawDescGZIP(), []int{32}
+	return file_proto_lettuce_v1_volunteer_proto_rawDescGZIP(), []int{31}
 }
 
 func (x *LeafContribution) GetLeafId() string {
@@ -2954,7 +2812,7 @@ type ResourceTypeContribution struct {
 
 func (x *ResourceTypeContribution) Reset() {
 	*x = ResourceTypeContribution{}
-	mi := &file_proto_lettuce_v1_volunteer_proto_msgTypes[33]
+	mi := &file_proto_lettuce_v1_volunteer_proto_msgTypes[32]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2966,7 +2824,7 @@ func (x *ResourceTypeContribution) String() string {
 func (*ResourceTypeContribution) ProtoMessage() {}
 
 func (x *ResourceTypeContribution) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_lettuce_v1_volunteer_proto_msgTypes[33]
+	mi := &file_proto_lettuce_v1_volunteer_proto_msgTypes[32]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2979,7 +2837,7 @@ func (x *ResourceTypeContribution) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ResourceTypeContribution.ProtoReflect.Descriptor instead.
 func (*ResourceTypeContribution) Descriptor() ([]byte, []int) {
-	return file_proto_lettuce_v1_volunteer_proto_rawDescGZIP(), []int{33}
+	return file_proto_lettuce_v1_volunteer_proto_rawDescGZIP(), []int{32}
 }
 
 func (x *ResourceTypeContribution) GetResourceType() string {
@@ -3013,7 +2871,7 @@ type DailyContribution struct {
 
 func (x *DailyContribution) Reset() {
 	*x = DailyContribution{}
-	mi := &file_proto_lettuce_v1_volunteer_proto_msgTypes[34]
+	mi := &file_proto_lettuce_v1_volunteer_proto_msgTypes[33]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3025,7 +2883,7 @@ func (x *DailyContribution) String() string {
 func (*DailyContribution) ProtoMessage() {}
 
 func (x *DailyContribution) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_lettuce_v1_volunteer_proto_msgTypes[34]
+	mi := &file_proto_lettuce_v1_volunteer_proto_msgTypes[33]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3038,7 +2896,7 @@ func (x *DailyContribution) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DailyContribution.ProtoReflect.Descriptor instead.
 func (*DailyContribution) Descriptor() ([]byte, []int) {
-	return file_proto_lettuce_v1_volunteer_proto_rawDescGZIP(), []int{34}
+	return file_proto_lettuce_v1_volunteer_proto_rawDescGZIP(), []int{33}
 }
 
 func (x *DailyContribution) GetDate() string {
@@ -3065,7 +2923,7 @@ type WeeklyContribution struct {
 
 func (x *WeeklyContribution) Reset() {
 	*x = WeeklyContribution{}
-	mi := &file_proto_lettuce_v1_volunteer_proto_msgTypes[35]
+	mi := &file_proto_lettuce_v1_volunteer_proto_msgTypes[34]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3077,7 +2935,7 @@ func (x *WeeklyContribution) String() string {
 func (*WeeklyContribution) ProtoMessage() {}
 
 func (x *WeeklyContribution) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_lettuce_v1_volunteer_proto_msgTypes[35]
+	mi := &file_proto_lettuce_v1_volunteer_proto_msgTypes[34]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3090,7 +2948,7 @@ func (x *WeeklyContribution) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WeeklyContribution.ProtoReflect.Descriptor instead.
 func (*WeeklyContribution) Descriptor() ([]byte, []int) {
-	return file_proto_lettuce_v1_volunteer_proto_rawDescGZIP(), []int{35}
+	return file_proto_lettuce_v1_volunteer_proto_rawDescGZIP(), []int{34}
 }
 
 func (x *WeeklyContribution) GetWeekStart() string {
@@ -3111,16 +2969,14 @@ type ClaimAuditJobRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Hardware-class inputs (os / cpu_arch / cpu_vendor); the head composes the
 	// class string server-side and matches it against each job's requirement.
-	Hardware *HardwareCapabilities `protobuf:"bytes,1,opt,name=hardware,proto3" json:"hardware,omitempty"`
-	// As in RequestWorkUnitRequest, applied to the audit's execution snapshot.
-	SupportsSharedArtifacts bool `protobuf:"varint,2,opt,name=supports_shared_artifacts,json=supportsSharedArtifacts,proto3" json:"supports_shared_artifacts,omitempty"`
-	unknownFields           protoimpl.UnknownFields
-	sizeCache               protoimpl.SizeCache
+	Hardware      *HardwareCapabilities `protobuf:"bytes,1,opt,name=hardware,proto3" json:"hardware,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *ClaimAuditJobRequest) Reset() {
 	*x = ClaimAuditJobRequest{}
-	mi := &file_proto_lettuce_v1_volunteer_proto_msgTypes[36]
+	mi := &file_proto_lettuce_v1_volunteer_proto_msgTypes[35]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3132,7 +2988,7 @@ func (x *ClaimAuditJobRequest) String() string {
 func (*ClaimAuditJobRequest) ProtoMessage() {}
 
 func (x *ClaimAuditJobRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_lettuce_v1_volunteer_proto_msgTypes[36]
+	mi := &file_proto_lettuce_v1_volunteer_proto_msgTypes[35]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3145,7 +3001,7 @@ func (x *ClaimAuditJobRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ClaimAuditJobRequest.ProtoReflect.Descriptor instead.
 func (*ClaimAuditJobRequest) Descriptor() ([]byte, []int) {
-	return file_proto_lettuce_v1_volunteer_proto_rawDescGZIP(), []int{36}
+	return file_proto_lettuce_v1_volunteer_proto_rawDescGZIP(), []int{35}
 }
 
 func (x *ClaimAuditJobRequest) GetHardware() *HardwareCapabilities {
@@ -3153,13 +3009,6 @@ func (x *ClaimAuditJobRequest) GetHardware() *HardwareCapabilities {
 		return x.Hardware
 	}
 	return nil
-}
-
-func (x *ClaimAuditJobRequest) GetSupportsSharedArtifacts() bool {
-	if x != nil {
-		return x.SupportsSharedArtifacts
-	}
-	return false
 }
 
 type ClaimAuditJobResponse struct {
@@ -3172,7 +3021,7 @@ type ClaimAuditJobResponse struct {
 
 func (x *ClaimAuditJobResponse) Reset() {
 	*x = ClaimAuditJobResponse{}
-	mi := &file_proto_lettuce_v1_volunteer_proto_msgTypes[37]
+	mi := &file_proto_lettuce_v1_volunteer_proto_msgTypes[36]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3184,7 +3033,7 @@ func (x *ClaimAuditJobResponse) String() string {
 func (*ClaimAuditJobResponse) ProtoMessage() {}
 
 func (x *ClaimAuditJobResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_lettuce_v1_volunteer_proto_msgTypes[37]
+	mi := &file_proto_lettuce_v1_volunteer_proto_msgTypes[36]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3197,7 +3046,7 @@ func (x *ClaimAuditJobResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ClaimAuditJobResponse.ProtoReflect.Descriptor instead.
 func (*ClaimAuditJobResponse) Descriptor() ([]byte, []int) {
-	return file_proto_lettuce_v1_volunteer_proto_rawDescGZIP(), []int{37}
+	return file_proto_lettuce_v1_volunteer_proto_rawDescGZIP(), []int{36}
 }
 
 func (x *ClaimAuditJobResponse) GetJob() *AuditJob {
@@ -3221,7 +3070,7 @@ type AuditJob struct {
 
 func (x *AuditJob) Reset() {
 	*x = AuditJob{}
-	mi := &file_proto_lettuce_v1_volunteer_proto_msgTypes[38]
+	mi := &file_proto_lettuce_v1_volunteer_proto_msgTypes[37]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3233,7 +3082,7 @@ func (x *AuditJob) String() string {
 func (*AuditJob) ProtoMessage() {}
 
 func (x *AuditJob) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_lettuce_v1_volunteer_proto_msgTypes[38]
+	mi := &file_proto_lettuce_v1_volunteer_proto_msgTypes[37]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3246,7 +3095,7 @@ func (x *AuditJob) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AuditJob.ProtoReflect.Descriptor instead.
 func (*AuditJob) Descriptor() ([]byte, []int) {
-	return file_proto_lettuce_v1_volunteer_proto_rawDescGZIP(), []int{38}
+	return file_proto_lettuce_v1_volunteer_proto_rawDescGZIP(), []int{37}
 }
 
 func (x *AuditJob) GetAuditId() string {
@@ -3287,7 +3136,7 @@ type SubmitAuditResultRequest struct {
 
 func (x *SubmitAuditResultRequest) Reset() {
 	*x = SubmitAuditResultRequest{}
-	mi := &file_proto_lettuce_v1_volunteer_proto_msgTypes[39]
+	mi := &file_proto_lettuce_v1_volunteer_proto_msgTypes[38]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3299,7 +3148,7 @@ func (x *SubmitAuditResultRequest) String() string {
 func (*SubmitAuditResultRequest) ProtoMessage() {}
 
 func (x *SubmitAuditResultRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_lettuce_v1_volunteer_proto_msgTypes[39]
+	mi := &file_proto_lettuce_v1_volunteer_proto_msgTypes[38]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3312,7 +3161,7 @@ func (x *SubmitAuditResultRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SubmitAuditResultRequest.ProtoReflect.Descriptor instead.
 func (*SubmitAuditResultRequest) Descriptor() ([]byte, []int) {
-	return file_proto_lettuce_v1_volunteer_proto_rawDescGZIP(), []int{39}
+	return file_proto_lettuce_v1_volunteer_proto_rawDescGZIP(), []int{38}
 }
 
 func (x *SubmitAuditResultRequest) GetAuditId() string {
@@ -3352,7 +3201,7 @@ type SubmitAuditResultResponse struct {
 
 func (x *SubmitAuditResultResponse) Reset() {
 	*x = SubmitAuditResultResponse{}
-	mi := &file_proto_lettuce_v1_volunteer_proto_msgTypes[40]
+	mi := &file_proto_lettuce_v1_volunteer_proto_msgTypes[39]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3364,7 +3213,7 @@ func (x *SubmitAuditResultResponse) String() string {
 func (*SubmitAuditResultResponse) ProtoMessage() {}
 
 func (x *SubmitAuditResultResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_lettuce_v1_volunteer_proto_msgTypes[40]
+	mi := &file_proto_lettuce_v1_volunteer_proto_msgTypes[39]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3377,7 +3226,7 @@ func (x *SubmitAuditResultResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SubmitAuditResultResponse.ProtoReflect.Descriptor instead.
 func (*SubmitAuditResultResponse) Descriptor() ([]byte, []int) {
-	return file_proto_lettuce_v1_volunteer_proto_rawDescGZIP(), []int{40}
+	return file_proto_lettuce_v1_volunteer_proto_rawDescGZIP(), []int{39}
 }
 
 func (x *SubmitAuditResultResponse) GetAccepted() bool {
@@ -3420,7 +3269,7 @@ const file_proto_lettuce_v1_volunteer_proto_rawDesc = "" +
 	"\fchallenge_id\x18\x01 \x01(\tR\vchallengeId\x12\x1c\n" +
 	"\tchallenge\x18\x02 \x01(\fR\tchallenge\x12'\n" +
 	"\x0fdifficulty_bits\x18\x03 \x01(\rR\x0edifficultyBits\x12&\n" +
-	"\x0fexpires_at_unix\x18\x04 \x01(\x03R\rexpiresAtUnix\"\xa3\x03\n" +
+	"\x0fexpires_at_unix\x18\x04 \x01(\x03R\rexpiresAtUnix\"\xe7\x02\n" +
 	"\x16RequestWorkUnitRequest\x12!\n" +
 	"\fvolunteer_id\x18\x01 \x01(\tR\vvolunteerId\x12\x1d\n" +
 	"\n" +
@@ -3430,8 +3279,7 @@ const file_proto_lettuce_v1_volunteer_proto_rawDesc = "" +
 	"\x10blocked_leaf_ids\x18\x05 \x03(\tR\x0eblockedLeafIds\x12'\n" +
 	"\x0fmax_assignments\x18\x06 \x01(\x05R\x0emaxAssignments\x12+\n" +
 	"\x12held_work_unit_ids\x18\a \x03(\tR\x0fheldWorkUnitIds\x12\x17\n" +
-	"\ahost_id\x18\b \x01(\tR\x06hostId\x12:\n" +
-	"\x19supports_shared_artifacts\x18\t \x01(\bR\x17supportsSharedArtifacts\"\xad\x03\n" +
+	"\ahost_id\x18\b \x01(\tR\x06hostId\"\xad\x03\n" +
 	"\x17RequestWorkUnitResponse\x12J\n" +
 	"\vassignments\x18\x01 \x03(\v2(.lettuce.volunteer.v1.WorkUnitAssignmentR\vassignments\x12.\n" +
 	"\x13retry_after_seconds\x18\x02 \x01(\x05R\x11retryAfterSeconds\x12H\n" +
@@ -3478,12 +3326,11 @@ const file_proto_lettuce_v1_volunteer_proto_rawDesc = "" +
 	"\x14SubmitResultResponse\x12\x1b\n" +
 	"\tresult_id\x18\x01 \x01(\tR\bresultId\x12\x1a\n" +
 	"\baccepted\x18\x02 \x01(\bR\baccepted\x12\x18\n" +
-	"\amessage\x18\x03 \x01(\tR\amessage\"\x8f\x01\n" +
+	"\amessage\x18\x03 \x01(\tR\amessage\"W\n" +
 	"\x10StartWorkRequest\x12 \n" +
 	"\fwork_unit_id\x18\x01 \x01(\tR\n" +
 	"workUnitId\x12!\n" +
-	"\fvolunteer_id\x18\x02 \x01(\tR\vvolunteerId\x126\n" +
-	"\x17shared_artifacts_sha256\x18\x03 \x01(\fR\x15sharedArtifactsSha256\"=\n" +
+	"\fvolunteer_id\x18\x02 \x01(\tR\vvolunteerId\"=\n" +
 	"\x11StartWorkResponse\x12\x0e\n" +
 	"\x02ok\x18\x01 \x01(\bR\x02ok\x12\x18\n" +
 	"\amessage\x18\x02 \x01(\tR\amessage\"\xd5\x01\n" +
@@ -3525,15 +3372,14 @@ const file_proto_lettuce_v1_volunteer_proto_rawDesc = "" +
 	"\n" +
 	"cpu_vendor\x18\r \x01(\tR\tcpuVendor\x12+\n" +
 	"\x12host_max_memory_mb\x18\x0e \x01(\x05R\x0fhostMaxMemoryMb\x12+\n" +
-	"\x12host_max_cpu_cores\x18\x0f \x01(\x05R\x0fhostMaxCpuCores\"\xd0\x01\n" +
+	"\x12host_max_cpu_cores\x18\x0f \x01(\x05R\x0fhostMaxCpuCores\"\xa1\x01\n" +
 	"\aGpuInfo\x12\x14\n" +
 	"\x05model\x18\x01 \x01(\tR\x05model\x12\x16\n" +
 	"\x06vendor\x18\x02 \x01(\tR\x06vendor\x12\x17\n" +
 	"\avram_mb\x18\x03 \x01(\x05R\x06vramMb\x12 \n" +
 	"\fmax_vram_pct\x18\x04 \x01(\x05R\n" +
 	"maxVramPct\x12-\n" +
-	"\x12compute_capability\x18\x05 \x01(\tR\x11computeCapability\x12-\n" +
-	"\x12supported_runtimes\x18\x06 \x03(\tR\x11supportedRuntimes\"\xda\x03\n" +
+	"\x12compute_capability\x18\x05 \x01(\tR\x11computeCapability\"\xda\x03\n" +
 	"\x11ExecutionMetadata\x12,\n" +
 	"\x12wall_clock_seconds\x18\x01 \x01(\x03R\x10wallClockSeconds\x12(\n" +
 	"\x10cpu_seconds_user\x18\x02 \x01(\x01R\x0ecpuSecondsUser\x12,\n" +
@@ -3549,7 +3395,7 @@ const file_proto_lettuce_v1_volunteer_proto_rawDesc = "" +
 	"\rdisk_write_mb\x18\n" +
 	" \x01(\x03R\vdiskWriteMb\x12\"\n" +
 	"\rnetwork_rx_mb\x18\v \x01(\x03R\vnetworkRxMb\x12\"\n" +
-	"\rnetwork_tx_mb\x18\f \x01(\x03R\vnetworkTxMb\"\xb1\x05\n" +
+	"\rnetwork_tx_mb\x18\f \x01(\x03R\vnetworkTxMb\"\x83\x04\n" +
 	"\rExecutionSpec\x12M\n" +
 	"\bbinaries\x18\x01 \x03(\v21.lettuce.volunteer.v1.ExecutionSpec.BinariesEntryR\bbinaries\x12\x14\n" +
 	"\x05image\x18\x02 \x01(\tR\x05image\x12!\n" +
@@ -3558,23 +3404,13 @@ const file_proto_lettuce_v1_volunteer_proto_rawDesc = "" +
 	"\rmax_memory_mb\x18\x05 \x01(\x05R\vmaxMemoryMb\x12\x1e\n" +
 	"\vmax_disk_mb\x18\x06 \x01(\x05R\tmaxDiskMb\x12%\n" +
 	"\x0enetwork_access\x18\a \x01(\bR\rnetworkAccess\x12c\n" +
-	"\x10binary_checksums\x18\b \x03(\v28.lettuce.volunteer.v1.ExecutionSpec.BinaryChecksumsEntryR\x0fbinaryChecksums\x12O\n" +
-	"\x10shared_artifacts\x18\t \x03(\v2$.lettuce.volunteer.v1.SharedArtifactR\x0fsharedArtifacts\x12%\n" +
-	"\x0fmin_gpu_vram_mb\x18\n" +
-	" \x01(\x05R\fminGpuVramMb\x124\n" +
-	"\x16gpu_compute_capability\x18\v \x01(\tR\x14gpuComputeCapability\x1a;\n" +
+	"\x10binary_checksums\x18\b \x03(\v28.lettuce.volunteer.v1.ExecutionSpec.BinaryChecksumsEntryR\x0fbinaryChecksums\x1a;\n" +
 	"\rBinariesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1aB\n" +
 	"\x14BinaryChecksumsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"m\n" +
-	"\x0eSharedArtifact\x12\x12\n" +
-	"\x04name\x18\x01 \x01(\tR\x04name\x12\x10\n" +
-	"\x03url\x18\x02 \x01(\tR\x03url\x12\x16\n" +
-	"\x06sha256\x18\x03 \x01(\tR\x06sha256\x12\x1d\n" +
-	"\n" +
-	"size_bytes\x18\x04 \x01(\x03R\tsizeBytes\"\x9d\x02\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x9d\x02\n" +
 	"\x18LeafResourceRequirements\x12\x1e\n" +
 	"\vmin_disk_mb\x18\x01 \x01(\x03R\tminDiskMb\x12\"\n" +
 	"\rmin_cpu_cores\x18\x02 \x01(\x05R\vminCpuCores\x12%\n" +
@@ -3592,7 +3428,7 @@ const file_proto_lettuce_v1_volunteer_proto_rawDesc = "" +
 	"\x14default_leaf_weights\x18\x05 \x03(\v2A.lettuce.volunteer.v1.GetHeadInfoResponse.DefaultLeafWeightsEntryR\x12defaultLeafWeights\x1aE\n" +
 	"\x17DefaultLeafWeightsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\x05R\x05value:\x028\x01\"\xe5\x04\n" +
+	"\x05value\x18\x02 \x01(\x05R\x05value:\x028\x01\"\xad\x04\n" +
 	"\bLeafInfo\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n" +
 	"\x04slug\x18\x02 \x01(\tR\x04slug\x12\x12\n" +
@@ -3607,8 +3443,7 @@ const file_proto_lettuce_v1_volunteer_proto_rawDesc = "" +
 	" \x01(\v2#.lettuce.volunteer.v1.ExecutionSpecR\rexecutionSpec\x12<\n" +
 	"\x1aestimated_duration_seconds\x18\v \x01(\x01R\x18estimatedDurationSeconds\x12!\n" +
 	"\factive_hosts\x18\f \x01(\x05R\vactiveHosts\x12c\n" +
-	"\x15resource_requirements\x18\r \x01(\v2..lettuce.volunteer.v1.LeafResourceRequirementsR\x14resourceRequirements\x126\n" +
-	"\x17has_pinned_alternatives\x18\x0e \x01(\bR\x15hasPinnedAlternatives\"\xbb\x01\n" +
+	"\x15resource_requirements\x18\r \x01(\v2..lettuce.volunteer.v1.LeafResourceRequirementsR\x14resourceRequirements\"\xbb\x01\n" +
 	"\x16AbandonWorkUnitRequest\x12 \n" +
 	"\fwork_unit_id\x18\x01 \x01(\tR\n" +
 	"workUnitId\x12!\n" +
@@ -3667,10 +3502,9 @@ const file_proto_lettuce_v1_volunteer_proto_rawDesc = "" +
 	"\x12WeeklyContribution\x12\x1d\n" +
 	"\n" +
 	"week_start\x18\x01 \x01(\tR\tweekStart\x12\x16\n" +
-	"\x06credit\x18\x02 \x01(\x01R\x06credit\"\x9a\x01\n" +
+	"\x06credit\x18\x02 \x01(\x01R\x06credit\"^\n" +
 	"\x14ClaimAuditJobRequest\x12F\n" +
-	"\bhardware\x18\x01 \x01(\v2*.lettuce.volunteer.v1.HardwareCapabilitiesR\bhardware\x12:\n" +
-	"\x19supports_shared_artifacts\x18\x02 \x01(\bR\x17supportsSharedArtifacts\"I\n" +
+	"\bhardware\x18\x01 \x01(\v2*.lettuce.volunteer.v1.HardwareCapabilitiesR\bhardware\"I\n" +
 	"\x15ClaimAuditJobResponse\x120\n" +
 	"\x03job\x18\x01 \x01(\v2\x1e.lettuce.volunteer.v1.AuditJobR\x03job\"\x9d\x01\n" +
 	"\bAuditJob\x12\x19\n" +
@@ -3723,7 +3557,7 @@ func file_proto_lettuce_v1_volunteer_proto_rawDescGZIP() []byte {
 }
 
 var file_proto_lettuce_v1_volunteer_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_proto_lettuce_v1_volunteer_proto_msgTypes = make([]protoimpl.MessageInfo, 45)
+var file_proto_lettuce_v1_volunteer_proto_msgTypes = make([]protoimpl.MessageInfo, 44)
 var file_proto_lettuce_v1_volunteer_proto_goTypes = []any{
 	(NoWorkReason)(0),                        // 0: lettuce.volunteer.v1.NoWorkReason
 	(*GetServerStatusRequest)(nil),           // 1: lettuce.volunteer.v1.GetServerStatusRequest
@@ -3747,87 +3581,85 @@ var file_proto_lettuce_v1_volunteer_proto_goTypes = []any{
 	(*GpuInfo)(nil),                          // 19: lettuce.volunteer.v1.GpuInfo
 	(*ExecutionMetadata)(nil),                // 20: lettuce.volunteer.v1.ExecutionMetadata
 	(*ExecutionSpec)(nil),                    // 21: lettuce.volunteer.v1.ExecutionSpec
-	(*SharedArtifact)(nil),                   // 22: lettuce.volunteer.v1.SharedArtifact
-	(*LeafResourceRequirements)(nil),         // 23: lettuce.volunteer.v1.LeafResourceRequirements
-	(*GetHeadInfoRequest)(nil),               // 24: lettuce.volunteer.v1.GetHeadInfoRequest
-	(*GetHeadInfoResponse)(nil),              // 25: lettuce.volunteer.v1.GetHeadInfoResponse
-	(*LeafInfo)(nil),                         // 26: lettuce.volunteer.v1.LeafInfo
-	(*AbandonWorkUnitRequest)(nil),           // 27: lettuce.volunteer.v1.AbandonWorkUnitRequest
-	(*AbandonWorkUnitResponse)(nil),          // 28: lettuce.volunteer.v1.AbandonWorkUnitResponse
-	(*GetMyContributionRequest)(nil),         // 29: lettuce.volunteer.v1.GetMyContributionRequest
-	(*GetMyContributionResponse)(nil),        // 30: lettuce.volunteer.v1.GetMyContributionResponse
-	(*WorkStatus)(nil),                       // 31: lettuce.volunteer.v1.WorkStatus
-	(*LeafWorkStatus)(nil),                   // 32: lettuce.volunteer.v1.LeafWorkStatus
-	(*LeafContribution)(nil),                 // 33: lettuce.volunteer.v1.LeafContribution
-	(*ResourceTypeContribution)(nil),         // 34: lettuce.volunteer.v1.ResourceTypeContribution
-	(*DailyContribution)(nil),                // 35: lettuce.volunteer.v1.DailyContribution
-	(*WeeklyContribution)(nil),               // 36: lettuce.volunteer.v1.WeeklyContribution
-	(*ClaimAuditJobRequest)(nil),             // 37: lettuce.volunteer.v1.ClaimAuditJobRequest
-	(*ClaimAuditJobResponse)(nil),            // 38: lettuce.volunteer.v1.ClaimAuditJobResponse
-	(*AuditJob)(nil),                         // 39: lettuce.volunteer.v1.AuditJob
-	(*SubmitAuditResultRequest)(nil),         // 40: lettuce.volunteer.v1.SubmitAuditResultRequest
-	(*SubmitAuditResultResponse)(nil),        // 41: lettuce.volunteer.v1.SubmitAuditResultResponse
-	nil,                                      // 42: lettuce.volunteer.v1.WorkUnitAssignment.EnvVarsEntry
-	nil,                                      // 43: lettuce.volunteer.v1.ExecutionSpec.BinariesEntry
-	nil,                                      // 44: lettuce.volunteer.v1.ExecutionSpec.BinaryChecksumsEntry
-	nil,                                      // 45: lettuce.volunteer.v1.GetHeadInfoResponse.DefaultLeafWeightsEntry
+	(*LeafResourceRequirements)(nil),         // 22: lettuce.volunteer.v1.LeafResourceRequirements
+	(*GetHeadInfoRequest)(nil),               // 23: lettuce.volunteer.v1.GetHeadInfoRequest
+	(*GetHeadInfoResponse)(nil),              // 24: lettuce.volunteer.v1.GetHeadInfoResponse
+	(*LeafInfo)(nil),                         // 25: lettuce.volunteer.v1.LeafInfo
+	(*AbandonWorkUnitRequest)(nil),           // 26: lettuce.volunteer.v1.AbandonWorkUnitRequest
+	(*AbandonWorkUnitResponse)(nil),          // 27: lettuce.volunteer.v1.AbandonWorkUnitResponse
+	(*GetMyContributionRequest)(nil),         // 28: lettuce.volunteer.v1.GetMyContributionRequest
+	(*GetMyContributionResponse)(nil),        // 29: lettuce.volunteer.v1.GetMyContributionResponse
+	(*WorkStatus)(nil),                       // 30: lettuce.volunteer.v1.WorkStatus
+	(*LeafWorkStatus)(nil),                   // 31: lettuce.volunteer.v1.LeafWorkStatus
+	(*LeafContribution)(nil),                 // 32: lettuce.volunteer.v1.LeafContribution
+	(*ResourceTypeContribution)(nil),         // 33: lettuce.volunteer.v1.ResourceTypeContribution
+	(*DailyContribution)(nil),                // 34: lettuce.volunteer.v1.DailyContribution
+	(*WeeklyContribution)(nil),               // 35: lettuce.volunteer.v1.WeeklyContribution
+	(*ClaimAuditJobRequest)(nil),             // 36: lettuce.volunteer.v1.ClaimAuditJobRequest
+	(*ClaimAuditJobResponse)(nil),            // 37: lettuce.volunteer.v1.ClaimAuditJobResponse
+	(*AuditJob)(nil),                         // 38: lettuce.volunteer.v1.AuditJob
+	(*SubmitAuditResultRequest)(nil),         // 39: lettuce.volunteer.v1.SubmitAuditResultRequest
+	(*SubmitAuditResultResponse)(nil),        // 40: lettuce.volunteer.v1.SubmitAuditResultResponse
+	nil,                                      // 41: lettuce.volunteer.v1.WorkUnitAssignment.EnvVarsEntry
+	nil,                                      // 42: lettuce.volunteer.v1.ExecutionSpec.BinariesEntry
+	nil,                                      // 43: lettuce.volunteer.v1.ExecutionSpec.BinaryChecksumsEntry
+	nil,                                      // 44: lettuce.volunteer.v1.GetHeadInfoResponse.DefaultLeafWeightsEntry
 }
 var file_proto_lettuce_v1_volunteer_proto_depIdxs = []int32{
 	18, // 0: lettuce.volunteer.v1.RegisterVolunteerRequest.hardware:type_name -> lettuce.volunteer.v1.HardwareCapabilities
 	18, // 1: lettuce.volunteer.v1.RequestWorkUnitRequest.current_available:type_name -> lettuce.volunteer.v1.HardwareCapabilities
 	9,  // 2: lettuce.volunteer.v1.RequestWorkUnitResponse.assignments:type_name -> lettuce.volunteer.v1.WorkUnitAssignment
 	0,  // 3: lettuce.volunteer.v1.RequestWorkUnitResponse.no_work_reason:type_name -> lettuce.volunteer.v1.NoWorkReason
-	42, // 4: lettuce.volunteer.v1.WorkUnitAssignment.env_vars:type_name -> lettuce.volunteer.v1.WorkUnitAssignment.EnvVarsEntry
+	41, // 4: lettuce.volunteer.v1.WorkUnitAssignment.env_vars:type_name -> lettuce.volunteer.v1.WorkUnitAssignment.EnvVarsEntry
 	21, // 5: lettuce.volunteer.v1.WorkUnitAssignment.execution_spec:type_name -> lettuce.volunteer.v1.ExecutionSpec
 	20, // 6: lettuce.volunteer.v1.SubmitResultRequest.metadata:type_name -> lettuce.volunteer.v1.ExecutionMetadata
 	19, // 7: lettuce.volunteer.v1.HardwareCapabilities.gpus:type_name -> lettuce.volunteer.v1.GpuInfo
-	43, // 8: lettuce.volunteer.v1.ExecutionSpec.binaries:type_name -> lettuce.volunteer.v1.ExecutionSpec.BinariesEntry
-	44, // 9: lettuce.volunteer.v1.ExecutionSpec.binary_checksums:type_name -> lettuce.volunteer.v1.ExecutionSpec.BinaryChecksumsEntry
-	22, // 10: lettuce.volunteer.v1.ExecutionSpec.shared_artifacts:type_name -> lettuce.volunteer.v1.SharedArtifact
-	26, // 11: lettuce.volunteer.v1.GetHeadInfoResponse.leafs:type_name -> lettuce.volunteer.v1.LeafInfo
-	45, // 12: lettuce.volunteer.v1.GetHeadInfoResponse.default_leaf_weights:type_name -> lettuce.volunteer.v1.GetHeadInfoResponse.DefaultLeafWeightsEntry
-	21, // 13: lettuce.volunteer.v1.LeafInfo.execution_spec:type_name -> lettuce.volunteer.v1.ExecutionSpec
-	23, // 14: lettuce.volunteer.v1.LeafInfo.resource_requirements:type_name -> lettuce.volunteer.v1.LeafResourceRequirements
-	33, // 15: lettuce.volunteer.v1.GetMyContributionResponse.by_leaf:type_name -> lettuce.volunteer.v1.LeafContribution
-	34, // 16: lettuce.volunteer.v1.GetMyContributionResponse.by_resource_type:type_name -> lettuce.volunteer.v1.ResourceTypeContribution
-	35, // 17: lettuce.volunteer.v1.GetMyContributionResponse.daily:type_name -> lettuce.volunteer.v1.DailyContribution
-	36, // 18: lettuce.volunteer.v1.GetMyContributionResponse.weekly:type_name -> lettuce.volunteer.v1.WeeklyContribution
-	31, // 19: lettuce.volunteer.v1.GetMyContributionResponse.work_status:type_name -> lettuce.volunteer.v1.WorkStatus
-	32, // 20: lettuce.volunteer.v1.WorkStatus.by_leaf:type_name -> lettuce.volunteer.v1.LeafWorkStatus
-	18, // 21: lettuce.volunteer.v1.ClaimAuditJobRequest.hardware:type_name -> lettuce.volunteer.v1.HardwareCapabilities
-	39, // 22: lettuce.volunteer.v1.ClaimAuditJobResponse.job:type_name -> lettuce.volunteer.v1.AuditJob
-	9,  // 23: lettuce.volunteer.v1.AuditJob.assignment:type_name -> lettuce.volunteer.v1.WorkUnitAssignment
-	1,  // 24: lettuce.volunteer.v1.VolunteerService.GetServerStatus:input_type -> lettuce.volunteer.v1.GetServerStatusRequest
-	3,  // 25: lettuce.volunteer.v1.VolunteerService.RegisterVolunteer:input_type -> lettuce.volunteer.v1.RegisterVolunteerRequest
-	5,  // 26: lettuce.volunteer.v1.VolunteerService.GetRegistrationChallenge:input_type -> lettuce.volunteer.v1.GetRegistrationChallengeRequest
-	7,  // 27: lettuce.volunteer.v1.VolunteerService.RequestWorkUnit:input_type -> lettuce.volunteer.v1.RequestWorkUnitRequest
-	10, // 28: lettuce.volunteer.v1.VolunteerService.SubmitResult:input_type -> lettuce.volunteer.v1.SubmitResultRequest
-	12, // 29: lettuce.volunteer.v1.VolunteerService.StartWork:input_type -> lettuce.volunteer.v1.StartWorkRequest
-	24, // 30: lettuce.volunteer.v1.VolunteerService.GetHeadInfo:input_type -> lettuce.volunteer.v1.GetHeadInfoRequest
-	14, // 31: lettuce.volunteer.v1.VolunteerService.SaveCheckpoint:input_type -> lettuce.volunteer.v1.SaveCheckpointRequest
-	16, // 32: lettuce.volunteer.v1.VolunteerService.GetCheckpoint:input_type -> lettuce.volunteer.v1.GetCheckpointRequest
-	27, // 33: lettuce.volunteer.v1.VolunteerService.AbandonWorkUnit:input_type -> lettuce.volunteer.v1.AbandonWorkUnitRequest
-	29, // 34: lettuce.volunteer.v1.VolunteerService.GetMyContribution:input_type -> lettuce.volunteer.v1.GetMyContributionRequest
-	37, // 35: lettuce.volunteer.v1.AuditService.ClaimJob:input_type -> lettuce.volunteer.v1.ClaimAuditJobRequest
-	40, // 36: lettuce.volunteer.v1.AuditService.SubmitResult:input_type -> lettuce.volunteer.v1.SubmitAuditResultRequest
-	2,  // 37: lettuce.volunteer.v1.VolunteerService.GetServerStatus:output_type -> lettuce.volunteer.v1.GetServerStatusResponse
-	4,  // 38: lettuce.volunteer.v1.VolunteerService.RegisterVolunteer:output_type -> lettuce.volunteer.v1.RegisterVolunteerResponse
-	6,  // 39: lettuce.volunteer.v1.VolunteerService.GetRegistrationChallenge:output_type -> lettuce.volunteer.v1.GetRegistrationChallengeResponse
-	8,  // 40: lettuce.volunteer.v1.VolunteerService.RequestWorkUnit:output_type -> lettuce.volunteer.v1.RequestWorkUnitResponse
-	11, // 41: lettuce.volunteer.v1.VolunteerService.SubmitResult:output_type -> lettuce.volunteer.v1.SubmitResultResponse
-	13, // 42: lettuce.volunteer.v1.VolunteerService.StartWork:output_type -> lettuce.volunteer.v1.StartWorkResponse
-	25, // 43: lettuce.volunteer.v1.VolunteerService.GetHeadInfo:output_type -> lettuce.volunteer.v1.GetHeadInfoResponse
-	15, // 44: lettuce.volunteer.v1.VolunteerService.SaveCheckpoint:output_type -> lettuce.volunteer.v1.SaveCheckpointResponse
-	17, // 45: lettuce.volunteer.v1.VolunteerService.GetCheckpoint:output_type -> lettuce.volunteer.v1.GetCheckpointResponse
-	28, // 46: lettuce.volunteer.v1.VolunteerService.AbandonWorkUnit:output_type -> lettuce.volunteer.v1.AbandonWorkUnitResponse
-	30, // 47: lettuce.volunteer.v1.VolunteerService.GetMyContribution:output_type -> lettuce.volunteer.v1.GetMyContributionResponse
-	38, // 48: lettuce.volunteer.v1.AuditService.ClaimJob:output_type -> lettuce.volunteer.v1.ClaimAuditJobResponse
-	41, // 49: lettuce.volunteer.v1.AuditService.SubmitResult:output_type -> lettuce.volunteer.v1.SubmitAuditResultResponse
-	37, // [37:50] is the sub-list for method output_type
-	24, // [24:37] is the sub-list for method input_type
-	24, // [24:24] is the sub-list for extension type_name
-	24, // [24:24] is the sub-list for extension extendee
-	0,  // [0:24] is the sub-list for field type_name
+	42, // 8: lettuce.volunteer.v1.ExecutionSpec.binaries:type_name -> lettuce.volunteer.v1.ExecutionSpec.BinariesEntry
+	43, // 9: lettuce.volunteer.v1.ExecutionSpec.binary_checksums:type_name -> lettuce.volunteer.v1.ExecutionSpec.BinaryChecksumsEntry
+	25, // 10: lettuce.volunteer.v1.GetHeadInfoResponse.leafs:type_name -> lettuce.volunteer.v1.LeafInfo
+	44, // 11: lettuce.volunteer.v1.GetHeadInfoResponse.default_leaf_weights:type_name -> lettuce.volunteer.v1.GetHeadInfoResponse.DefaultLeafWeightsEntry
+	21, // 12: lettuce.volunteer.v1.LeafInfo.execution_spec:type_name -> lettuce.volunteer.v1.ExecutionSpec
+	22, // 13: lettuce.volunteer.v1.LeafInfo.resource_requirements:type_name -> lettuce.volunteer.v1.LeafResourceRequirements
+	32, // 14: lettuce.volunteer.v1.GetMyContributionResponse.by_leaf:type_name -> lettuce.volunteer.v1.LeafContribution
+	33, // 15: lettuce.volunteer.v1.GetMyContributionResponse.by_resource_type:type_name -> lettuce.volunteer.v1.ResourceTypeContribution
+	34, // 16: lettuce.volunteer.v1.GetMyContributionResponse.daily:type_name -> lettuce.volunteer.v1.DailyContribution
+	35, // 17: lettuce.volunteer.v1.GetMyContributionResponse.weekly:type_name -> lettuce.volunteer.v1.WeeklyContribution
+	30, // 18: lettuce.volunteer.v1.GetMyContributionResponse.work_status:type_name -> lettuce.volunteer.v1.WorkStatus
+	31, // 19: lettuce.volunteer.v1.WorkStatus.by_leaf:type_name -> lettuce.volunteer.v1.LeafWorkStatus
+	18, // 20: lettuce.volunteer.v1.ClaimAuditJobRequest.hardware:type_name -> lettuce.volunteer.v1.HardwareCapabilities
+	38, // 21: lettuce.volunteer.v1.ClaimAuditJobResponse.job:type_name -> lettuce.volunteer.v1.AuditJob
+	9,  // 22: lettuce.volunteer.v1.AuditJob.assignment:type_name -> lettuce.volunteer.v1.WorkUnitAssignment
+	1,  // 23: lettuce.volunteer.v1.VolunteerService.GetServerStatus:input_type -> lettuce.volunteer.v1.GetServerStatusRequest
+	3,  // 24: lettuce.volunteer.v1.VolunteerService.RegisterVolunteer:input_type -> lettuce.volunteer.v1.RegisterVolunteerRequest
+	5,  // 25: lettuce.volunteer.v1.VolunteerService.GetRegistrationChallenge:input_type -> lettuce.volunteer.v1.GetRegistrationChallengeRequest
+	7,  // 26: lettuce.volunteer.v1.VolunteerService.RequestWorkUnit:input_type -> lettuce.volunteer.v1.RequestWorkUnitRequest
+	10, // 27: lettuce.volunteer.v1.VolunteerService.SubmitResult:input_type -> lettuce.volunteer.v1.SubmitResultRequest
+	12, // 28: lettuce.volunteer.v1.VolunteerService.StartWork:input_type -> lettuce.volunteer.v1.StartWorkRequest
+	23, // 29: lettuce.volunteer.v1.VolunteerService.GetHeadInfo:input_type -> lettuce.volunteer.v1.GetHeadInfoRequest
+	14, // 30: lettuce.volunteer.v1.VolunteerService.SaveCheckpoint:input_type -> lettuce.volunteer.v1.SaveCheckpointRequest
+	16, // 31: lettuce.volunteer.v1.VolunteerService.GetCheckpoint:input_type -> lettuce.volunteer.v1.GetCheckpointRequest
+	26, // 32: lettuce.volunteer.v1.VolunteerService.AbandonWorkUnit:input_type -> lettuce.volunteer.v1.AbandonWorkUnitRequest
+	28, // 33: lettuce.volunteer.v1.VolunteerService.GetMyContribution:input_type -> lettuce.volunteer.v1.GetMyContributionRequest
+	36, // 34: lettuce.volunteer.v1.AuditService.ClaimJob:input_type -> lettuce.volunteer.v1.ClaimAuditJobRequest
+	39, // 35: lettuce.volunteer.v1.AuditService.SubmitResult:input_type -> lettuce.volunteer.v1.SubmitAuditResultRequest
+	2,  // 36: lettuce.volunteer.v1.VolunteerService.GetServerStatus:output_type -> lettuce.volunteer.v1.GetServerStatusResponse
+	4,  // 37: lettuce.volunteer.v1.VolunteerService.RegisterVolunteer:output_type -> lettuce.volunteer.v1.RegisterVolunteerResponse
+	6,  // 38: lettuce.volunteer.v1.VolunteerService.GetRegistrationChallenge:output_type -> lettuce.volunteer.v1.GetRegistrationChallengeResponse
+	8,  // 39: lettuce.volunteer.v1.VolunteerService.RequestWorkUnit:output_type -> lettuce.volunteer.v1.RequestWorkUnitResponse
+	11, // 40: lettuce.volunteer.v1.VolunteerService.SubmitResult:output_type -> lettuce.volunteer.v1.SubmitResultResponse
+	13, // 41: lettuce.volunteer.v1.VolunteerService.StartWork:output_type -> lettuce.volunteer.v1.StartWorkResponse
+	24, // 42: lettuce.volunteer.v1.VolunteerService.GetHeadInfo:output_type -> lettuce.volunteer.v1.GetHeadInfoResponse
+	15, // 43: lettuce.volunteer.v1.VolunteerService.SaveCheckpoint:output_type -> lettuce.volunteer.v1.SaveCheckpointResponse
+	17, // 44: lettuce.volunteer.v1.VolunteerService.GetCheckpoint:output_type -> lettuce.volunteer.v1.GetCheckpointResponse
+	27, // 45: lettuce.volunteer.v1.VolunteerService.AbandonWorkUnit:output_type -> lettuce.volunteer.v1.AbandonWorkUnitResponse
+	29, // 46: lettuce.volunteer.v1.VolunteerService.GetMyContribution:output_type -> lettuce.volunteer.v1.GetMyContributionResponse
+	37, // 47: lettuce.volunteer.v1.AuditService.ClaimJob:output_type -> lettuce.volunteer.v1.ClaimAuditJobResponse
+	40, // 48: lettuce.volunteer.v1.AuditService.SubmitResult:output_type -> lettuce.volunteer.v1.SubmitAuditResultResponse
+	36, // [36:49] is the sub-list for method output_type
+	23, // [23:36] is the sub-list for method input_type
+	23, // [23:23] is the sub-list for extension type_name
+	23, // [23:23] is the sub-list for extension extendee
+	0,  // [0:23] is the sub-list for field type_name
 }
 
 func init() { file_proto_lettuce_v1_volunteer_proto_init() }
@@ -3841,7 +3673,7 @@ func file_proto_lettuce_v1_volunteer_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_lettuce_v1_volunteer_proto_rawDesc), len(file_proto_lettuce_v1_volunteer_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   45,
+			NumMessages:   44,
 			NumExtensions: 0,
 			NumServices:   2,
 		},

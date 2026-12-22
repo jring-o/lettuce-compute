@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strconv"
 	"testing"
 	"time"
 
@@ -19,17 +20,8 @@ import (
 const spinChildEnv = "LETTUCE_TEST_SPIN_FILE"
 
 func runSpinChild(path string) {
-	// Count bytes so a stop in the middle of a tick can never leave a
-	// truncated counter. A failed writer must exit instead of looking paused.
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
-	if err != nil {
-		panic(err)
-	}
-	defer f.Close()
-	for {
-		if _, err := f.Write([]byte{1}); err != nil {
-			panic(err)
-		}
+	for n := 1; ; n++ {
+		_ = os.WriteFile(path, []byte(strconv.Itoa(n)), 0644)
 		time.Sleep(10 * time.Millisecond)
 	}
 }

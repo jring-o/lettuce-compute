@@ -172,7 +172,6 @@ type QueuedTaskInfo struct {
 // ActiveTaskInfo describes an in-progress work unit.
 type ActiveTaskInfo struct {
 	WorkUnitID            string  `json:"work_unit_id"`
-	LeafID                string  `json:"leaf_id"`
 	LeafName              string  `json:"leaf_name"`
 	ProgressPct           int     `json:"progress_pct"`
 	ElapsedSeconds        int     `json:"elapsed_seconds"`
@@ -270,7 +269,6 @@ func (b *DaemonBridge) buildActiveTaskInfoUnder(t daemon.CurrentTask, pauseReaso
 
 	info := ActiveTaskInfo{
 		WorkUnitID:            t.WorkUnitID,
-		LeafID:                t.LeafID,
 		LeafName:              b.resolveLeafName(t.LeafID),
 		WorkDir:               t.WorkDir,
 		CheckpointSequence:    t.CheckpointSequence,
@@ -1283,13 +1281,11 @@ type LeafDeadline struct {
 // — and RunsAtOnce the most of its tasks that run together, which is also
 // how many tasks' worth of it the work buffer holds.
 type LeafCPU struct {
-	CoresOverride      int    `json:"cores_override"`
-	MaxRunningOverride int    `json:"max_running_override"`
-	TaskCoresMin       int    `json:"task_cores_min"`
-	TaskCoresMax       int    `json:"task_cores_max"`
-	RunsAtOnce         int    `json:"runs_at_once"`
-	UncappedRunsAtOnce int    `json:"uncapped_runs_at_once"`
-	RunsAtOnceLimit    string `json:"runs_at_once_limit"`
+	CoresOverride      int `json:"cores_override"`
+	MaxRunningOverride int `json:"max_running_override"`
+	TaskCoresMin       int `json:"task_cores_min"`
+	TaskCoresMax       int `json:"task_cores_max"`
+	RunsAtOnce         int `json:"runs_at_once"`
 }
 
 // MachineCapabilities is what this machine can actually do, as the RUNNING
@@ -1348,9 +1344,6 @@ type MachineCapabilities struct {
 	GPUVRAMPct             int      `json:"gpu_vram_pct"`
 	GPUVendors             []string `json:"gpu_vendors"`
 	GPUComputeCapabilities []string `json:"gpu_compute_capabilities"`
-	// Keep each card's placement constraints together. An empty array
-	// distinguishes no enabled cards from an older daemon omitting the field.
-	GPUCards []*lettucev1.GpuInfo `json:"gpu_cards"`
 	// Where the thermal monitor's CPU temperature comes from (TB-77):
 	// CPUTempSource is "sysfs", "osx-cpu-temp" or "none"; CPUTempReadable
 	// false means the CPU thresholds have no effect on this machine, and
@@ -1388,15 +1381,11 @@ func (b *DaemonBridge) MachineRuntimes() []string {
 func (b *DaemonBridge) MachineCaps() MachineCapabilities {
 	rl := b.daemon.GetConfig().ResourceLimits
 	vramMB, cardVRAMMB, vramPct, vendors, computeCaps := b.daemon.GPUBudget()
-	cards := b.daemon.AdvertisedHardware().GetGpus()
-	if cards == nil || rl.MaxGPUVRAMPct == 0 {
-		cards = []*lettucev1.GpuInfo{}
-	}
 	thermal := b.daemon.ThermalCapability()
 	yield := b.daemon.YieldSnapshot()
 	return MachineCapabilities{
 		Runtimes:            b.MachineRuntimes(),
-		HasGPU:              len(cards) > 0,
+		HasGPU:              b.daemon.HasGPU(),
 		MaxMemoryMB:         b.daemon.ContainerMemoryBudgetMB(),
 		HostMaxMemoryMB:     b.daemon.HostMemoryBudgetMB(),
 		ContainerVMMemoryMB: b.daemon.ContainerVMMemoryMB(),
@@ -1414,7 +1403,6 @@ func (b *DaemonBridge) MachineCaps() MachineCapabilities {
 		GPUVRAMPct:             vramPct,
 		GPUVendors:             vendors,
 		GPUComputeCapabilities: computeCaps,
-		GPUCards:               cards,
 		CPUTempSource:          thermal.CPUSource,
 		CPUTempReadable:        thermal.CPUReadable,
 		CPUTempDetail:          thermal.Detail,
@@ -1567,8 +1555,6 @@ func (b *DaemonBridge) GetHeads() []HeadInfo {
 					TaskCoresMin:       cs.TaskCoresMin,
 					TaskCoresMax:       cs.TaskCoresMax,
 					RunsAtOnce:         cs.RunsAtOnce,
-					UncappedRunsAtOnce: cs.UncappedRunsAtOnce,
-					RunsAtOnceLimit:    cs.RunsAtOnceLimit,
 				}
 				hi.Leafs = append(hi.Leafs, ld)
 			}

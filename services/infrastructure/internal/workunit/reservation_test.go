@@ -22,7 +22,6 @@ func reserveOpts(vol types.ID, maxInflight int) AssignmentOptions {
 		MaxDiskMB:               10240,
 		HasGPU:                  false,
 		AvailableRuntimes:       []string{"NATIVE"},
-		NativePlatform:          "linux_amd64",
 		MaxInflightPerVolunteer: maxInflight,
 	}
 }
@@ -543,9 +542,8 @@ func TestFindNextAssignable_PlanUsesIndexNoSort(t *testing.T) {
 	for i := 0; i < 500; i++ {
 		mustQueuedWU(t, ctx, repo, leafID)
 	}
-	// Earlier tests can leave statistics for hundreds of deleted leaves.
-	// Refresh both sides of the join so the plan reflects this fixture.
-	if _, err := pool.Exec(ctx, "ANALYZE work_units, leafs"); err != nil {
+	// ANALYZE so the planner has fresh stats and prefers the index walk.
+	if _, err := pool.Exec(ctx, "ANALYZE work_units"); err != nil {
 		t.Fatalf("ANALYZE: %v", err)
 	}
 

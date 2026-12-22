@@ -380,7 +380,7 @@ func TestWaitForOrphan_ProcessExitsImmediately(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	result, err := waitForOrphan(ctx, wu, prep, func() bool { return isProcessAliveFunc(prep.OrphanPID) })
+	result, err := waitForOrphan(ctx, wu, prep)
 	if err != nil {
 		t.Fatalf("waitForOrphan error: %v", err)
 	}
@@ -401,11 +401,12 @@ func TestWaitForOrphan_ContextCancelled(t *testing.T) {
 	isProcessAliveFunc = func(pid int) bool { return true }
 	defer func() { isProcessAliveFunc = origIsAlive }()
 
-	// waitForOrphan only watches: it has no identity to verify, so it never
-	// signals. The slot stops a verified worker after it returns.
-	var signals int
+	// A plain cancel (daemon shutdown/stop) must NOT kill the orphan — it stays
+	// running-frozen for the preserve/resume path. Record any StopProcess call so we
+	// can assert it did not happen.
+	var stopCalls int
 	origStop := stopProcessFunc
-	stopProcessFunc = func(int) error { signals++; return nil }
+	stopProcessFunc = func(pid int) error { stopCalls++; return nil }
 	defer func() { stopProcessFunc = origStop }()
 
 	prep := &runtime.PrepareResult{
@@ -420,15 +421,15 @@ func TestWaitForOrphan_ContextCancelled(t *testing.T) {
 		cancel()
 	}()
 
-	_, err := waitForOrphan(ctx, wu, prep, func() bool { return isProcessAliveFunc(prep.OrphanPID) })
+	_, err := waitForOrphan(ctx, wu, prep)
 	if err == nil {
 		t.Fatal("expected error from cancelled context")
 	}
 	if err != context.Canceled {
 		t.Errorf("expected context.Canceled, got %v", err)
 	}
-	if signals != 0 {
-		t.Errorf("waitForOrphan signalled the process %d times, want 0", signals)
+	if stopCalls != 0 {
+		t.Errorf("stopProcessFunc called %d times on plain cancel, want 0 (must preserve for resume)", stopCalls)
 	}
 }
 
@@ -457,7 +458,7 @@ func TestWaitForOrphan_ProcessExitsAfterPolls(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	result, err := waitForOrphan(ctx, wu, prep, func() bool { return isProcessAliveFunc(prep.OrphanPID) })
+	result, err := waitForOrphan(ctx, wu, prep)
 	if err != nil {
 		t.Fatalf("waitForOrphan error: %v", err)
 	}
@@ -488,7 +489,7 @@ func TestWaitForOrphan_NoOutputFile(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	result, err := waitForOrphan(ctx, wu, prep, func() bool { return isProcessAliveFunc(prep.OrphanPID) })
+	result, err := waitForOrphan(ctx, wu, prep)
 	if err == nil {
 		t.Fatal("expected non-nil error when output.dat is missing after process exit")
 	}
@@ -497,17 +498,17 @@ func TestWaitForOrphan_NoOutputFile(t *testing.T) {
 	}
 }
 
-func TestWaitForOrphan_DeadlineFails(t *testing.T) {
-	// A resumed orphan that outlives its deadline must fail, not loop forever
-	// occupying the slot until the next daemon restart. The slot then stops it
-	// after verifying its identity; waitForOrphan itself never signals.
+func TestWaitForOrphan_DeadlineKillsAndFails(t *testing.T) {
+	// A resumed orphan that outlives its deadline must be killed and fail (BG-26 defect
+	// A), not loop forever occupying the slot until the next daemon restart.
 	origIsAlive := isProcessAliveFunc
 	isProcessAliveFunc = func(pid int) bool { return true } // never exits on its own
 	defer func() { isProcessAliveFunc = origIsAlive }()
 
-	var signals int
+	var stopCalls int
+	var stoppedPID int
 	origStop := stopProcessFunc
-	stopProcessFunc = func(int) error { signals++; return nil }
+	stopProcessFunc = func(pid int) error { stopCalls++; stoppedPID = pid; return nil }
 	defer func() { stopProcessFunc = origStop }()
 
 	prep := &runtime.PrepareResult{
@@ -520,7 +521,7 @@ func TestWaitForOrphan_DeadlineFails(t *testing.T) {
 	defer cancel()
 
 	start := time.Now()
-	result, err := waitForOrphan(ctx, wu, prep, func() bool { return isProcessAliveFunc(prep.OrphanPID) })
+	result, err := waitForOrphan(ctx, wu, prep)
 	elapsed := time.Since(start)
 
 	if elapsed > 3*time.Second {
@@ -535,22 +536,33 @@ func TestWaitForOrphan_DeadlineFails(t *testing.T) {
 	if result != nil {
 		t.Errorf("expected nil result on deadline, got %+v", result)
 	}
-	if signals != 0 {
-		t.Errorf("waitForOrphan signalled the process %d times, want 0", signals)
+	if stopCalls != 1 {
+		t.Errorf("stopProcessFunc called %d times, want exactly 1", stopCalls)
+	}
+	if stoppedPID != prep.OrphanPID {
+		t.Errorf("stopProcessFunc called with PID %d, want %d", stoppedPID, prep.OrphanPID)
 	}
 }
 
 func TestRunSlot_OrphanDroppedAtRunStartIsKilled(t *testing.T) {
 	// A resumed orphan dropped at run-start (StartWork Ok=false) has already been
-	// unfrozen; runSlot must kill it before the deferred cleanup deletes its work
-	// dir, otherwise it burns CPU unmonitored with its work dir gone. It is
-	// signalled only after the saved record identifies it, and the drop waits for
-	// its exit.
+	// unfrozen; runSlot must kill it before the deferred cleanup deletes its work dir
+	// (BG-26b), otherwise it burns CPU unmonitored with its work dir gone.
 	logger := newTestLogger()
 	sm := NewSlotManager(1, logger)
 	d := newSlotTestDaemon()
-	child := startSpinChild(t)
-	child.reapOnExit()
+
+	// Defensive: keep the (fake) process reported alive and record any kill so the drop
+	// path can never touch a real process.
+	origIsAlive := isProcessAliveFunc
+	isProcessAliveFunc = func(pid int) bool { return true }
+	defer func() { isProcessAliveFunc = origIsAlive }()
+
+	var stopCalls int
+	var stoppedPID int
+	origStop := stopProcessFunc
+	stopProcessFunc = func(pid int) error { stopCalls++; stoppedPID = pid; return nil }
+	defer func() { stopProcessFunc = origStop }()
 
 	conn := &ServerConnection{
 		Name:        "test",
@@ -563,15 +575,13 @@ func TestRunSlot_OrphanDroppedAtRunStartIsKilled(t *testing.T) {
 		},
 	}
 
-	worker := PersistedTask{PID: child.pid, BinaryPath: child.cmd.Path, WorkDir: filepath.Dir(child.spinFile), StartedAt: time.Now().Add(-time.Minute)}
 	item := &PreFetchItem{
 		WU:        &runtime.WorkUnit{ID: "wu-orphan-drop", LeafID: "leaf-1", Runtime: "native"},
 		WUResp:    &lettucev1.WorkUnitAssignment{},
-		Prep:      &runtime.PrepareResult{WorkDir: t.TempDir(), OrphanPID: child.pid},
+		Prep:      &runtime.PrepareResult{WorkDir: t.TempDir(), OrphanPID: 4242},
 		Runtime:   &mockRuntime{canHandle: true},
 		Conn:      conn,
 		FetchedAt: time.Now(),
-		Worker:    &savedWorker{Task: worker, SavedAt: time.Now()},
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -587,8 +597,11 @@ func TestRunSlot_OrphanDroppedAtRunStartIsKilled(t *testing.T) {
 	if !errors.Is(result.Err, errStartWorkDropped) {
 		t.Errorf("result.Err = %v, want errStartWorkDropped", result.Err)
 	}
-	if isProcessAliveFunc(child.pid) {
-		t.Error("dropped orphan still running after its slot ended")
+	if stopCalls != 1 {
+		t.Errorf("stopProcessFunc called %d times, want exactly 1 (orphan killed on drop)", stopCalls)
+	}
+	if stoppedPID != 4242 {
+		t.Errorf("stopProcessFunc called with PID %d, want 4242", stoppedPID)
 	}
 }
 

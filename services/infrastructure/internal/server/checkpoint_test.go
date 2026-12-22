@@ -63,17 +63,6 @@ func setupCheckpointServer(t *testing.T) (
 	func(),
 ) {
 	t.Helper()
-	return setupCheckpointServerWithRepo(t, nil)
-}
-
-// setupCheckpointServerWithRepo is setupCheckpointServer with the checkpoint
-// repository passed through wrap, when wrap is not nil.
-func setupCheckpointServerWithRepo(t *testing.T, wrap func(checkpoint.Repository) checkpoint.Repository) (
-	*pgxpool.Pool,
-	lettucev1.VolunteerServiceClient,
-	func(),
-) {
-	t.Helper()
 
 	dbURL := os.Getenv("LETTUCE_TEST_DB_URL")
 	if dbURL == "" {
@@ -99,10 +88,7 @@ func setupCheckpointServerWithRepo(t *testing.T, wrap func(checkpoint.Repository
 	resultRepo := result.NewPgxRepository(pool)
 	batchRepo := workunit.NewPgxBatchRepository(pool)
 	creditRepo := credit.NewPgxRepository(pool)
-	var checkpointRepo checkpoint.Repository = checkpoint.NewPgxRepository(pool, storageDir)
-	if wrap != nil {
-		checkpointRepo = wrap(checkpointRepo)
-	}
+	checkpointRepo := checkpoint.NewPgxRepository(pool, storageDir)
 	validationEngine := validation.NewEngine(resultRepo, wuRepo, leafRepo, creditRepo, nil, volunteerRepo, assignRepo, nil, nil, nil, logger, nil, transition.TrustPolicy{}).
 		WithTxRunner(validation.NewPgxFinalizationTxRunner(pool)) // prod-shaped: atomic finalization, as main.go wires it (★BG-21e)
 	volunteerSvc := server.NewVolunteerService(pool, "0.9.0-test", startTime, volunteerRepo, wuRepo, leafRepo, assignRepo, resultRepo, batchRepo, checkpointRepo, validationEngine, logger, transition.TrustPolicy{})
@@ -166,7 +152,7 @@ func createCPTestProject(t *testing.T, pool *pgxpool.Pool, creatorID *types.ID, 
 			is_ongoing, visibility, creator_id
 		) VALUES (
 			$1, $2, $3, $4, 'ACTIVE', 'PARAMETER_SWEEP',
-			'{"runtime":"NATIVE","binaries":{"linux_amd64":"https://example.org/app"},"gpu_required":false,"gpu_type":"","max_memory_mb":4096,"max_disk_mb":10240,"max_cpu_seconds":86400,"network_access":false,"min_vram_gb":0}',
+			'{"runtime":"NATIVE","gpu_required":false,"gpu_type":"","max_memory_mb":4096,"max_disk_mb":10240,"max_cpu_seconds":86400,"network_access":false,"min_vram_gb":0}',
 			'{"redundancy_factor":2,"agreement_threshold":1.0,"comparison_mode":"EXACT","max_retries":3}',
 			$5,
 			'{"transfer_strategy":"INLINE","aggregation_format":"JSON","max_input_size_bytes":1048576,"max_output_size_bytes":104857600}',
@@ -649,7 +635,6 @@ func TestRequestWorkUnit_IncludesCheckpointInfo(t *testing.T) {
 		PublicKey:         key.pub,
 		AvailableRuntimes: []string{"NATIVE"},
 		Hardware: &lettucev1.HardwareCapabilities{
-			Os: "linux", CpuArch: "amd64",
 			CpuCores: 4, MaxCpuCores: 4,
 			MemoryTotalMb: 8192, MaxMemoryMb: 8192,
 			DiskAvailableMb: 10240, MaxDiskMb: 10240,
