@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"cmp"
 	"context"
 	"encoding/base64"
 	"errors"
@@ -110,8 +109,7 @@ func runDoctor(cmd *cobra.Command, args []string) error {
 	// Container and daemon are checked before disk usage because the usage
 	// verdict depends on both: the running daemon's figure is the enforced one,
 	// and a container host without it can only report a partial number (TB-30).
-	probes := daemon.NewRuntimeRegistry()
-	containerUsable, containerVMMemoryMB, containerVMCPUs := checkContainer(rep, logger, probes)
+	containerUsable, containerVMMemoryMB, containerVMCPUs := checkContainer(rep, logger)
 	checkDaemon(rep, cfg.DataDir)
 	lettuceUsedMB, usedMBKnown := checkDiskUsage(rep, cfg.DataDir, cfg.ResourceLimits.MaxDiskGB, containerUsable)
 
@@ -139,17 +137,19 @@ func runDoctor(cmd *cobra.Command, args []string) error {
 		configMemoryMB:      cfg.ResourceLimits.MaxMemoryMB,
 		containerVMMemoryMB: containerVMMemoryMB,
 		containerUsable:     containerUsable,
+		hasGPU:              volunteerHasGPU(),
 		maxDiskMB:           int64(cfg.ResourceLimits.MaxDiskGB) * 1024,
 		maxCPUCores:         runtime.ContainerCPUBudget(cfg.ResourceLimits.MaxCPUCores, containerVMCPUs),
 		configCPUCores:      cfg.ResourceLimits.MaxCPUCores,
 		containerVMCPUs:     containerVMCPUs,
-		dataDir:             cfg.DataDir,
 		freeDataDirMB:       freeDataDirMB,
 		lettuceUsedMB:       lettuceUsedMB,
 		usedMBKnown:         usedMBKnown,
 	}
 	caps.memoryLimitedByVM = containerVMMemoryMB > 0 && caps.maxMemoryMB < caps.configMemoryMB
 	caps.cpuLimitedByVM = containerVMCPUs > 0 && caps.maxCPUCores < caps.configCPUCores
+	caps.maxGPUVRAMMB, caps.gpuCardVRAMMB, caps.gpuVRAMPct, caps.gpuVendors, caps.gpuComputeCapabilities =
+		volunteerGPUBudget()
 	checkMemoryBudget(rep, caps)
 	// Disk and cores gate dispatch exactly as memory does, and used to be the only
 	// two budgets nothing on this machine reported (TB-15). Printed next to the
@@ -161,14 +161,6 @@ func runDoctor(cmd *cobra.Command, args []string) error {
 	checkCPUGrants(rep, cfg.ResourceLimits.MaxCPUCores, cfg.DataDir)
 	checkCPUTimeLimit(rep, cfg.ResourceLimits)
 	liveHeads, _ := fetchHeadsFromAPI()
-	if liveHeads != nil && liveHeads.Machine.GPUCards != nil {
-		caps.gpuCards = liveHeads.Machine.GPUCards
-	} else {
-		// Without an advertised inventory, apply the same filters and
-		// device binding checks that the daemon uses at registration.
-		probes.Register(runtime.NewNativeRuntime(cfg.DataDir, logger))
-		caps.gpuCards = doctorGPUCards(probes, cfg, detectGPUsFunc(), client.TotalMemoryMB())
-	}
 	checkLeafOverrides(rep, cfg.Servers, liveHeads)
 	checkRunPreview(rep, cfg.DataDir)
 	// The affinity fallback confines native work, which the configured limit
@@ -211,11 +203,6 @@ func checkBandwidth(rep *doctorReport, mbps int) {
 		return
 	}
 	rep.add(docInfo, "bandwidth", fmt.Sprintf("%d Mbps (resource_limits.max_bandwidth_mbps) — Lettuce's downloads together stay under it, and so do its uploads; container image pulls (the container engine makes them), `lettuce-volunteer update` and the desktop app's own updates are not limited", mbps), "")
-}
-
-func doctorGPUCards(probes *daemon.RuntimeRegistry, cfg *config.Config, detected []*runtime.GpuDetectionResult, totalMB int64) []*lettucev1.GpuInfo {
-	client.NormalizeGPUMemory(detected, int32(totalMB))
-	return daemon.ConfigureGPUs(probes, cfg, detected)
 }
 
 // doctorThermalCapability detects what the thermal monitor would read on this
@@ -625,7 +612,7 @@ var detectContainerBackendDoctor = runtime.DetectContainerBackendPreferred
 // inside one (macOS/Windows); 0 elsewhere or when the engine did not say.
 // They are the real ceilings for container work and clip the memory and CPU
 // budgets heads are told (TB-63, TB-75).
-func checkContainer(rep *doctorReport, logger *slog.Logger, probes *daemon.RuntimeRegistry) (usable bool, vmMemoryMB, vmCPUs int) {
+func checkContainer(rep *doctorReport, logger *slog.Logger) (usable bool, vmMemoryMB, vmCPUs int) {
 	info := detectContainerBackendDoctor(runtime.BundledPodmanPath(), runtime.ContainerBackend(cfg.ContainerBackend))
 	if info.Backend == runtime.BackendNone {
 		rep.add(docInfo, "container", "no container engine found (Docker or Podman) — container leafs need one; native/wasm leafs still run",
@@ -673,9 +660,6 @@ func checkContainer(rep *doctorReport, logger *slog.Logger, probes *daemon.Runti
 		rep.add(docInfo, "image store", "could not determine the container image-store path from the engine",
 			"if a big-image pull fails with ENOSPC, check free space where the engine stores images (Docker data-root / Podman graphroot)")
 	}
-	// ConfigureGPUs only inspects the backend and local device bindings.
-	// It does not need the engine connection after the probe returns.
-	probes.Register(cr)
 	return true, vmMemoryMB, vmCPUs
 }
 
@@ -1064,8 +1048,6 @@ func checkOneHead(ctx context.Context, rep *doctorReport, logger *slog.Logger, s
 				caps.maxCPUCores, caps.containerVMCPUs, caps.configCPUCores)
 		case res.coresBlocked > 0:
 			remedy = fmt.Sprintf("raise resource_limits.max_cpu_cores (currently %d) to cover the per-leaf requirements below, then restart the daemon to re-advertise", caps.maxCPUCores)
-		case res.vramBlocked > 0 && caps.gpuCards != nil:
-			remedy = "check the GPU memory requirements below against the cards that support each leaf"
 		case res.vramBlocked > 0:
 			remedy = fmt.Sprintf("raise resource_limits.max_gpu_vram_pct (currently %d%%, giving %d MB of your %d MB card) to cover the per-leaf requirements below, then restart the daemon to re-advertise",
 				caps.gpuVRAMPct, caps.maxGPUVRAMMB, caps.gpuCardVRAMMB)
@@ -1154,9 +1136,7 @@ type volunteerCaps struct {
 	configCPUCores  int
 	containerVMCPUs int
 	cpuLimitedByVM  bool
-	// Each enabled card carries its own runtime support and budget. A nil
-	// inventory means an older daemon sent only the aggregate figures below.
-	gpuCards []*lettucev1.GpuInfo
+	// The GPU budgets, the last three dimensions dispatch matches on (TB-21).
 	// maxGPUVRAMMB is the ALLOWED VRAM — card capacity * max_gpu_vram_pct / 100,
 	// exactly what the head compares a leaf against — never the raw card size;
 	// comparing against capacity would report machines eligible that the head
@@ -1173,7 +1153,6 @@ type volunteerCaps struct {
 	// (<= 0 when unknown). Not a dispatch dimension: it feeds the per-leaf
 	// LOCAL download-gate note (TB-24), which uses the same thresholds as the
 	// daemon's live gate so the two can never disagree.
-	dataDir       string
 	freeDataDirMB int64
 	// lettuceUsedMB is Lettuce's measured disk usage from checkDiskUsage, valid
 	// only when usedMBKnown — a partial (workspace-only, images unmeasured)
@@ -1220,9 +1199,8 @@ func localDiskFetchNote(req leafRequirements, caps volunteerCaps) string {
 		assumed = fmt.Sprintf(" (the leaf declares no disk need; %d MB is the assumed fallback)", need)
 	}
 
-	dataDirMB, _ := daemon.LocalDiskNeedMB(caps.dataDir, need, req.needsContainer, false, req.files, req.workspaceMB, caps.maxDiskMB)
-	need = dataDirMB - daemon.DiskFloorMB
 	if caps.freeDataDirMB > 0 {
+		dataDirMB, _ := daemon.LeafDiskThresholds(need, req.needsContainer, false)
 		if caps.freeDataDirMB < dataDirMB {
 			if req.needsContainer {
 				return fmt.Sprintf("a fresh image download for this leaf is currently disk-gated: it needs %d MB free (+%d MB floor), %d MB available%s — work on an already-downloaded image still runs",
@@ -1275,8 +1253,6 @@ type eligibilityResult struct {
 // whether this machine will ever run it, so the two commands cannot answer the
 // same question differently (TB-4).
 type leafRequirements struct {
-	files          []runtime.SharedArtifact
-	workspaceMB    int32
 	name           string
 	needsContainer bool
 	nativeCapable  bool
@@ -1296,6 +1272,16 @@ type leafRequirements struct {
 	gpuVRAMMB            int
 	gpuType              string
 	gpuComputeCapability string
+	// The two gpu_required flags kept SEPARATE, because the dispatch predicate keys
+	// each GPU sub-gate on a different one and mirroring that exactly is the whole
+	// point of this struct: presence and VRAM on either flag, the vendor gate on
+	// execution_config.gpu_required alone, compute capability on
+	// resource_requirements.gpu_required alone. Collapsing them to one boolean makes
+	// the client STRICTER than the head — reporting a machine ineligible for a leaf
+	// it would actually be sent, which is the same divergence as the original defect
+	// pointing the other way.
+	specGPURequired bool
+	rrGPURequired   bool
 	// raiseDiskGBHint is the RUNNING daemon's answer to "what max_disk_gb lets
 	// this machine run this leaf" — computed from live usage and real image
 	// cachedness (daemon.DiskAllowanceGBToCover), inputs no recomputation here
@@ -1334,6 +1320,8 @@ func leafRequirementsFromSpec(name, image string, binaries map[string]string, me
 		needsContainer:       image != "",
 		memoryMB:             memoryMB,
 		needsGPU:             gpuRequired || needs.gpuRequired,
+		specGPURequired:      gpuRequired,
+		rrGPURequired:        needs.gpuRequired,
 		diskMB:               needs.diskMB,
 		cpuCores:             needs.cpuCores,
 		gpuVRAMMB:            needs.gpuVRAMMB,
@@ -1400,29 +1388,44 @@ func classifyLeaf(req leafRequirements, caps volunteerCaps, srv config.ServerCon
 	case req.needsContainer && !caps.containerUsable:
 		return leafEligibility{name: req.name, eligible: false, reason: "needs a container runtime"}, "container"
 	case req.needsContainer && !srv.TrustsRuntime("CONTAINER"):
-		return leafEligibility{name: req.name, eligible: false, reason: fmt.Sprintf("needs the CONTAINER runtime, which you have not trusted this head to run (opt in: lettuce-volunteer heads trust %s container)", head)}, "trust"
+		return leafEligibility{name: req.name, eligible: false, reason:
+			fmt.Sprintf("needs the CONTAINER runtime, which you have not trusted this head to run (opt in: lettuce-volunteer heads trust %s container)", head)}, "trust"
 	case !req.needsContainer && req.nativeCapable && !req.wasmCapable && !srv.TrustsRuntime("NATIVE"):
-		return leafEligibility{name: req.name, eligible: false, reason: fmt.Sprintf("needs the NATIVE runtime, which you have not trusted this head to run (opt in: lettuce-volunteer heads trust %s native)", head)}, "trust"
-	}
-	if req.needsGPU {
-		if reason := caps.selectGPU(req); reason != "" {
-			return leafEligibility{name: req.name, reason: reason}, "gpu"
-		}
-	}
-	switch {
+		return leafEligibility{name: req.name, eligible: false, reason:
+			fmt.Sprintf("needs the NATIVE runtime, which you have not trusted this head to run (opt in: lettuce-volunteer heads trust %s native)", head)}, "trust"
+	case req.needsGPU && !caps.hasGPU:
+		return leafEligibility{name: req.name, eligible: false, reason: "needs a GPU; none detected/enabled"}, "gpu"
+	// Vendor is gated on execution_config.gpu_required ALONE, and compute capability
+	// on resource_requirements.gpu_required alone — not on the OR — because that is
+	// how the dispatch predicate keys them. A leaf setting only the other flag has
+	// that sub-gate skipped head-side, so applying it here would refuse a machine
+	// the head would happily send work to. Each is also skipped when the leaf did
+	// not state a requirement or the daemon did not report a budget — the
+	// unknown-is-not-zero rule, as for disk and cores below.
+	case req.specGPURequired && requiresSpecificGPUType(req.gpuType) && len(caps.gpuVendors) > 0 &&
+		!containsFold(caps.gpuVendors, req.gpuType):
+		return leafEligibility{name: req.name, eligible: false, reason:
+			fmt.Sprintf("needs a %s GPU; yours is %s", strings.ToUpper(req.gpuType), strings.Join(caps.gpuVendors, "/"))}, "gpu"
+	case req.rrGPURequired && req.gpuComputeCapability != "" && len(caps.gpuComputeCapabilities) > 0 &&
+		!containsFold(caps.gpuComputeCapabilities, req.gpuComputeCapability):
+		return leafEligibility{name: req.name, eligible: false, reason:
+			fmt.Sprintf("needs GPU compute capability %s; yours is %s",
+				req.gpuComputeCapability, strings.Join(caps.gpuComputeCapabilities, "/"))}, "gpu"
 	// A card too small at 100% is hardware, not a setting, so it is judged here
 	// with the other unfixable gates rather than with the VRAM-percentage gate
 	// below (same wording either way — vramRemedy detects the too-small card).
-	case req.needsGPU && (caps.gpuCards != nil || caps.gpuCardVRAMMB > 0) && req.gpuVRAMMB > caps.gpuCardVRAMMB:
+	case req.needsGPU && req.gpuVRAMMB > 0 && caps.gpuCardVRAMMB > 0 && req.gpuVRAMMB > caps.gpuCardVRAMMB:
 		return leafEligibility{name: req.name, eligible: false, reason: vramBlockedReason(req, caps)}, "vram"
 	// Memory and cores are judged against the budgets of the leaf's runtime
 	// (TB-85): a container leaf against what the container engine's VM can
 	// give, any other against the configured limits.
 	case req.needsContainer && req.memoryMB > caps.maxMemoryMB && caps.memoryLimitedByVM:
-		return leafEligibility{name: req.name, eligible: false, reason: fmt.Sprintf("needs %d MB memory > the %d MB container work can get on this machine (the container engine's virtual machine has %d MB; enlarge it — Podman: `podman machine set --memory` — then restart; raising max_memory_mb alone changes nothing)",
-			req.memoryMB, caps.maxMemoryMB, caps.containerVMMemoryMB)}, "memory"
+		return leafEligibility{name: req.name, eligible: false, reason:
+			fmt.Sprintf("needs %d MB memory > the %d MB container work can get on this machine (the container engine's virtual machine has %d MB; enlarge it — Podman: `podman machine set --memory` — then restart; raising max_memory_mb alone changes nothing)",
+				req.memoryMB, caps.maxMemoryMB, caps.containerVMMemoryMB)}, "memory"
 	case req.memoryMB > caps.memoryBudgetFor(req):
-		return leafEligibility{name: req.name, eligible: false, reason: fmt.Sprintf("needs %d MB memory > your limit %d MB", req.memoryMB, caps.memoryBudgetFor(req))}, "memory"
+		return leafEligibility{name: req.name, eligible: false, reason:
+			fmt.Sprintf("needs %d MB memory > your limit %d MB", req.memoryMB, caps.memoryBudgetFor(req))}, "memory"
 	// The two budget gates are skipped when the budget itself is unknown (zero).
 	// `leafs list` reads these from the RUNNING daemon, so an upgraded binary
 	// talking to a daemon started before this change would see 0 and report every
@@ -1437,15 +1440,18 @@ func classifyLeaf(req leafRequirements, caps volunteerCaps, srv config.ServerCon
 			// number below leaves the volunteer still gated after pasting it (TB-41).
 			raiseGB, sized = req.raiseDiskGBHint, " — sized to clear this machine's current usage too"
 		}
-		return leafEligibility{name: req.name, eligible: false, reason: fmt.Sprintf("needs %d MB disk > your allowance %d MB (raise it: lettuce-volunteer config set resource_limits.max_disk_gb %d, then restart%s)",
-			req.diskMB, caps.maxDiskMB, raiseGB, sized)}, "disk"
+		return leafEligibility{name: req.name, eligible: false, reason:
+			fmt.Sprintf("needs %d MB disk > your allowance %d MB (raise it: lettuce-volunteer config set resource_limits.max_disk_gb %d, then restart%s)",
+				req.diskMB, caps.maxDiskMB, raiseGB, sized)}, "disk"
 	case req.needsContainer && caps.maxCPUCores > 0 && req.cpuCores > caps.maxCPUCores && caps.cpuLimitedByVM:
-		return leafEligibility{name: req.name, eligible: false, reason: fmt.Sprintf("needs %d CPU cores > the %d container work can get on this machine (the container engine's virtual machine has %d CPUs; give it more — Podman: `podman machine set --cpus` — then restart; raising max_cpu_cores alone changes nothing)",
-			req.cpuCores, caps.maxCPUCores, caps.containerVMCPUs)}, "cores"
+		return leafEligibility{name: req.name, eligible: false, reason:
+			fmt.Sprintf("needs %d CPU cores > the %d container work can get on this machine (the container engine's virtual machine has %d CPUs; give it more — Podman: `podman machine set --cpus` — then restart; raising max_cpu_cores alone changes nothing)",
+				req.cpuCores, caps.maxCPUCores, caps.containerVMCPUs)}, "cores"
 	case caps.cpuBudgetFor(req) > 0 && req.cpuCores > caps.cpuBudgetFor(req):
-		return leafEligibility{name: req.name, eligible: false, reason: fmt.Sprintf("needs %d CPU cores > your limit %d (raise it: lettuce-volunteer config set resource_limits.max_cpu_cores %d, then restart)",
-			req.cpuCores, caps.cpuBudgetFor(req), req.cpuCores)}, "cores"
-	case req.needsGPU && (caps.gpuCards != nil || caps.maxGPUVRAMMB > 0) && req.gpuVRAMMB > caps.maxGPUVRAMMB:
+		return leafEligibility{name: req.name, eligible: false, reason:
+			fmt.Sprintf("needs %d CPU cores > your limit %d (raise it: lettuce-volunteer config set resource_limits.max_cpu_cores %d, then restart)",
+				req.cpuCores, caps.cpuBudgetFor(req), req.cpuCores)}, "cores"
+	case req.needsGPU && req.gpuVRAMMB > 0 && caps.maxGPUVRAMMB > 0 && req.gpuVRAMMB > caps.maxGPUVRAMMB:
 		return leafEligibility{name: req.name, eligible: false, reason: vramBlockedReason(req, caps)}, "vram"
 	default:
 		return leafEligibility{name: req.name, eligible: true}, ""
@@ -1481,60 +1487,11 @@ func vramBlockedReason(req leafRequirements, caps volunteerCaps) string {
 		vramRemedy(req.gpuVRAMMB, caps))
 }
 
-// selectGPU sets the VRAM budget on classifyLeaf's local copy. If no card
-// clears the budget, describe the largest otherwise compatible card so a
-// settings remedy is offered only when a larger share could actually help.
-func (c *volunteerCaps) selectGPU(req leafRequirements) string {
-	vendor := strings.ToUpper(strings.TrimSpace(req.gpuType))
-	switch vendor {
-	case "METAL":
-		vendor = "APPLE"
-	case "ANY":
-		vendor = ""
-	}
-	cc := req.gpuComputeCapability
-	if c.gpuCards == nil {
-		// Older daemons only report aggregate budgets. Leave missing
-		// dimensions unknown, as with CPU and disk limits.
-		switch {
-		case !c.hasGPU:
-			return "needs a GPU; none detected/enabled"
-		case vendor != "" && len(c.gpuVendors) > 0 && !containsFold(c.gpuVendors, vendor):
-			return fmt.Sprintf("needs a %s GPU; yours is %s", vendor, strings.Join(c.gpuVendors, "/"))
-		case cc != "" && len(c.gpuComputeCapabilities) > 0 && !containsFold(c.gpuComputeCapabilities, cc):
-			return fmt.Sprintf("needs GPU compute capability %s; yours is %s", cc, strings.Join(c.gpuComputeCapabilities, "/"))
-		}
-		return ""
-	}
-	kind := runtimeKindOf(req)
-	found := false
-	for _, card := range c.gpuCards {
-		pct, size := int(card.GetMaxVramPct()), int(card.GetVramMb())
-		if pct <= 0 || pct > 100 || size < 0 || !containsFold(card.GetSupportedRuntimes(), kind) ||
-			(vendor != "" && !strings.EqualFold(vendor, strings.TrimSpace(card.GetVendor()))) ||
-			(cc != "" && cc != card.GetComputeCapability()) {
-			continue
-		}
-		allowed := int(int64(size) * int64(pct) / 100)
-		if !found || size > c.gpuCardVRAMMB || allowed >= req.gpuVRAMMB {
-			c.gpuCardVRAMMB, c.gpuVRAMPct, c.maxGPUVRAMMB = size, pct, allowed
-			found = true
-		}
-		if allowed >= req.gpuVRAMMB {
-			return ""
-		}
-	}
-	if found {
-		return ""
-	}
-	need := "GPU"
-	if vendor != "" {
-		need = vendor + " GPU"
-	}
-	if cc != "" {
-		need += " with compute capability " + cc
-	}
-	return fmt.Sprintf("no enabled %s supports the %s runtime", need, kind)
+// requiresSpecificGPUType reports whether a leaf's gpu_type constrains the vendor.
+// Empty and "ANY" do not — matching the dispatch predicate, which admits both.
+func requiresSpecificGPUType(gpuType string) bool {
+	t := strings.ToUpper(strings.TrimSpace(gpuType))
+	return t != "" && t != "ANY"
 }
 
 // describeVRAMAllowance spells out where the allowed figure came from, because
@@ -1563,9 +1520,6 @@ func vramRemedy(needMB int, caps volunteerCaps) string {
 		return "; your card is too small for this leaf whatever percentage you allow"
 	}
 	pct := (needMB*100 + card - 1) / card
-	if caps.gpuCards != nil {
-		return fmt.Sprintf("; this card needs at least %d%% (check max_gpu_vram_pct and any per-card override)", pct)
-	}
 	if pct > 100 {
 		pct = 100
 	}
@@ -1613,17 +1567,11 @@ func evaluateLeafEligibility(leafs []*lettucev1.LeafInfo, caps volunteerCaps, sr
 				diskMB:               rr.GetMinDiskMb(),
 				cpuCores:             int(rr.GetMinCpuCores()),
 				gpuVRAMMB:            int(rr.GetMinGpuVramMb()),
-				gpuType:              cmp.Or(es.GetGpuType(), rr.GetGpuType()),
+				gpuType:              rr.GetGpuType(),
 				gpuComputeCapability: rr.GetGpuComputeCapability(),
 				gpuRequired:          rr.GetGpuRequired(),
 			})
 		gate := daemonGates[name]
-		if gate == nil {
-			req.workspaceMB = es.GetMaxDiskMb()
-			for _, a := range es.GetSharedArtifacts() {
-				req.files = append(req.files, runtime.SharedArtifact{Name: a.GetName(), URL: a.GetUrl(), SHA256: a.GetSha256(), SizeBytes: a.GetSizeBytes()})
-			}
-		}
 		if gate != nil {
 			req.raiseDiskGBHint = gate.RaiseToGB
 		}
@@ -1667,6 +1615,36 @@ func evaluateLeafEligibility(leafs []*lettucev1.LeafInfo, caps volunteerCaps, sr
 
 // detectGPUsFunc is overridable in tests; defaults to real GPU detection.
 var detectGPUsFunc = runtime.DetectGPUs
+
+// volunteerHasGPU reports whether this volunteer can run GPU work: GPU tasks must be
+// enabled in config (max_gpu_vram_pct != 0) AND a GPU must actually be present.
+func volunteerHasGPU() bool {
+	if cfg.ResourceLimits.MaxGPUVRAMPct == 0 {
+		return false
+	}
+	return len(detectGPUsFunc()) > 0
+}
+
+// volunteerGPUBudget reports this machine's GPU capabilities in the terms dispatch
+// matches leafs against (TB-21): the largest ALLOWED VRAM across its cards, the
+// card and percentage that produced it, and the vendors and compute capabilities
+// on offer. Runs the detected GPUs through the same config-application the
+// registration path uses (client.ApplyGPUConfig), then reduces them exactly as the
+// head does — largest allowed figure wins.
+func volunteerGPUBudget() (vramMB, cardVRAMMB, vramPct int, vendors, computeCapabilities []string) {
+	for _, g := range client.ApplyGPUConfig(cfg, detectGPUsFunc()) {
+		if eff := int(g.GetVramMb()) * int(g.GetMaxVramPct()) / 100; eff > vramMB {
+			vramMB, cardVRAMMB, vramPct = eff, int(g.GetVramMb()), int(g.GetMaxVramPct())
+		}
+		if v := strings.ToUpper(strings.TrimSpace(g.GetVendor())); v != "" {
+			vendors = append(vendors, v)
+		}
+		if cc := g.GetComputeCapability(); cc != "" {
+			computeCapabilities = append(computeCapabilities, cc)
+		}
+	}
+	return vramMB, cardVRAMMB, vramPct, vendors, computeCapabilities
+}
 
 func statusOrUnknown(s string) string {
 	if s == "" {

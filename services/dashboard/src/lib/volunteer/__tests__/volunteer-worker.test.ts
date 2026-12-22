@@ -1,8 +1,7 @@
 // Tests for volunteer-worker.ts logic.
 // The worker runs in a DedicatedWorkerGlobalScope, so we mock self.postMessage,
-// WebAssembly.compile, etc.
+// WebAssembly.compileStreaming, etc.
 
-import { createHash, webcrypto } from "node:crypto";
 import type {
   MainToWorkerMessage,
   WorkerToMainMessage,
@@ -12,15 +11,17 @@ import type {
 // Capture messages posted by the worker.
 const postedMessages: WorkerToMainMessage[] = [];
 
-const moduleBytes = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]);
-const moduleHash = createHash("sha256").update(moduleBytes).digest("hex");
+// Mock crypto.subtle for sha256Hex.
+const mockSha256 = new Uint8Array(32);
+for (let i = 0; i < 32; i++) mockSha256[i] = i;
 Object.defineProperty(global, "crypto", {
-  // Node 20's Web Crypto rejects ArrayBuffers created in the jsdom realm.
-  // Wrap the original bytes in a Node Buffer and use the real digest.
   value: {
     subtle: {
-      digest: (algorithm: string, bytes: ArrayBuffer) =>
-        webcrypto.subtle.digest(algorithm, Buffer.from(bytes)),
+      digest: jest.fn().mockResolvedValue(mockSha256.buffer),
+    },
+    getRandomValues: (arr: Uint8Array) => {
+      for (let i = 0; i < arr.length; i++) arr[i] = 42;
+      return arr;
     },
   },
   writable: true,
@@ -57,7 +58,7 @@ Object.defineProperty(global, "performance", {
 const mockFetch = jest.fn();
 global.fetch = mockFetch;
 
-// Mock WebAssembly.compile and WebAssembly.instantiate.
+// Mock WebAssembly.compileStreaming and WebAssembly.instantiate.
 const mockWasmMemory = {
   buffer: new ArrayBuffer(65536),
 };
@@ -71,7 +72,7 @@ const mockWasmModule = {};
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 (global as any).WebAssembly = {
-  compile: jest.fn().mockResolvedValue(mockWasmModule),
+  compileStreaming: jest.fn().mockResolvedValue(mockWasmModule),
   instantiate: jest.fn().mockResolvedValue(mockWasmInstance),
   Memory: class {
     buffer: ArrayBuffer;
@@ -93,7 +94,6 @@ function makeWorkUnit(overrides: Partial<WorkUnitResponse> = {}): WorkUnitRespon
     deadline_seconds: 3600,
     execution_spec: {
       binaries: { wasm: "http://example.com/compute.wasm" },
-      binary_checksums: { wasm: moduleHash },
       gpu_required: false,
       max_memory_mb: 4096,
       max_disk_mb: 51200,
@@ -108,8 +108,8 @@ describe("volunteer-worker", () => {
     postedMessages.length = 0;
     jest.clearAllMocks();
     mockPerformanceNow.mockReturnValue(5000);
-    mockFetch.mockResolvedValue({ ok: true, arrayBuffer: async () => moduleBytes.slice().buffer });
-    (WebAssembly.compile as jest.Mock).mockResolvedValue(mockWasmModule);
+    mockFetch.mockResolvedValue({ ok: true, text: () => Promise.resolve("mock") });
+    (WebAssembly.compileStreaming as jest.Mock).mockResolvedValue(mockWasmModule);
     (WebAssembly.instantiate as jest.Mock).mockResolvedValue(mockWasmInstance);
     mockWasmInstance.exports._start = jest.fn();
     onMessageHandler = null;
@@ -130,124 +130,6 @@ describe("volunteer-worker", () => {
     expect(readyMsg).toBeDefined();
   });
 
-  // Wait for the worker's reply rather than timing an asynchronous digest.
-  function execute(workUnit: WorkUnitResponse, gpuEnabled = false): Promise<WorkerToMainMessage> {
-    return new Promise((resolve) => {
-      (self.postMessage as jest.Mock).mockImplementationOnce((msg: WorkerToMainMessage) => {
-        postedMessages.push(msg);
-        resolve(msg);
-      });
-      onMessageHandler!({
-        data: { type: "execute", workUnit, gpuEnabled },
-      } as MessageEvent<MainToWorkerMessage>);
-    });
-  }
-
-  it.each([
-    ["missing", undefined],
-    ["malformed", "invalid"],
-    ["mismatched", "1".repeat(64)],
-  ])("refuses a %s WASM checksum before running any code", async (_, checksum) => {
-    await loadWorker();
-    const unit = makeWorkUnit();
-    unit.execution_spec.binary_checksums = checksum ? { wasm: checksum } : undefined;
-    expect(await execute(unit)).toMatchObject({ type: "error", fatal: true, message: expect.stringMatching(/checksum/i) });
-    expect(WebAssembly.compile).not.toHaveBeenCalled();
-    expect(WebAssembly.instantiate).not.toHaveBeenCalled();
-    expect(mockWasmInstance.exports._start).not.toHaveBeenCalled();
-  });
-
-  it("rejects a fallback URL without a WASM checksum", async () => {
-    await loadWorker();
-    const unit = makeWorkUnit({ code_artifact_url: "https://example.org/fallback.wasm" });
-    unit.execution_spec.binaries = {};
-    delete unit.execution_spec.binary_checksums;
-    expect(await execute(unit)).toMatchObject({ type: "error", fatal: true });
-    expect(mockFetch).not.toHaveBeenCalled();
-  });
-
-  it("checks new bytes even when the same URL has a cached module", async () => {
-    await loadWorker();
-    expect(await execute(makeWorkUnit())).toMatchObject({ type: "result" });
-    expect(await execute(makeWorkUnit())).toMatchObject({ type: "result" });
-    mockFetch.mockResolvedValueOnce({ ok: true, arrayBuffer: async () => new Uint8Array([99]).buffer });
-    expect(await execute(makeWorkUnit())).toMatchObject({ type: "error", fatal: true, message: expect.stringMatching(/checksum/i) });
-    expect(mockWasmInstance.exports._start).toHaveBeenCalledTimes(2);
-    expect(WebAssembly.compile).toHaveBeenCalledTimes(1);
-  });
-
-  describe("external WebGPU results", () => {
-    const dispatchGPUCompute = jest.fn();
-    const gpuUnit = () => {
-      const unit = makeWorkUnit();
-      unit.execution_spec.gpu_required = true;
-      unit.execution_spec.binaries.wgsl = "https://example.org/compute.wgsl";
-      return unit;
-    };
-
-    let gpuInput: Uint8Array | null;
-    beforeEach(async () => {
-      dispatchGPUCompute.mockReset();
-      jest.doMock("../webgpu-dispatch", () => ({ dispatchGPUCompute }));
-      await loadWorker();
-      gpuInput = Uint8Array.of(3);
-      const { BrowserWASI } = await import("../wasi-shim");
-      jest.spyOn(BrowserWASI.prototype, "getFileContents").mockImplementation((path) => {
-        if (path === "/work/gpu_input.bin") return gpuInput;
-        if (path === "/work/output.dat") return Uint8Array.of(7);
-        return null;
-      });
-      jest.spyOn(BrowserWASI.prototype, "getStdout").mockReturnValue(Uint8Array.of(5));
-    });
-
-    afterEach(() => {
-      jest.restoreAllMocks();
-      jest.dontMock("../webgpu-dispatch");
-    });
-
-    it("hashes and submits only the exact JSON encoded shader answers", async () => {
-      for (const answer of [41, 99]) {
-        const bytes = Uint8Array.of(answer);
-        dispatchGPUCompute.mockResolvedValueOnce(bytes);
-        const unit = gpuUnit();
-        unit.execution_spec.binaries.wgsl = "https://example.org/" + answer + ".wgsl";
-        const msg = await execute(unit, true);
-        if (msg.type !== "result") throw new Error(JSON.stringify(msg));
-        const expected = Buffer.from(JSON.stringify({ gpu_output_base64: Buffer.from(bytes).toString("base64") }));
-        expect(Buffer.from(msg.output)).toEqual(expected);
-        expect(msg.checksum).toBe(createHash("sha256").update(expected).digest("hex"));
-      }
-      expect(dispatchGPUCompute).toHaveBeenCalledTimes(2);
-      expect(mockWasmInstance.exports._start).toHaveBeenCalledTimes(2);
-    });
-
-    it("never falls back to CPU output if GPU work is disabled or has no input", async () => {
-      expect(await execute(gpuUnit())).toMatchObject({ type: "error", fatal: true });
-      gpuInput = null;
-      expect(await execute(gpuUnit(), true)).toMatchObject({ type: "error", fatal: true });
-      gpuInput = new Uint8Array(0);
-      expect(await execute(gpuUnit(), true)).toMatchObject({ type: "error", fatal: true });
-      expect(dispatchGPUCompute).not.toHaveBeenCalled();
-    });
-
-    it("rejects a blank shader or a failed dispatch", async () => {
-      const unit = gpuUnit();
-      unit.execution_spec.binaries.wgsl = "";
-      expect(await execute(unit, true)).toMatchObject({ type: "error", fatal: true });
-      expect(dispatchGPUCompute).not.toHaveBeenCalled();
-      dispatchGPUCompute.mockRejectedValueOnce(new Error("invalid shader"));
-      expect(await execute(gpuUnit(), true)).toMatchObject({ type: "error", fatal: true, message: expect.stringMatching(/invalid shader/) });
-    });
-
-    it("keeps the CPU file and checksum on a CPU job even with GPU enabled", async () => {
-      const msg = await execute(makeWorkUnit(), true);
-      if (msg.type !== "result") throw new Error(JSON.stringify(msg));
-      expect(Buffer.from(msg.output)).toEqual(Buffer.from([7]));
-      expect(msg.checksum).toBe(createHash("sha256").update(Buffer.from([7])).digest("hex"));
-      expect(dispatchGPUCompute).not.toHaveBeenCalled();
-    });
-  });
-
   it("posts error when work unit has no WASM binary URL", async () => {
     await loadWorker();
     postedMessages.length = 0;
@@ -263,7 +145,14 @@ describe("volunteer-worker", () => {
       code_artifact_url: undefined,
     });
 
-    await execute(wu);
+    if (onMessageHandler) {
+      onMessageHandler({
+        data: { type: "execute", workUnit: wu, gpuEnabled: false },
+      } as MessageEvent<MainToWorkerMessage>);
+    }
+
+    // Allow async to settle.
+    await new Promise((r) => setTimeout(r, 10));
 
     const errorMsg = postedMessages.find((m) => m.type === "error");
     expect(errorMsg).toBeDefined();
@@ -274,7 +163,7 @@ describe("volunteer-worker", () => {
   });
 
   it("posts error when WASM compilation fails", async () => {
-    (WebAssembly.compile as jest.Mock).mockRejectedValue(
+    (WebAssembly.compileStreaming as jest.Mock).mockRejectedValue(
       new Error("compilation error")
     );
 
@@ -283,7 +172,13 @@ describe("volunteer-worker", () => {
 
     const wu = makeWorkUnit();
 
-    await execute(wu);
+    if (onMessageHandler) {
+      onMessageHandler({
+        data: { type: "execute", workUnit: wu, gpuEnabled: false },
+      } as MessageEvent<MainToWorkerMessage>);
+    }
+
+    await new Promise((r) => setTimeout(r, 10));
 
     const errorMsg = postedMessages.find((m) => m.type === "error");
     expect(errorMsg).toBeDefined();
@@ -303,7 +198,13 @@ describe("volunteer-worker", () => {
 
     const wu = makeWorkUnit();
 
-    await execute(wu);
+    if (onMessageHandler) {
+      onMessageHandler({
+        data: { type: "execute", workUnit: wu, gpuEnabled: false },
+      } as MessageEvent<MainToWorkerMessage>);
+    }
+
+    await new Promise((r) => setTimeout(r, 10));
 
     const errorMsg = postedMessages.find((m) => m.type === "error");
     expect(errorMsg).toBeDefined();
@@ -325,7 +226,13 @@ describe("volunteer-worker", () => {
 
     const wu = makeWorkUnit();
 
-    await execute(wu);
+    if (onMessageHandler) {
+      onMessageHandler({
+        data: { type: "execute", workUnit: wu, gpuEnabled: false },
+      } as MessageEvent<MainToWorkerMessage>);
+    }
+
+    await new Promise((r) => setTimeout(r, 10));
 
     const resultMsg = postedMessages.find((m) => m.type === "result");
     expect(resultMsg).toBeDefined();
@@ -356,7 +263,13 @@ describe("volunteer-worker", () => {
 
     const wu = makeWorkUnit();
 
-    await execute(wu);
+    if (onMessageHandler) {
+      onMessageHandler({
+        data: { type: "execute", workUnit: wu, gpuEnabled: false },
+      } as MessageEvent<MainToWorkerMessage>);
+    }
+
+    await new Promise((r) => setTimeout(r, 10));
 
     // Should NOT be an error — normal completion.
     const errorMsg = postedMessages.find(
@@ -381,7 +294,13 @@ describe("volunteer-worker", () => {
 
     const wu = makeWorkUnit();
 
-    await execute(wu);
+    if (onMessageHandler) {
+      onMessageHandler({
+        data: { type: "execute", workUnit: wu, gpuEnabled: false },
+      } as MessageEvent<MainToWorkerMessage>);
+    }
+
+    await new Promise((r) => setTimeout(r, 10));
 
     const errorMsg = postedMessages.find((m) => m.type === "error");
     expect(errorMsg).toBeDefined();
@@ -401,7 +320,13 @@ describe("volunteer-worker", () => {
     const inputB64 = btoa("test input");
     const wu = makeWorkUnit({ input_data: inputB64 });
 
-    await execute(wu);
+    if (onMessageHandler) {
+      onMessageHandler({
+        data: { type: "execute", workUnit: wu, gpuEnabled: false },
+      } as MessageEvent<MainToWorkerMessage>);
+    }
+
+    await new Promise((r) => setTimeout(r, 10));
 
     // The worker should have completed successfully.
     const resultMsg = postedMessages.find((m) => m.type === "result");
@@ -417,7 +342,6 @@ describe("volunteer-worker", () => {
     const wu = makeWorkUnit({
       execution_spec: {
         binaries: {},
-        binary_checksums: { wasm: moduleHash },
         gpu_required: false,
         max_memory_mb: 4096,
         max_disk_mb: 51200,
@@ -426,16 +350,22 @@ describe("volunteer-worker", () => {
       code_artifact_url: "http://example.com/fallback.wasm",
     });
 
-    await execute(wu);
+    if (onMessageHandler) {
+      onMessageHandler({
+        data: { type: "execute", workUnit: wu, gpuEnabled: false },
+      } as MessageEvent<MainToWorkerMessage>);
+    }
+
+    await new Promise((r) => setTimeout(r, 10));
 
     // fetch should have been called with the fallback URL.
-    expect(mockFetch).toHaveBeenCalledWith("http://example.com/fallback.wasm", { cache: "no-cache" });
+    expect(mockFetch).toHaveBeenCalledWith("http://example.com/fallback.wasm");
   });
 
   it("sets abort flag on 'abort' message", async () => {
     // Make compilation hang so we can abort mid-execution.
     let resolveCompile: (value: unknown) => void;
-    (WebAssembly.compile as jest.Mock).mockReturnValue(
+    (WebAssembly.compileStreaming as jest.Mock).mockReturnValue(
       new Promise((resolve) => {
         resolveCompile = resolve;
       })
@@ -446,7 +376,12 @@ describe("volunteer-worker", () => {
 
     const wu = makeWorkUnit();
 
-    const reply = execute(wu);
+    // Start execution.
+    if (onMessageHandler) {
+      onMessageHandler({
+        data: { type: "execute", workUnit: wu, gpuEnabled: false },
+      } as MessageEvent<MainToWorkerMessage>);
+    }
 
     // Send abort before compilation resolves.
     if (onMessageHandler) {
@@ -457,7 +392,7 @@ describe("volunteer-worker", () => {
 
     // Now resolve compilation.
     resolveCompile!(mockWasmModule);
-    await reply;
+    await new Promise((r) => setTimeout(r, 10));
 
     // Should get an "aborted" error, not a result.
     const abortedMsg = postedMessages.find(

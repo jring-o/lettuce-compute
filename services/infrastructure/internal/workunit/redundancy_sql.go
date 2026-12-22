@@ -15,9 +15,11 @@ package workunit
 // fragment evaluates IDENTICALLY to the pre-#50 expression, so dispatch / dead-letter behavior
 // is byte-for-byte unchanged.
 
-// The configured target before any spot-check promotion.
-func configuredTargetSQL(wu, l string) string {
+// effTargetSQL: how many copies to dispatch. spot_check forces 2 (the old
+// effectiveRedundancy=2 override). Mirrors RedundancyPolicy.TargetCopies.
+func effTargetSQL(wu, l string) string {
 	return `(CASE
+		WHEN ` + wu + `.spot_check THEN 2
 		WHEN ` + wu + `.target_copies > 0 THEN ` + wu + `.target_copies
 		WHEN COALESCE((` + l + `.validation_config->>'target_copies')::int, 0) > 0
 			THEN (` + l + `.validation_config->>'target_copies')::int
@@ -25,28 +27,12 @@ func configuredTargetSQL(wu, l string) string {
 	END)`
 }
 
-// A stamp promotes a single copy to two. It must never lower a larger
-// target, even for a stamp from an older policy. Match ResolvePolicy.
-func effTargetSQL(wu, l string) string {
-	return `GREATEST(CASE WHEN ` + wu + `.spot_check THEN 2 ELSE 1 END, ` + configuredTargetSQL(wu, l) + `)`
-}
-
-// Retain a decision already made on the unit when sampling is disabled
-// for future work. New samples require current single-copy eligibility.
-func spotCheckAllowedSQL(none string) string {
-	return `(l.validation_config->>'comparison_mode' IS DISTINCT FROM ` + none + `
-		AND (wu.spot_check OR (
-			(l.validation_config->>'spot_check_enabled')::boolean
-			AND (l.validation_config->>'spot_check_percentage')::numeric BETWEEN 1 AND 20
-			AND ` + configuredTargetSQL("wu", "l") + ` = 1)))`
-}
-
-// effQuorumSQL: how many agreeing results validate. A spot check requires the entire target. The validator
+// effQuorumSQL: how many agreeing results validate. spot_check forces 2. The validator
 // guarantees min_quorum <= target_copies, so no clamp is needed. Mirrors
 // RedundancyPolicy.MinQuorum.
 func effQuorumSQL(wu, l string) string {
 	return `(CASE
-		WHEN ` + wu + `.spot_check THEN GREATEST(2, ` + configuredTargetSQL(wu, l) + `)
+		WHEN ` + wu + `.spot_check THEN 2
 		WHEN ` + wu + `.min_quorum > 0 THEN ` + wu + `.min_quorum
 		WHEN COALESCE((` + l + `.validation_config->>'min_quorum')::int, 0) > 0
 			THEN (` + l + `.validation_config->>'min_quorum')::int

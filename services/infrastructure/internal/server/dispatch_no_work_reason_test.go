@@ -573,7 +573,7 @@ func reasonService(t *testing.T, level slog.Level, benchmarkFPOPS, fpopsEst floa
 		PublicKey:         pub,
 		AvailableRuntimes: []string{leaf.RuntimeNative},
 		HardwareCapabilities: volunteer.HardwareCapabilities{
-			OS: "linux", CPUArch: "amd64", CPUCores: 8, MaxCPUCores: 8, MemoryTotalMB: 8192, MaxMemoryMB: 4096,
+			CPUCores: 8, MaxCPUCores: 8, MemoryTotalMB: 8192, MaxMemoryMB: 4096,
 			DiskAvailableMB: 100000, MaxDiskMB: 100000, BenchmarkFPOPS: benchmarkFPOPS,
 		},
 	}
@@ -600,29 +600,6 @@ func reasonService(t *testing.T, level slog.Level, benchmarkFPOPS, fpopsEst floa
 		maxBatchPerRequest: 5,
 	}
 	return svc, pub, volID, buf
-}
-
-func TestNativeOfferUsesRequestingHost(t *testing.T) {
-	// The account last registered on Linux, but a second machine asks for
-	// work using just its own host ID after a head restart.
-	svc, pub, vol, _ := reasonService(t, slog.LevelError, 0, 0, 3600)
-	host := types.NewID()
-	svc.dispatchCache.putHostOwner(host, vol)
-	svc.dispatchCache.deps.hostRepo = &fakeHostRepo{hosts: map[types.ID]*volunteer.Host{
-		host: {ID: host, VolunteerID: vol, AvailableRuntimes: []string{leaf.RuntimeNative},
-			HardwareCapabilities: volunteer.HardwareCapabilities{
-				OS: "windows", CPUArch: "amd64", MaxCPUCores: 8, MaxMemoryMB: 4096, MaxDiskMB: 100000,
-			}},
-	}}
-	ctx := contextWithGRPCAuthPublicKey(t.Context(), pub)
-	for range 2 {
-		resp, err := svc.RequestWorkUnit(ctx, &lettucev1.RequestWorkUnitRequest{
-			VolunteerId: vol.String(), PublicKey: pub, HostId: host.String(), MaxAssignments: 1,
-		})
-		if err != nil || len(resp.GetAssignments()) != 0 {
-			t.Fatalf("Windows host received account's Linux work: assignments=%d, err=%v", len(resp.GetAssignments()), err)
-		}
-	}
 }
 
 // reasonRequest sends one authenticated any-leaf RequestWorkUnit for the account.

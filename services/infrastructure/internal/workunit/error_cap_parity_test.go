@@ -509,7 +509,7 @@ func ecLeaf(t *testing.T, pool *pgxpool.Pool, creatorID types.ID, valConfig stri
 			is_ongoing, visibility, creator_id
 		) VALUES (
 			$1, $2, $3, $4, 'ACTIVE', 'PARAMETER_SWEEP',
-			'{"runtime":"NATIVE","binaries":{"linux_amd64":"https://example.org/app"},"gpu_required":false,"gpu_type":"","max_memory_mb":4096,"max_disk_mb":10240,"max_cpu_seconds":86400,"network_access":false,"min_vram_gb":0}',
+			'{"runtime":"NATIVE","gpu_required":false,"gpu_type":"","max_memory_mb":4096,"max_disk_mb":10240,"max_cpu_seconds":86400,"network_access":false,"min_vram_gb":0}',
 			$6::jsonb,
 			'{"heartbeat_interval_seconds":300,"missed_heartbeats_threshold":3,"deadline_multiplier":3.0,"max_reassignments":3,"checkpointing_enabled":false}',
 			'{"transfer_strategy":"INLINE","aggregation_format":"JSON","max_input_size_bytes":1048576,"max_output_size_bytes":104857600}',

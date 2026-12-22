@@ -185,9 +185,6 @@ export function ContributePage() {
         onProgress: (stats) => {
           setPoolStats(stats);
         },
-        onWorkUnitFailed: (workUnitId, message) => {
-          addLog(`Work unit ${workUnitId.slice(0, 8)} failed. ${message}`, "error");
-        },
       });
 
       poolRef.current = pool;

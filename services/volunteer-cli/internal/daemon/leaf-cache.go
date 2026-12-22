@@ -7,7 +7,6 @@ import (
 	"time"
 
 	lettucev1 "github.com/lettuce-compute/infrastructure/proto/lettuce/v1"
-	"github.com/lettuce-compute/volunteer-cli/internal/runtime"
 )
 
 // LeafCache stores head info fetched from each connected server.
@@ -32,14 +31,13 @@ type CachedHeadInfo struct {
 
 // CachedExecutionSpec holds cached execution spec for runtime badge rendering.
 type CachedExecutionSpec struct {
-	Binaries        map[string]string
-	Image           string
-	GPURequired     bool
-	GPUType         string
-	MaxMemoryMB     int32
-	MaxDiskMB       int32
-	NetworkAccess   bool
-	SharedArtifacts []runtime.SharedArtifact
+	Binaries      map[string]string
+	Image         string
+	GPURequired   bool
+	GPUType       string
+	MaxMemoryMB   int32
+	MaxDiskMB     int32
+	NetworkAccess bool
 }
 
 // CachedResourceRequirements holds the machine budgets the head's dispatch gate
@@ -69,18 +67,17 @@ type CachedResourceRequirements struct {
 
 // CachedLeafInfo holds cached info about a single leaf.
 type CachedLeafInfo struct {
-	ID                    string
-	Slug                  string
-	Name                  string
-	Description           string
-	ResearchArea          []string
-	TaskPattern           string
-	State                 string // "ACTIVE", "PAUSED", etc.
-	QueuedWorkUnits       int
-	HasPinnedAlternatives bool
-	ActiveVolunteers      int
-	ActiveHosts           int // distinct active machines (a volunteer on N machines = N hosts)
-	ExecutionSpec         *CachedExecutionSpec
+	ID               string
+	Slug             string
+	Name             string
+	Description      string
+	ResearchArea     []string
+	TaskPattern      string
+	State            string // "ACTIVE", "PAUSED", etc.
+	QueuedWorkUnits  int
+	ActiveVolunteers int
+	ActiveHosts      int // distinct active machines (a volunteer on N machines = N hosts)
+	ExecutionSpec    *CachedExecutionSpec
 	// ResourceRequirements is what the head's dispatch gate requires of this
 	// machine. nil from a pre-TB-15 head — "unknown", not "no requirement".
 	ResourceRequirements *CachedResourceRequirements
@@ -128,33 +125,19 @@ func (lc *LeafCache) Refresh(ctx context.Context, serverName string, client Work
 			TaskPattern:              l.TaskPattern,
 			State:                    l.State,
 			QueuedWorkUnits:          int(l.QueuedWorkUnits),
-			HasPinnedAlternatives:    l.GetHasPinnedAlternatives(),
 			ActiveVolunteers:         int(l.ActiveVolunteers),
 			ActiveHosts:              int(l.GetActiveHosts()),
 			EstimatedDurationSeconds: l.GetEstimatedDurationSeconds(),
 		}
 		if es := l.GetExecutionSpec(); es != nil {
-			var files []runtime.SharedArtifact
-			for _, ma := range es.GetSharedArtifacts() {
-				if ma == nil {
-					continue
-				}
-				files = append(files, runtime.SharedArtifact{
-					Name:      ma.GetName(),
-					URL:       ma.GetUrl(),
-					SHA256:    ma.GetSha256(),
-					SizeBytes: ma.GetSizeBytes(),
-				})
-			}
 			cli.ExecutionSpec = &CachedExecutionSpec{
-				Binaries:        es.GetBinaries(),
-				Image:           es.GetImage(),
-				GPURequired:     es.GetGpuRequired(),
-				GPUType:         es.GetGpuType(),
-				MaxMemoryMB:     es.GetMaxMemoryMb(),
-				MaxDiskMB:       es.GetMaxDiskMb(),
-				NetworkAccess:   es.GetNetworkAccess(),
-				SharedArtifacts: files,
+				Binaries:      es.GetBinaries(),
+				Image:         es.GetImage(),
+				GPURequired:   es.GetGpuRequired(),
+				GPUType:       es.GetGpuType(),
+				MaxMemoryMB:   es.GetMaxMemoryMb(),
+				MaxDiskMB:     es.GetMaxDiskMb(),
+				NetworkAccess: es.GetNetworkAccess(),
 			}
 		}
 		if rr := l.GetResourceRequirements(); rr != nil {

@@ -615,17 +615,6 @@ describe("LeafCard", () => {
     );
   });
 
-  it("clears a recovered leaf's warning but keeps a paused leaf visible", () => {
-    const failures = {
-      leaf_id: "leaf-1", leaf_name: "Prime Gap Study",
-      consecutive_failures: 0, total_failures: 1, paused: false,
-    };
-    const { rerender } = render(<LeafCard leaf={makeLeaf({ failures })} {...defaultProps} />);
-    expect(screen.queryByText(/Failing on this machine/)).not.toBeInTheDocument();
-    rerender(<LeafCard leaf={makeLeaf({ failures: { ...failures, paused: true } })} {...defaultProps} />);
-    expect(screen.getByText(/Failing on this machine/)).toHaveTextContent("Paused here");
-  });
-
   it("shows failures that have not paused the leaf without a pause time", () => {
     render(
       <LeafCard
@@ -1038,41 +1027,10 @@ describe("LeafCard CPU override", () => {
     expect(onMax).toHaveBeenCalledWith(1);
   });
 
-  it("limits the picker to the VM memory budget and explains an unreachable saved cap", async () => {
-    const user = userEvent.setup();
-    const cpu = {
-      cores_override: 0, max_running_override: 2, task_cores_min: 2, task_cores_max: 2,
-      runs_at_once: 1, uncapped_runs_at_once: 1, runs_at_once_limit: "container VM memory budget",
-    };
-    const leaf = makeLeaf({
-      execution_spec: { image: "test", max_memory_mb: 7000 },
-      resource_requirements: { min_cpu_cores: 2, max_cpu_cores: 2 },
-      cpu,
-    });
-    const onMax = vi.fn().mockResolvedValue(undefined);
-    render(<LeafCard {...defaultProps} leaf={leaf} containerStatus={makeContainerStatus()}
-      machine={makeMachine({ host_max_cpu_cores: 8, max_cpu_cores: 4, max_memory_mb: 7500, memory_limited_by_vm: true })}
-      onCoresChange={vi.fn()} onMaxRunningChange={onMax} />);
-    const picker = screen.getByLabelText("Run at most") as HTMLSelectElement;
-    expect([...picker.options].filter((o) => !o.disabled).map((o) => o.value)).toEqual(["", "1"]);
-    expect(picker.selectedOptions[0]).toBeDisabled();
-    expect(screen.getByTestId("leaf-cpu-caption")).toHaveTextContent(/2.*container VM memory budget.*1/);
-    await user.selectOptions(picker, "");
-    expect(onMax).toHaveBeenCalledWith(null);
-  });
-
-  it("allows raising a saved cap up to the daemon's uncapped count", () => {
-    const cpu = { ...grep().cpu!, max_running_override: 1, runs_at_once: 1, uncapped_runs_at_once: 3, runs_at_once_limit: "leaf cap" };
-    renderCard(makeLeaf({ cpu }));
-    const picker = screen.getByLabelText("Run at most") as HTMLSelectElement;
-    expect([...picker.options].map((o) => o.value)).toEqual(["", "1", "2", "3"]);
-    expect(picker.value).toBe("1");
-  });
-
   it("says what each task is given, how many run at once, and when it applies", () => {
     renderCard(grep());
     expect(screen.getByTestId("leaf-cpu-caption")).toHaveTextContent(
-      "Each task is given 2–4 cores, as many as are free when it starts; up to 4 run at once here, and Lettuce buffers no more of this leaf than that many can finish. Core changes apply to new tasks. A new task limit takes effect as running tasks finish."
+      "Each task is given 2–4 cores, as many as are free when it starts; up to 4 run at once here, and Lettuce buffers no more of this leaf than that many can finish. Applies to tasks started afterwards — restart a running task from Overview to apply it now."
     );
   });
 

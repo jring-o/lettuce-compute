@@ -49,7 +49,6 @@ const parityTrustedScore = 1000000
 // pool-exhausted fallback grace (PB-9) is pinned to the production constant here:
 // a drift fails compilation.
 var _ = [1]struct{}{}[BenchPoolExhaustedGraceSeconds-dispatchparity.FallbackGraceSeconds]
-var _ = [1]struct{}{}[ReturnedReofferCooldownSeconds-dispatchparity.ReturnedCooldownSeconds]
 
 // seededParity identifies the freshly seeded rows a single scenario needs.
 type seededParity struct {
@@ -78,7 +77,7 @@ func cleanParityTables(t *testing.T, pool *pgxpool.Pool) {
 
 func parityExecConfig(s dispatchparity.Scenario) string {
 	return fmt.Sprintf(
-		`{"runtime":%q,"binaries":{"linux_amd64":"https://example.org/app"},"gpu_required":%t,"gpu_type":"","max_memory_mb":%d,"max_disk_mb":10240,"rsc_fpops_est":%s}`,
+		`{"runtime":%q,"gpu_required":%t,"gpu_type":"","max_memory_mb":%d,"max_disk_mb":10240,"rsc_fpops_est":%s}`,
 		s.LeafRuntime, s.LeafGPURequired, s.LeafMaxMemoryMB,
 		strconv.FormatFloat(s.LeafRscFpopsEst, 'f', -1, 64),
 	)
@@ -217,10 +216,6 @@ func seedParity(t *testing.T, pool *pgxpool.Pool, repo *PgxWorkUnitRepository, s
 	wu := newTestWorkUnit(leafID, nil)
 	wu.State = WorkUnitStateQueued
 	wu.DeadlineSeconds = s.DeadlineSeconds
-	if s.UnitCorrelationGroup != "" {
-		cg := s.UnitCorrelationGroup
-		wu.CorrelationGroup = &cg
-	}
 	if err := repo.Create(ctx, wu); err != nil {
 		t.Fatalf("create target unit: %v", err)
 	}
@@ -303,14 +298,10 @@ func seedParity(t *testing.T, pool *pgxpool.Pool, repo *PgxWorkUnitRepository, s
 	switch s.Cooldown {
 	case dispatchparity.CooldownExpiredRecent, dispatchparity.CooldownExpiredStale, dispatchparity.CooldownExpiredExhausted:
 		insertCooldownCopy(t, pool, wu.ID, requester, "EXPIRED", true, s.CooldownOutcomeAgoSeconds())
-	case dispatchparity.CooldownStartedAbandon, dispatchparity.CooldownStartedAbandonStale, dispatchparity.CooldownStartedAbandonExhausted:
-		// CooldownCopyLiveAtStaging needs no extra row here: the database holds only the
-		// closed copy, whatever a cache had staged while it was live.
+	case dispatchparity.CooldownStartedAbandon:
 		insertCooldownCopy(t, pool, wu.ID, requester, "ABANDONED", true, s.CooldownOutcomeAgoSeconds())
 	case dispatchparity.CooldownUnstartedAbandon:
 		insertCooldownCopy(t, pool, wu.ID, requester, "ABANDONED", false, s.CooldownOutcomeAgoSeconds())
-	case dispatchparity.CooldownReturnedRecent, dispatchparity.CooldownReturnedStale, dispatchparity.CooldownReturnedExhausted:
-		insertCooldownCopy(t, pool, wu.ID, requester, "RETURNED", false, s.CooldownOutcomeAgoSeconds())
 	}
 
 	// Subject (DID) distinctness. Mint ONE DID per scenario and reuse it for the
@@ -372,66 +363,6 @@ func seedParity(t *testing.T, pool *pgxpool.Pool, repo *PgxWorkUnitRepository, s
 		}
 	}
 
-	// Cross-unit correlation_group sibling unit on a separate leaf.
-	if s.SiblingCorrelationGroup != "" || s.SiblingSelfLiveCopy || s.SiblingSelfCompletedCopy ||
-		s.SiblingSelfAgreedResult || s.SiblingSameDIDLiveCopy ||
-		s.SiblingSameHostOtherAccountLiveCopy || s.SiblingSameHostOtherAccountCompletedCopy ||
-		s.SiblingSelfAbandonedCopy {
-		siblingLeaf := createActiveTestLeaf(t, pool, &userID, "", "", "")
-		su := newTestWorkUnit(siblingLeaf, nil)
-		su.State = WorkUnitStateQueued
-		if s.SiblingCorrelationGroup != "" {
-			cg := s.SiblingCorrelationGroup
-			su.CorrelationGroup = &cg
-		}
-		if err := repo.Create(ctx, su); err != nil {
-			t.Fatalf("create sibling unit: %v", err)
-		}
-		if s.SiblingSelfLiveCopy {
-			insertLiveCopy(t, pool, su.ID, requester, hostPtr)
-		}
-		if s.SiblingSelfCompletedCopy {
-			if _, err := pool.Exec(ctx, `
-				INSERT INTO work_unit_assignment_history
-					(work_unit_id, volunteer_id, host_id, assigned_at, started_at, outcome, outcome_at)
-				VALUES ($1, $2, $3, NOW(), NOW(), 'COMPLETED', NOW())`,
-				su.ID, requester, hostPtr); err != nil {
-				t.Fatalf("insert completed sibling copy: %v", err)
-			}
-		}
-		if s.SiblingSelfAgreedResult {
-			insertPendingResult(t, pool, su.ID, requester)
-			if _, err := pool.Exec(ctx, `
-				UPDATE results SET validation_status = 'AGREED', host_id = $3
-				WHERE work_unit_id = $1 AND volunteer_id = $2`,
-				su.ID, requester, hostPtr); err != nil {
-				t.Fatalf("mark sibling result AGREED: %v", err)
-			}
-		}
-		if s.SiblingSameDIDLiveCopy {
-			other := createTestVolunteer(t, pool)
-			setVolunteerDID(t, pool, other, scenarioDID, dispatchparity.BindingOK)
-			insertLiveCopy(t, pool, su.ID, other, nil)
-		}
-		if s.SiblingSameHostOtherAccountLiveCopy {
-			other := createTestVolunteer(t, pool)
-			insertLiveCopy(t, pool, su.ID, other, hostPtr)
-		}
-		if s.SiblingSameHostOtherAccountCompletedCopy {
-			other := createTestVolunteer(t, pool)
-			if _, err := pool.Exec(ctx, `
-				INSERT INTO work_unit_assignment_history
-					(work_unit_id, volunteer_id, host_id, assigned_at, started_at, outcome, outcome_at)
-				VALUES ($1, $2, $3, NOW(), NOW(), 'COMPLETED', NOW())`,
-				su.ID, other, hostPtr); err != nil {
-				t.Fatalf("insert same-host completed sibling copy: %v", err)
-			}
-		}
-		if s.SiblingSelfAbandonedCopy {
-			insertCooldownCopy(t, pool, su.ID, requester, "ABANDONED", true, 0)
-		}
-	}
-
 	return seededParity{leafID: leafID, unitID: wu.ID, requester: requester, hostID: hostPtr}
 }
 
@@ -453,7 +384,6 @@ func parityOpts(s dispatchparity.Scenario, seed seededParity) AssignmentOptions 
 		MaxDiskMB:               1 << 40,
 		HasGPU:                  s.RequesterHasGPU,
 		AvailableRuntimes:       s.RequesterRuntimes,
-		NativePlatform:          "linux_amd64",
 		MaxInflightPerVolunteer: s.MaxInflight,
 		HRClass:                 s.RequesterHRClass,
 		HostID:                  seed.hostID,

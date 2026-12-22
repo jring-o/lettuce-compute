@@ -235,24 +235,6 @@ func (h *WorkUnitHandler) handleList(w http.ResponseWriter, r *http.Request) {
 		filters.FlaggedForReview = &flagged
 	}
 
-	// Parse correlation_group filter.
-	if v := q.Get("correlation_group"); v != "" {
-		norm, err := NormalizeCorrelationGroup(&v)
-		if err != nil {
-			apierror.WriteError(w, apierror.ValidationError("invalid correlation_group: "+err.Error(), nil))
-			return
-		}
-		filters.CorrelationGroup = norm
-	}
-	if q.Has("correlation_campaign") {
-		campaign := q.Get("correlation_campaign")
-		if err := ValidateCorrelationCampaign(campaign); err != nil {
-			apierror.WriteError(w, apierror.ValidationError(err.Error(), nil))
-			return
-		}
-		filters.CorrelationCampaign = &campaign
-	}
-
 	// Parse pagination.
 	page := types.PaginationRequest{
 		Cursor: q.Get("cursor"),

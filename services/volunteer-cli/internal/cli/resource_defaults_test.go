@@ -50,7 +50,7 @@ func TestProposeDiskGB(t *testing.T) {
 		availMB   int64
 		want      int
 	}{
-		{"large disk always capped at 50", 240 * 1024, 50}, // half = 100 -> cap 50
+		{"ample disk proposes half capped at 50", 200 * 1024, 50}, // half = 100 -> cap 50
 		{"60GB free proposes half", 60 * 1024, 30},
 		{"20GB free floors up to the static default", 20 * 1024, 10}, // half = 10
 		{"15GB free floors up to the static default", 15 * 1024, 10}, // half = 7 -> 10

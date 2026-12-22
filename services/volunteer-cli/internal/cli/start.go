@@ -194,7 +194,6 @@ func runStart(cmd *cobra.Command, args []string) error {
 	// UAC prompt. The one result is advertised to every head and handed to the
 	// daemon.
 	hardware, detectedGPUs := client.DetectHardwareWithGPUs(cfg)
-	hardware.Gpus = daemon.ConfigureGPUs(registry, cfg, detectedGPUs)
 
 	// On macOS/Windows the container engine runs inside a VM whose memory is
 	// the real ceiling for container work; when it is smaller than the memory

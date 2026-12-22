@@ -58,7 +58,7 @@ func TestRequesterFallback_Postgres_ServesAHeavyContributorPastAPoolOfItsOwnResu
 			is_ongoing, visibility, creator_id
 		) VALUES (
 			$1, $2, $2, 'per-requester fallback leaf', 'ACTIVE', 'PARAMETER_SWEEP',
-			'{"runtime":"NATIVE","binaries":{"linux_amd64":"https://example.org/app"},"gpu_required":false,"max_memory_mb":512}',
+			'{"runtime":"NATIVE","gpu_required":false,"max_memory_mb":512}',
 			'{"redundancy_factor":2,"agreement_threshold":1.0,"comparison_mode":"EXACT","max_retries":3}',
 			'{"heartbeat_interval_seconds":300,"missed_heartbeats_threshold":3,"max_reassignments":3,"checkpointing_enabled":false}',
 			'{"transfer_strategy":"INLINE","aggregation_format":"JSON","max_input_size_bytes":1048576,"max_output_size_bytes":104857600}',

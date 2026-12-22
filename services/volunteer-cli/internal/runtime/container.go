@@ -23,12 +23,10 @@ import (
 
 // ContainerRuntime executes work units inside Docker containers.
 type ContainerRuntime struct {
-	artifactBudget ArtifactBudget
-	dataDir        string
-	logger         *slog.Logger
-	dockerClient   DockerClient
-	backend        ContainerBackend // which container backend (podman, docker)
-	engine         string           // engine answering the socket ("docker", "podman", "")
+	dataDir      string
+	logger       *slog.Logger
+	dockerClient DockerClient
+	backend      ContainerBackend // which container backend (podman, docker)
 	// engineSocket is where the engine's API was reached (a Unix socket path,
 	// a Windows named pipe, or the Docker host string), kept so an outage can
 	// be reported with the one fact the volunteer can act on (TB-80). Empty
@@ -38,9 +36,7 @@ type ContainerRuntime struct {
 	// is zero): the whole fixed budget set by SetCPUBudget — the audit
 	// runner's case, where one task runs at a time. Nil means no CPU limit.
 	cpuGrant      func() CPUGrant
-	gpuPool       *GPUReservations
-	gpuOS         string // optional platform override in tests
-	gpuReadlink   func(string) (string, error)
+	gpus          []*GpuDetectionResult
 	maxGPUVRAMPct int
 	memCeilingMB  int // the memory budget container work is given (0 = unset); clamps per-unit BookedMemMB
 	// memCeiling, when set, answers the same question live: the daemon wires
@@ -80,7 +76,6 @@ func NewContainerRuntime(dataDir string, logger *slog.Logger) (*ContainerRuntime
 		logger:       logger,
 		dockerClient: dc,
 		backend:      BackendDocker,
-		gpuPool:      &GPUReservations{},
 		httpClient:   NewGuardedHTTPClient(),
 	}, nil
 }
@@ -91,7 +86,6 @@ func NewContainerRuntimeWithClient(dataDir string, logger *slog.Logger, dc Docke
 		dataDir:      dataDir,
 		logger:       logger,
 		dockerClient: dc,
-		gpuPool:      &GPUReservations{},
 		httpClient:   NewGuardedHTTPClient(),
 	}
 }
@@ -139,8 +133,6 @@ func NewContainerRuntimeForBackend(dataDir string, logger *slog.Logger, backend 
 		logger:       logger,
 		dockerClient: dc,
 		backend:      backend.Backend,
-		engine:       backend.Engine,
-		gpuPool:      &GPUReservations{},
 		engineSocket: socket,
 		httpClient:   NewGuardedHTTPClient(),
 	}, nil
@@ -161,25 +153,9 @@ func (c *ContainerRuntime) SetBackend(b ContainerBackend) {
 	c.backend = b
 }
 
-// SetGPUPlatformForTest lets a mock engine model a different host OS.
-// Call before SetGPUs, which filters out unsupported devices.
-func (c *ContainerRuntime) SetGPUPlatformForTest(goos string) {
-	c.gpuOS = goos
-}
-
 // Backend reports which engine this runtime is connected to.
 func (c *ContainerRuntime) Backend() ContainerBackend {
 	return c.backend
-}
-
-// SetEngine sets the detected engine identity (e.g. "docker" or "podman").
-func (c *ContainerRuntime) SetEngine(e string) {
-	c.engine = e
-}
-
-// Engine reports the detected engine identity behind the socket, if known.
-func (c *ContainerRuntime) Engine() string {
-	return c.engine
 }
 
 // SetCPUBudget gives the runtime a fixed CPU budget: a container whose unit
@@ -188,6 +164,11 @@ func (c *ContainerRuntime) Engine() string {
 // grants every unit it starts.
 func (c *ContainerRuntime) SetCPUBudget(cores int) {
 	c.cpuGrant = staticCPUGrant(cores)
+}
+
+// SetGPUs sets the detected GPUs available for container execution.
+func (c *ContainerRuntime) SetGPUs(gpus []*GpuDetectionResult) {
+	c.gpus = gpus
 }
 
 // SetMaxGPUVRAMPct sets the maximum GPU VRAM percentage from config.
@@ -339,22 +320,9 @@ func (c *ContainerRuntime) neutralizeImageVolumes(ctx context.Context, cfg *Cont
 	// need to run helper binaries. The memory cgroup caps the SUM across all tmpfs
 	// mounts and the process, so size= is an upper label, not the true bound.
 	opts := fmt.Sprintf("rw,nosuid,nodev,size=%dm", sizeMB)
-	// Only the exact read-only file binds are provided by the runtime.
-	// An image declaring an ancestor directory or a sibling still needs a bound.
-	bound := make(map[string]bool)
-	for _, bind := range cfg.Binds {
-		if srcTarget, ok := strings.CutSuffix(bind, ":ro"); ok {
-			if idx := strings.LastIndex(srcTarget, ":"); idx >= 0 {
-				target := srcTarget[idx+1:]
-				if strings.HasPrefix(target, "/artifacts/") {
-					bound[target] = true
-				}
-			}
-		}
-	}
 	for _, v := range vols {
 		clean := cleanContainerPath(v)
-		if clean == "" || clean == "/" || ourMountTargets[clean] || bound[clean] {
+		if clean == "" || clean == "/" || ourMountTargets[clean] {
 			continue
 		}
 		if _, already := cfg.TmpfsMounts[clean]; already {
@@ -486,13 +454,8 @@ func (c *ContainerRuntime) Prepare(ctx context.Context, wu *WorkUnit) (*PrepareR
 	}
 
 	// Write input data (inline or external download).
-	inputs, err := stageTaskInputs(inputDir, wu)
-	if err != nil {
-		return nil, err
-	}
-	defer inputs.cleanup(c.logger)
 	if len(wu.InputData) > 0 {
-		if err := os.WriteFile(inputs.path("input.dat"), wu.InputData, 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(inputDir, "input.dat"), wu.InputData, 0o644); err != nil {
 			return nil, fmt.Errorf("write input data: %w", err)
 		}
 	} else if wu.InputDataURL != "" {
@@ -504,14 +467,14 @@ func (c *ContainerRuntime) Prepare(ctx context.Context, wu *WorkUnit) (*PrepareR
 		if err != nil {
 			return nil, fmt.Errorf("download input data: %w", err)
 		}
-		if err := os.WriteFile(inputs.path("input.dat"), data, 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(inputDir, "input.dat"), data, 0o644); err != nil {
 			return nil, fmt.Errorf("write downloaded input data: %w", err)
 		}
 	}
 
 	// Write parameters JSON.
 	if wu.ParametersJSON != "" {
-		if err := os.WriteFile(inputs.path("parameters.json"), []byte(wu.ParametersJSON), 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(inputDir, "parameters.json"), []byte(wu.ParametersJSON), 0o644); err != nil {
 			return nil, fmt.Errorf("write parameters: %w", err)
 		}
 	}
@@ -580,19 +543,6 @@ func (c *ContainerRuntime) Prepare(ctx context.Context, wu *WorkUnit) (*PrepareR
 	}
 
 	result := &PrepareResult{WorkDir: workDir}
-
-	// Download and verify shared files by digest
-	// once into {dataDir}/cache/artifacts/<sha256>, shared across work units and leaves.
-	if len(wu.ExecutionSpec.SharedArtifacts) > 0 {
-		_, err := prepareSharedArtifacts(ctx, wu, c.dataDir, artifactClientForUnit(c.httpClient, wu, c.logger), c.logger, c.artifactBudget)
-		if err != nil {
-			return nil, fmt.Errorf("prepare shared artifacts: %w", err)
-		}
-	}
-
-	if err := inputs.install(); err != nil {
-		return nil, err
-	}
 
 	// Download and extract viz bundle if present. Viz is a dashboard-only concern
 	// (the container never reads it); a bad/missing bundle must NEVER block compute,
@@ -663,13 +613,6 @@ func isDiskExhaustionError(err error) bool {
 
 // Execute runs the work unit in a Docker container and returns results.
 func (c *ContainerRuntime) Execute(ctx context.Context, wu *WorkUnit, prep *PrepareResult) (*ExecutionResult, error) {
-	// The slot reserved its GPU before StartWork. Recovery downloads
-	// share the same deadline as the container itself.
-	if wu.DeadlineSeconds > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, time.Duration(wu.DeadlineSeconds)*time.Second)
-		defer cancel()
-	}
 	// A container a previous session left for this unit, reported running by
 	// ResumeWorkUnitContainer: supervise it instead of starting a second one.
 	if prep.OrphanContainerID != "" {
@@ -718,46 +661,25 @@ func (c *ContainerRuntime) Execute(ctx context.Context, wu *WorkUnit, prep *Prep
 	// CPUs it can see — inside a container that is every CPU of the machine.
 	env = append(env, cpu.Env()...)
 
-	// Resolve external shared_artifacts for read-only /artifacts/<name> bind mounts.
-	var artifactBinds []string
-	if len(wu.ExecutionSpec.SharedArtifacts) > 0 {
-		paths, err := executionArtifacts(ctx, wu, c.dataDir, artifactClientForUnit(c.httpClient, wu, c.logger), c.logger, c.artifactBudget)
-		if err != nil {
-			return nil, err
-		}
-		exposed := make(map[string]string, len(paths))
-		for _, art := range wu.ExecutionSpec.SharedArtifacts {
-			target := "/artifacts/" + art.Name
-			artifactBinds = append(artifactBinds, paths[art.Name]+":"+target+":ro")
-			exposed[art.Name] = target
-		}
-		vars, err := sharedArtifactEnv("/artifacts", exposed)
-		if err != nil {
-			return nil, err
-		}
-		env = append(env, vars...)
-	}
-
 	// GPU passthrough.
-	var device gpuDevice
+	var selectedGPU *GpuDetectionResult
+	var gpuDeviceIdx int
 	if wu.ExecutionSpec.GPURequired {
-		var err error
-		var release func()
-		device, release, err = c.gpuPool.executionDevice(ctx, RuntimeContainer, wu, prep)
-		if err != nil {
-			c.logger.Warn("cannot assign container GPU", "work_unit_id", wu.ID, "error", err)
-			return nil, err
+		selectedGPU, gpuDeviceIdx = c.selectGPU(wu.ExecutionSpec.GPUType)
+		if selectedGPU == nil {
+			return nil, fmt.Errorf("work unit requires GPU but no matching GPU found")
 		}
-		defer release()
-		selectedGPU := device.card
 
-		// Give the workload the same per-device budget used for placement.
-		pct := selectedGPU.MaxVRAMPct
-		if pct == 0 {
-			pct = c.maxGPUVRAMPct
-		}
-		if pct > 0 && selectedGPU.VRAMMB > 0 {
-			allowedVRAMMB := int64(pct) * int64(selectedGPU.VRAMMB) / 100
+		// Tell the workload its VRAM budget. There used to be a "safety net" check
+		// here comparing it against wu.ExecutionSpec.MinVRAMMB — but no wire field
+		// ever populated MinVRAMMB, so it was always 0 and the warning could not
+		// fire (TB-21). Removed rather than plumbed: the head gates VRAM at dispatch
+		// and `doctor` / `leafs list` now report it before a unit is ever fetched, so
+		// a per-unit re-check would add wire surface to warn about something that
+		// cannot reach this point. A comparison that is structurally always false is
+		// worse than none — it reads as a check that ran.
+		if c.maxGPUVRAMPct > 0 && selectedGPU.VRAMMB > 0 {
+			allowedVRAMMB := int64(c.maxGPUVRAMPct) * int64(selectedGPU.VRAMMB) / 100
 			env = append(env,
 				fmt.Sprintf("LETTUCE_GPU_VRAM_LIMIT_MB=%d", allowedVRAMMB),
 			)
@@ -787,20 +709,16 @@ func (c *ContainerRuntime) Execute(ctx context.Context, wu *WorkUnit, prep *Prep
 		networkMode = "bridge"
 	}
 
-	binds := []string{
-		inputDir + ":/work/input:ro",
-		outputDir + ":/work/output",
-		checkpointDir + ":/work/checkpoint",
-	}
-	binds = append(binds, artifactBinds...)
-
 	cfg := &ContainerConfig{
-		Image:       wu.ExecutionSpec.Image,
-		Env:         env,
-		WorkDir:     "/work",
-		Backend:     c.backend,
-		Engine:      c.engine,
-		Binds:       binds,
+		Image:   wu.ExecutionSpec.Image,
+		Env:     env,
+		WorkDir: "/work",
+		Backend: c.backend,
+		Binds: []string{
+			inputDir + ":/work/input:ro",
+			outputDir + ":/work/output",
+			checkpointDir + ":/work/checkpoint",
+		},
 		MemoryBytes: memoryBytes,
 		CPUQuota:    cpuQuota,
 		CPUPeriod:   cpuPeriod,
@@ -824,10 +742,7 @@ func (c *ContainerRuntime) Execute(ctx context.Context, wu *WorkUnit, prep *Prep
 	c.neutralizeImageVolumes(ctx, cfg, bookedMemMB)
 
 	// Configure GPU device passthrough on the container.
-	if selectedGPU := device.card; selectedGPU != nil {
-		cfg.Labels[gpuDeviceLabel] = selectedGPU.DeviceID
-		cfg.Labels[gpuGrantLabel] = strconv.FormatInt(selectedGPU.allowedVRAMMB(), 10)
-		gpuDeviceIdx := selectedGPU.VendorIndex
+	if selectedGPU != nil {
 		switch selectedGPU.Vendor {
 		case "nvidia":
 			cfg.GPUDeviceIDs = []string{strconv.Itoa(gpuDeviceIdx)}
@@ -836,7 +751,7 @@ func (c *ContainerRuntime) Execute(ctx context.Context, wu *WorkUnit, prep *Prep
 				"NVIDIA_VISIBLE_DEVICES="+strconv.Itoa(gpuDeviceIdx),
 			)
 		case "amd":
-			renderDev := device.renderNode
+			renderDev := fmt.Sprintf("/dev/dri/renderD%d", 128+gpuDeviceIdx)
 			cfg.DeviceMappings = []DeviceMapping{
 				{PathOnHost: renderDev, PathInContainer: renderDev, Permissions: "rwm"},
 				{PathOnHost: "/dev/kfd", PathInContainer: "/dev/kfd", Permissions: "rwm"},
@@ -852,10 +767,6 @@ func (c *ContainerRuntime) Execute(ctx context.Context, wu *WorkUnit, prep *Prep
 		c.logger.Info("removed leftover containers of this unit before starting a new one", "work_unit_id", wu.ID, "removed", n)
 	}
 
-	// Verifying cached bytes can itself exhaust a short deadline.
-	if err := ctx.Err(); err != nil {
-		return nil, fmt.Errorf("execution stopped before container creation: %w", err)
-	}
 	// Create container.
 	containerID, err := c.dockerClient.ContainerCreate(ctx, cfg)
 	if err != nil {
@@ -870,7 +781,7 @@ func (c *ContainerRuntime) Execute(ctx context.Context, wu *WorkUnit, prep *Prep
 	}
 
 	// Best-effort removal when done.
-	defer c.removeContainer(wu, containerID)
+	defer c.removeContainer(containerID)
 
 	// Start container.
 	if err := c.dockerClient.ContainerStart(ctx, containerID); err != nil {
@@ -878,25 +789,16 @@ func (c *ContainerRuntime) Execute(ctx context.Context, wu *WorkUnit, prep *Prep
 		return nil, c.classifyEngineError(fmt.Errorf("start container: %w", err))
 	}
 
-	result, err := c.runContainer(ctx, wu, prep, containerID, device.card, false)
-	if result != nil {
-		// The limit this container was created with: a kill is explained by
-		// it, even if the budget changed while the container ran.
-		result.MemoryLimitMB = bookedMemMB
-	}
-	return result, err
+	return c.runContainer(ctx, wu, prep, containerID, selectedGPU, gpuDeviceIdx, false)
 }
 
 // removeContainer is the best-effort removal every started container of a
 // unit gets when its supervision ends (deferred by Execute and adoptContainer).
 // Skipped only by a quit that suspended the unit, which exits the process
 // without running defers on purpose so the paused container survives.
-func (c *ContainerRuntime) removeContainer(wu *WorkUnit, containerID string) {
+func (c *ContainerRuntime) removeContainer(containerID string) {
 	if rmErr := c.dockerClient.ContainerRemove(context.Background(), containerID); rmErr != nil {
 		c.logger.Warn("failed to remove container", "container", containerID, "error", rmErr)
-		if wu.ExecutionSpec.GPURequired && !c.confirmStopped(context.Background(), containerID, rmErr) {
-			c.deferGPUCleanup(wu.ID)
-		}
 	}
 }
 
@@ -916,15 +818,16 @@ func (c *ContainerRuntime) adoptContainer(ctx context.Context, wu *WorkUnit, pre
 	if n := c.RemoveWorkUnitContainers(ctx, wu.ID, containerID); n > 0 {
 		c.logger.Info("removed leftover twins of the adopted container", "work_unit_id", wu.ID, "removed", n)
 	}
-	device := c.gpuPool.assigned(wu.ID)
-	if device.card != nil {
-		defer c.gpuPool.release(wu.ID)
+	defer c.removeContainer(containerID)
+
+	// The container already holds its GPU device; the selection here only
+	// serves the metrics collector, and finding none is not a failure.
+	var selectedGPU *GpuDetectionResult
+	var gpuDeviceIdx int
+	if wu.ExecutionSpec.GPURequired {
+		selectedGPU, gpuDeviceIdx = c.selectGPU(wu.ExecutionSpec.GPUType)
 	}
-	defer c.removeContainer(wu, containerID)
-	if wu.ExecutionSpec.GPURequired && device.card == nil {
-		return nil, fmt.Errorf("could not recover the container's GPU reservation")
-	}
-	return c.runContainer(ctx, wu, prep, containerID, device.card, true)
+	return c.runContainer(ctx, wu, prep, containerID, selectedGPU, gpuDeviceIdx, true)
 }
 
 // runContainer supervises a started container of the unit to completion —
@@ -932,7 +835,7 @@ func (c *ContainerRuntime) adoptContainer(ctx context.Context, wu *WorkUnit, pre
 // graceful stop on cancellation, log capture and the output read — and is
 // shared by Execute (a container it just created) and adoptContainer (one a
 // previous session left running, adopted true). selectedGPU may be nil.
-func (c *ContainerRuntime) runContainer(ctx context.Context, wu *WorkUnit, prep *PrepareResult, containerID string, selectedGPU *GpuDetectionResult, adopted bool) (*ExecutionResult, error) {
+func (c *ContainerRuntime) runContainer(ctx context.Context, wu *WorkUnit, prep *PrepareResult, containerID string, selectedGPU *GpuDetectionResult, gpuDeviceIdx int, adopted bool) (*ExecutionResult, error) {
 	outputDir := filepath.Join(prep.WorkDir, "output")
 	checkpointDir := filepath.Join(prep.WorkDir, "checkpoint")
 
@@ -946,7 +849,7 @@ func (c *ContainerRuntime) runContainer(ctx context.Context, wu *WorkUnit, prep 
 	var gpuMetricsCancel context.CancelFunc
 	var gpuMetricsDone chan struct{}
 	if selectedGPU != nil {
-		gpuCollector := NewGPUMetricsCollector(selectedGPU.Vendor, selectedGPU.VendorIndex, c.logger)
+		gpuCollector := NewGPUMetricsCollector(selectedGPU.Vendor, gpuDeviceIdx, c.logger)
 		var gpuMetricsCtx context.Context
 		gpuMetricsCtx, gpuMetricsCancel = context.WithCancel(ctx)
 		gpuMetricsDone = make(chan struct{})
@@ -977,6 +880,14 @@ func (c *ContainerRuntime) runContainer(ctx context.Context, wu *WorkUnit, prep 
 
 	startTime := time.Now()
 
+	// Apply deadline.
+	waitCtx := ctx
+	var cancel context.CancelFunc
+	if wu.DeadlineSeconds > 0 {
+		waitCtx, cancel = context.WithTimeout(ctx, time.Duration(wu.DeadlineSeconds)*time.Second)
+		defer cancel()
+	}
+
 	// BG-16c: bound /work growth at bookedDiskMB — the volunteer's configured disk
 	// ceiling — never at the attacker-declared MaxDiskMB (which the head accepts with
 	// no upper clamp). On overshoot, stop the container and fail the unit at the
@@ -984,7 +895,7 @@ func (c *ContainerRuntime) runContainer(ctx context.Context, wu *WorkUnit, prep 
 	// interval's writes before termination — bounded, not zero.
 	bookedDiskMB := BookedDiskMB(int(wu.ExecutionSpec.MaxDiskMB), c.diskCeilingMB)
 	var diskExceeded atomic.Bool
-	stopWatchdog := startDiskWatchdog(ctx, int64(bookedDiskMB)*1024*1024,
+	stopWatchdog := startDiskWatchdog(waitCtx, int64(bookedDiskMB)*1024*1024,
 		[]string{outputDir, checkpointDir}, func(size int64) {
 			diskExceeded.Store(true)
 			c.logger.Warn("disk watchdog: /work exceeded booked disk budget; stopping container",
@@ -998,7 +909,7 @@ func (c *ContainerRuntime) runContainer(ctx context.Context, wu *WorkUnit, prep 
 	defer stopWatchdog()
 
 	// Wait for container to exit.
-	exitCode, err := c.dockerClient.ContainerWait(ctx, containerID)
+	exitCode, err := c.dockerClient.ContainerWait(waitCtx, containerID)
 	wallClock := time.Since(startTime)
 	stopUsage()
 
@@ -1014,10 +925,10 @@ func (c *ContainerRuntime) runContainer(ctx context.Context, wu *WorkUnit, prep 
 	}
 
 	if err != nil {
-		if ctx.Err() != nil {
+		if waitCtx.Err() != nil {
 			// Cancelled (graceful stop) or deadline: stop the container with a grace
 			// period so its entrypoint receives a termination signal and can flush a
-			// final checkpoint before being killed. Detached context — ctx is done.
+			// final checkpoint before being killed. Detached context — waitCtx is done.
 			stopCtx, stopCancel := context.WithTimeout(context.Background(), gracefulShutdownGrace+5*time.Second)
 			// The cancellation can land mid-pause (the daemon suspends container
 			// units with `docker pause`). A paused container cannot take the TERM:
@@ -1032,10 +943,10 @@ func (c *ContainerRuntime) runContainer(ctx context.Context, wu *WorkUnit, prep 
 				c.logger.Warn("graceful container stop failed", "work_unit_id", wu.ID, "container", containerID, "error", stopErr)
 			}
 			stopCancel()
-			if errors.Is(ctx.Err(), context.Canceled) {
+			if ctx.Err() != nil {
 				return nil, fmt.Errorf("execution cancelled: %w", ctx.Err())
 			}
-			return nil, fmt.Errorf("execution deadline exceeded: %w", ctx.Err())
+			return nil, fmt.Errorf("execution deadline exceeded: %w", waitCtx.Err())
 		}
 		// An engine that died under a running container drops the wait: an
 		// outage, not the unit's exit (TB-80).
@@ -1173,6 +1084,27 @@ func (c *ContainerRuntime) readOutput(outputDir string) ([]byte, error) {
 	}
 
 	return nil, nil
+}
+
+// selectGPU finds a GPU matching the requested type from detected GPUs.
+// Returns the GPU and its index, or nil/-1 if no match found.
+func (c *ContainerRuntime) selectGPU(gpuType string) (*GpuDetectionResult, int) {
+	gpuType = strings.ToLower(gpuType)
+	for i, gpu := range c.gpus {
+		switch gpuType {
+		case "nvidia":
+			if gpu.Vendor == "nvidia" {
+				return gpu, i
+			}
+		case "amd":
+			if gpu.Vendor == "amd" {
+				return gpu, i
+			}
+		default: // "any" or empty
+			return gpu, i
+		}
+	}
+	return nil, -1
 }
 
 // buildMetrics maps a run's container usage readings to ExecutionMetrics. A

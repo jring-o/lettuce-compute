@@ -4,7 +4,6 @@ import userEvent from "@testing-library/user-event";
 import { OverviewPage } from "./overview";
 import { VIZ_SILENT_TIMEOUT_MS } from "@/components/viz/VizFrame";
 import { makeTask } from "@/components/tasks/test-helpers";
-import { Tabs, TabsTrigger, TabsContent } from "@/components/ui/tabs";
 import { ApiError, type HeadsResponse, type Notice } from "@/api/client";
 import { emit } from "@tauri-apps/api/event";
 
@@ -93,9 +92,6 @@ function makeNotice(overrides: Partial<Notice> & { id: number }): Notice {
 describe("OverviewPage", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    localStorage.removeItem("lettuce-task-filters");
-    localStorage.removeItem("lettuce-task-sort");
-    localStorage.removeItem("lettuce-task-view-mode");
     mockUseClient.mockReturnValue({ client: mockClient, error: null });
     mockClient.pause.mockResolvedValue(undefined);
     mockClient.resume.mockResolvedValue(undefined);
@@ -833,23 +829,6 @@ describe("OverviewPage", () => {
     expect(screen.getByText(/Not requesting more of this leaf until/)).toBeInTheDocument();
     expect(screen.getByText("Prime Gap")).toBeInTheDocument();
     expect(screen.getByText(/1 in a row/)).toBeInTheDocument();
-  });
-
-  it("does not show past failures as ongoing once a leaf has recovered", () => {
-    const recovered = { leaf_id: "recovered", leaf_name: "Recovered", consecutive_failures: 0, total_failures: 1, paused: false };
-    setupDefaultMocks({ status: { status: { failing_leafs: [recovered] } } });
-    const { rerender } = render(<OverviewPage />);
-    expect(screen.queryByText("Failing on this machine")).not.toBeInTheDocument();
-
-    setupDefaultMocks({ status: { status: { failing_leafs: [
-      recovered,
-      { ...recovered, leaf_id: "paused", leaf_name: "Paused leaf", paused: true },
-      { ...recovered, leaf_id: "streak", leaf_name: "Streak", consecutive_failures: 2, total_failures: 2 },
-    ] } } });
-    rerender(<OverviewPage />);
-    expect(screen.getByText("Paused leaf")).toBeInTheDocument();
-    expect(screen.getByText("Streak")).toBeInTheDocument();
-    expect(screen.queryByText("Recovered")).not.toBeInTheDocument();
   });
 
   it("does not render the failing block when nothing is failing", () => {
@@ -2119,57 +2098,6 @@ describe("OverviewPage", () => {
     await user.click(screen.getByTitle("Card view"));
     expect(screen.getByText(/Crunching:/)).toBeInTheDocument();
     expect(screen.queryByText("WU ID")).not.toBeInTheDocument();
-  });
-
-  const tableTasks = [
-    makeTask({ work_unit_id: "slow", leaf_name: "Beta", cpu_seconds: 100 }),
-    makeTask({ work_unit_id: "fast", leaf_name: "Beta", cpu_seconds: 400 }),
-    makeTask({ work_unit_id: "paused", leaf_name: "Beta", task_status: "suspended_user" }),
-    makeTask({ work_unit_id: "other", leaf_name: "Alpha" }),
-  ];
-
-  it("retains task table order and filters across tab changes", async () => {
-    const user = userEvent.setup();
-    localStorage.setItem("lettuce-task-view-mode", "table");
-    setupDefaultMocks({ status: { status: { active_tasks: tableTasks } } });
-    render(
-      <Tabs defaultValue="overview">
-        <TabsTrigger value="overview">Overview</TabsTrigger>
-        <TabsTrigger value="projects">Projects</TabsTrigger>
-        <TabsContent value="overview"><OverviewPage /></TabsContent>
-      </Tabs>
-    );
-    await user.click(screen.getByText("CPU Time"));
-    await user.click(screen.getByText("CPU Time"));
-    const [leaf, status] = screen.getAllByRole("combobox");
-    await user.selectOptions(leaf, "Beta");
-    await user.selectOptions(status, "running");
-    await user.click(screen.getByRole("tab", { name: "Projects" }));
-    await user.click(screen.getByRole("tab", { name: "Overview" }));
-    expect(screen.getAllByRole("combobox")[0]).toHaveValue("Beta");
-    expect(screen.getAllByRole("combobox")[1]).toHaveValue("running");
-    expect(screen.getAllByRole("row")).toHaveLength(3);
-    expect(screen.getAllByRole("row")[1]).toHaveTextContent("fast");
-    expect(screen.getAllByRole("row")[2]).toHaveTextContent("slow");
-  });
-
-  it("restores table settings after loading and clears a vanished leaf without hiding other filters", () => {
-    localStorage.setItem("lettuce-task-view-mode", "table");
-    localStorage.setItem("lettuce-task-sort", JSON.stringify({ column: "cpu_seconds", direction: "desc" }));
-    localStorage.setItem("lettuce-task-filters", JSON.stringify({ leafName: "Beta", status: "running", showQueued: true }));
-    setupDefaultMocks({ status: { status: null } });
-    const { rerender } = render(<OverviewPage />);
-    setupDefaultMocks({ status: { status: { active_tasks: tableTasks } } });
-    rerender(<OverviewPage />);
-    expect(screen.getAllByRole("row")).toHaveLength(3);
-    expect(screen.getAllByRole("row")[1]).toHaveTextContent("fast");
-    expect(screen.getByRole("button", { name: "All" })).toHaveClass("bg-muted");
-    setupDefaultMocks({ status: { status: { active_tasks: tableTasks.slice(-1) } } });
-    rerender(<OverviewPage />);
-    expect(screen.getAllByRole("combobox")[0]).toHaveValue("");
-    expect(screen.getAllByRole("combobox")[1]).toHaveValue("running");
-    expect(screen.getAllByRole("row")[1]).toHaveTextContent("other");
-    expect(JSON.parse(localStorage.getItem("lettuce-task-filters")!).leafName).toBeNull();
   });
 
   it("persists view mode to localStorage", async () => {

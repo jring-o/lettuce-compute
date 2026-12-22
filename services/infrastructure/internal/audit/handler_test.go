@@ -66,7 +66,7 @@ type fakeAuditsRepo struct {
 }
 
 func (f *fakeAuditsRepo) Enqueue(context.Context, *Audit) error { return f.err }
-func (f *fakeAuditsRepo) Claim(context.Context, types.ID, string, bool) (*Audit, error) {
+func (f *fakeAuditsRepo) Claim(context.Context, types.ID, string) (*Audit, error) {
 	return nil, f.err
 }
 func (f *fakeAuditsRepo) GetByID(context.Context, types.ID) (*Audit, error) { return nil, f.err }

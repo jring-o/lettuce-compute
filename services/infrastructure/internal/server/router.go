@@ -103,7 +103,6 @@ func NewRouter(deps *Dependencies) (http.Handler, func()) {
 	// same way.
 	leafRepo := leaf.NewPgxRepository(deps.Pool)
 	leafHandler := leaf.NewLeafHandler(leafRepo, deps.Pool, deps.Logger)
-	leafHandler.RequireResultComparison = deps.HeadConfig != nil && deps.HeadConfig.RequireResultComparison
 	// Every leaf mutation (visibility/config update, lifecycle transition, artifact
 	// version activation, delete) invalidates the dispatch cache's leaf snapshot so
 	// dispatch stops trusting stale visibility/config at once (PB-16 / PB-38b);
@@ -122,13 +121,8 @@ func NewRouter(deps *Dependencies) (http.Handler, func()) {
 	// the head trust-gate dispatch policy so the browser/WASM request-work path resolves the
 	// trusted-corroborator reservation identically to the gRPC path; the zero policy (gate
 	// off, the default) leaves dispatch unchanged.
-	dispatchShuffleSeed := ""
-	if deps.HeadConfig != nil {
-		dispatchShuffleSeed = deps.HeadConfig.EffectiveDispatchShuffleSeed()
-	}
 	wuRepo := workunit.NewPgxWorkUnitRepository(deps.Pool).
-		WithTrustDispatch(TrustDispatchFromHeadConfig(deps.HeadConfig)).
-		WithDispatchShuffleSeed(dispatchShuffleSeed)
+		WithTrustDispatch(TrustDispatchFromHeadConfig(deps.HeadConfig))
 	batchRepo := workunit.NewPgxBatchRepository(deps.Pool)
 	assignRepo := assignment.NewPgxRepository(deps.Pool)
 	patternRouter := generate.NewRouter(adaptParamSweep, adaptMapReduce, adaptMonteCarlo, custom.Generate, deps.Logger)
@@ -491,8 +485,7 @@ func NewRouter(deps *Dependencies) (http.Handler, func()) {
 		maxInflightPerVolunteer: maxInflight,
 		// Same head trust-gate policy the shared wuRepo carries, so the browser/WASM
 		// request-work path resolves the trusted-corroborator reservation identically.
-		trustDispatch:       TrustDispatchFromHeadConfig(deps.HeadConfig),
-		dispatchShuffleSeed: dispatchShuffleSeed,
+		trustDispatch: TrustDispatchFromHeadConfig(deps.HeadConfig),
 		// Registration admission cap (design §4.1), enforced identically to the gRPC
 		// register path; zero value (knob off) leaves browser registration unchanged.
 		registrationCap: RegistrationCapFromHeadConfig(deps.HeadConfig),

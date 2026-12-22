@@ -67,49 +67,6 @@ function containsFold(list: string[], value: string): boolean {
   return list.some((item) => item.toUpperCase() === v);
 }
 
-type GpuBudget = { size: number; pct: number; allowed: number };
-
-/** A single device must support the runtime and every requested GPU feature.
- * If none has enough allowed memory, describe the largest compatible card.
- */
-function gpuBudget(
-  machine: MachineCapabilities,
-  runtime: LeafRuntime,
-  vendor: string | null,
-  capability: string,
-  vram: number
-): GpuBudget | string {
-  const required = vendor === "METAL" ? "APPLE" : vendor;
-  const cards = machine.gpu_cards;
-  if (!cards) {
-    // An older daemon reports only aggregates. Unknown figures stay unknown.
-    if (!machine.has_gpu) return "no GPU detected or enabled";
-    if (required && machine.gpu_vendors.length && !containsFold(machine.gpu_vendors, required)) {
-      return `yours is ${machine.gpu_vendors.join("/")}`;
-    }
-    if (capability && machine.gpu_compute_capabilities.length && !containsFold(machine.gpu_compute_capabilities, capability)) {
-      return `yours is ${machine.gpu_compute_capabilities.join("/")}`;
-    }
-    return { size: machine.gpu_card_vram_mb, pct: machine.gpu_vram_pct, allowed: machine.max_gpu_vram_mb };
-  }
-  if (!cards.length) return "no GPU detected or enabled";
-  if (runtime === "wasm") return "no matching GPU supports the wasm runtime";
-  let largest: GpuBudget | undefined;
-  for (const card of cards) {
-    const { vram_mb: size, max_vram_pct: pct } = card;
-    if (
-      size < 0 || pct <= 0 || pct > 100 ||
-      !containsFold(card.supported_runtimes, runtime) ||
-      (required && required !== card.vendor.trim().toUpperCase()) ||
-      (capability && capability !== card.compute_capability)
-    ) continue;
-    const allowed = Math.floor((size * pct) / 100);
-    if (allowed >= vram) return { size, pct, allowed };
-    if (!largest || size > largest.size) largest = { size, pct, allowed };
-  }
-  return largest ?? `no matching GPU supports the ${runtime} runtime`;
-}
-
 /**
  * The budget a leaf is compared with: container work's for a container leaf
  * (one whose spec names an image — the runtime the daemon picks first), the
@@ -124,8 +81,12 @@ function budgetFor(container: boolean, containerBudget: number, hostBudget: numb
 /**
  * The machine budgets a leaf needs, compared against what the running daemon
  * advertises for the leaf's runtime (TB-85). The comparison mirrors the CLI's
- * `doctor` (classifyLeaf). Either GPU flag enables all GPU requirements.
- * A missing aggregate budget stays unknown for older daemons. With no
+ * `doctor` (classifyLeaf): a budget the daemon reports as 0 is unknown, not
+ * zero, and is skipped; the
+ * vendor gate keys on the execution spec's `gpu_required`, the compute
+ * capability gate on the requirements' own flag, because that is how the
+ * head's dispatch predicate keys them. VRAM is compared against the ALLOWED
+ * figure (card size x the VRAM percentage), never the card size. With no
  * `machine` (not loaded yet) nothing is marked short.
  */
 export function leafRequirementItems(
@@ -194,31 +155,44 @@ export function leafRequirementItems(
     items.push(item);
   }
 
-  if (spec?.gpu_required || rr?.gpu_required) {
-    const vendor = specificGpuType(spec?.gpu_type || rr?.gpu_type);
+  const specGpu = !!spec?.gpu_required;
+  const rrGpu = !!rr?.gpu_required;
+  if (specGpu || rrGpu) {
+    const vendor = specificGpuType(rr?.gpu_type ?? spec?.gpu_type);
     const vram = rr?.min_gpu_vram_mb ?? 0;
-    const capability = rr?.gpu_compute_capability ?? "";
+    const capability = (rr?.gpu_compute_capability ?? "").trim();
 
     // The VRAM figure is settled with its shortfall so the two print in the
     // same units (formatSizePairMb).
     let vramLabel = vram > 0 ? formatSizeMb(vram) : "";
     let shortfall: string | undefined;
     if (machine) {
-      const wasm = Object.keys(spec?.binaries ?? {}).some((key) => key.toLowerCase() === "wasm");
-      const runtime = container ? "container" : wasm ? "wasm" : "native";
-      const budget = gpuBudget(machine, runtime, vendor, capability, vram);
-      if (typeof budget === "string") {
-        shortfall = budget;
-      } else if ((machine.gpu_cards != null || budget.size > 0) && vram > budget.size) {
-        const [need, card] = formatSizePairMb(vram, budget.size);
+      if (!machine.has_gpu) {
+        shortfall = "no GPU detected or enabled";
+      } else if (
+        specGpu &&
+        vendor &&
+        machine.gpu_vendors.length > 0 &&
+        !containsFold(machine.gpu_vendors, vendor)
+      ) {
+        shortfall = `yours is ${machine.gpu_vendors.join("/")}`;
+      } else if (
+        rrGpu &&
+        capability &&
+        machine.gpu_compute_capabilities.length > 0 &&
+        !containsFold(machine.gpu_compute_capabilities, capability)
+      ) {
+        shortfall = `yours is ${machine.gpu_compute_capabilities.join("/")}`;
+      } else if (vram > 0 && machine.gpu_card_vram_mb > 0 && vram > machine.gpu_card_vram_mb) {
+        const [need, card] = formatSizePairMb(vram, machine.gpu_card_vram_mb);
         vramLabel = need;
         shortfall = `your ${card} card is too small whatever percentage you allow`;
-      } else if ((machine.gpu_cards != null || budget.allowed > 0) && vram > budget.allowed) {
-        const [need, have] = formatSizePairMb(vram, budget.allowed);
+      } else if (vram > 0 && machine.max_gpu_vram_mb > 0 && vram > machine.max_gpu_vram_mb) {
+        const [need, have] = formatSizePairMb(vram, machine.max_gpu_vram_mb);
         vramLabel = need;
         shortfall =
-          budget.size > 0 && budget.pct > 0
-            ? `your allowance is ${have} (${budget.pct}% of a ${formatSizeMb(budget.size)} card)`
+          machine.gpu_card_vram_mb > 0 && machine.gpu_vram_pct > 0
+            ? `your allowance is ${have} (${machine.gpu_vram_pct}% of a ${formatSizeMb(machine.gpu_card_vram_mb)} card)`
             : `your allowance is ${have}`;
       }
     }

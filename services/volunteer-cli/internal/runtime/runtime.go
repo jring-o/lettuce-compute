@@ -34,18 +34,18 @@ const gracefulShutdownGrace = 15 * time.Second
 
 // WorkUnit contains all info needed to execute a unit of work.
 type WorkUnit struct {
-	ID                string            // work unit UUID
-	LeafID            string            // leaf UUID
-	Runtime           string            // the runtime kind, canonical lower-case (RuntimeNative, RuntimeContainer, RuntimeWasm)
-	InputData         []byte            // inline data (< 1 MB)
-	InputDataURL      string            // URL for external data
-	CodeArtifactURL   string            // URL to download code/binary
-	ParametersJSON    string            // parameter set as JSON
-	DeadlineSeconds   int32             // max wall-clock time
-	EnvVars           map[string]string // environment variables
-	ExecutionSpec     ExecutionSpec     // runtime-specific config
-	RscFpopsEst       float64           // estimated FP ops (0 = unknown)
-	ReservedUntilUnix int64             // head-set lease expiry for this buffered unit (0 = unset)
+	ID              string            // work unit UUID
+	LeafID          string            // leaf UUID
+	Runtime         string            // the runtime kind, canonical lower-case (RuntimeNative, RuntimeContainer, RuntimeWasm)
+	InputData       []byte            // inline data (< 1 MB)
+	InputDataURL    string            // URL for external data
+	CodeArtifactURL string            // URL to download code/binary
+	ParametersJSON  string            // parameter set as JSON
+	DeadlineSeconds int32             // max wall-clock time
+	EnvVars         map[string]string // environment variables
+	ExecutionSpec   ExecutionSpec     // runtime-specific config
+	RscFpopsEst     float64           // estimated FP ops (0 = unknown)
+	ReservedUntilUnix int64           // head-set lease expiry for this buffered unit (0 = unset)
 
 	// SourceHead is the display name of the head this unit was dispatched by
 	// (config server name; gRPC address for an unnamed head). Set by the fetcher
@@ -71,14 +71,6 @@ type WorkUnit struct {
 	CheckpointIntervalSeconds int32 // from leaf config (0 = no checkpointing)
 }
 
-// SharedArtifact is a read-only input identified by content across work units.
-type SharedArtifact struct {
-	Name      string
-	URL       string
-	SHA256    string
-	SizeBytes int64
-}
-
 // ExecutionSpec describes how to run the work unit.
 type ExecutionSpec struct {
 	Binaries map[string]string // platform -> URL (native)
@@ -87,37 +79,28 @@ type ExecutionSpec struct {
 	// against this before execution. For native binaries and WASM modules a
 	// checksum is required (fail-closed, PB-33); for viz it is verified when
 	// present.
-	BinaryChecksums      map[string]string
-	SharedArtifacts      []SharedArtifact
-	Image                string // OCI image (container)
-	GPURequired          bool
-	GPUType              string // "nvidia", "amd", "any", or "" (empty = any)
-	MinGPUVRAMMB         int32  // minimum allowed memory on the assigned device
-	GPUComputeCapability string // exact match when set
-	MaxMemoryMB          int32
-	MaxDiskMB            int32
-	NetworkAccess        bool
+	BinaryChecksums map[string]string
+	Image           string // OCI image (container)
+	GPURequired     bool
+	GPUType         string // "nvidia", "amd", "any", or "" (empty = any)
+	// A leaf's VRAM requirement is not carried per work unit: dispatch gates on it
+	// head-side, and the client checks it at eligibility time (TB-21). There was a
+	// MinVRAMMB here that nothing on the wire ever set.
+	MaxMemoryMB int32
+	MaxDiskMB       int32
+	NetworkAccess   bool
 }
 
 // PrepareResult contains paths and metadata from the prepare phase.
 type PrepareResult struct {
-	gpu           gpuDevice // reserved by the slot until execution finishes
-	BinaryPath    string    // path to downloaded/cached binary
-	InputPath     string    // path to input data file (if written to disk)
-	WorkDir       string    // temp working directory for execution
-	VizBundlePath string    // path to extracted viz bundle ({workDir}/.lettuce-viz), or "" if none
-
-	// StartGuard, when set, is called by the native runtime with the function
-	// that starts the process and returns its PID. The caller runs it, or
-	// refuses the start with an error, and so knows of every process from
-	// the moment it exists.
-	StartGuard func(start func() (pid int, err error)) (int, error)
+	BinaryPath    string // path to downloaded/cached binary
+	InputPath     string // path to input data file (if written to disk)
+	WorkDir       string // temp working directory for execution
+	VizBundlePath string // path to extracted viz bundle ({workDir}/.lettuce-viz), or "" if none
 
 	// PIDCallback is called by the native runtime after the process starts,
-	// passing the child PID. Set by the slot before calling Execute(). An
-	// error means the caller could not record the process: the runtime kills
-	// it, waits for it to exit, and fails the execution.
-	PIDCallback func(pid int) error
+	// passing the child PID. Set by the slot before calling Execute().
+	PIDCallback func(pid int)
 
 	// ContainerIDCallback is called by the container runtime after the
 	// container starts. Set by the slot before calling Execute().
@@ -155,13 +138,6 @@ type ExecutionResult struct {
 	OutputChecksum string           // SHA-256 hex digest of output
 	ExitCode       int              // process exit code
 	Metrics        ExecutionMetrics // resource usage
-	// MemoryLimitMB is the memory limit the unit actually ran under, as the
-	// runtime set it when it started the unit (a container's memory cgroup).
-	// It is read when explaining a kill, so the explanation names the limit
-	// the unit had, not one recomputed afterwards from settings that may have
-	// changed while it ran. 0 when the runtime does not report it, or did not
-	// set it this session (a container adopted from an earlier one).
-	MemoryLimitMB int
 }
 
 // ExecutionMetrics maps directly to the proto ExecutionMetadata.

@@ -42,8 +42,6 @@ interface ConfirmDialogProps {
   title: string;
   description: string;
   confirmLabel?: string;
-  confirmDisabled?: boolean;
-  children?: React.ReactNode;
   onConfirm: () => void;
   variant?: "default" | "destructive";
 }
@@ -54,8 +52,6 @@ export function ConfirmDialog({
   title,
   description,
   confirmLabel = "Confirm",
-  confirmDisabled,
-  children,
   onConfirm,
   variant = "default",
 }: ConfirmDialogProps) {
@@ -70,7 +66,6 @@ export function ConfirmDialog({
             {description}
           </AlertDialogPrimitive.Description>
         </div>
-        {children}
         <div className="flex flex-col-reverse sm:flex-row sm:justify-end sm:space-x-2">
           <AlertDialogPrimitive.Cancel
             className={cn(buttonVariants({ variant: "outline" }), "mt-2 sm:mt-0")}
@@ -78,7 +73,6 @@ export function ConfirmDialog({
             Cancel
           </AlertDialogPrimitive.Cancel>
           <AlertDialogPrimitive.Action
-            disabled={confirmDisabled}
             className={cn(buttonVariants({ variant: variant === "destructive" ? "destructive" : "default" }))}
             onClick={onConfirm}
           >

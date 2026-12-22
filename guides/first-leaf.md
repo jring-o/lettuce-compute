@@ -38,7 +38,7 @@ The flow you'll follow:
 5. activate it                       POST .../activate
 6. generate work units               POST .../work-units/generate
 7. volunteers compute                (they run the lettuce-volunteer CLI)
-8. export or aggregate results       see "Export validated results" below
+8. collect / aggregate results       GET .../results  /  POST .../aggregate
 ```
 
 ---
@@ -92,31 +92,6 @@ at start-up and do not re-derive it from the CPU count. (The samples above also
 accept a fractional figure, which clients before per-task grants could send.)
 
 ---
-
-## Request a GPU
-
-Use `execution_config.gpu_required` to require a device and `gpu_type`
-to restrict the vendor or backend. Put `min_gpu_vram_mb` and any exact
-`gpu_compute_capability` in `resource_requirements`. Either block's
-`gpu_required` flag requests a GPU. A single enabled card must support
-the task runtime, match the requested hardware, and have enough memory
-within the volunteer's allowance. The head uses the pinned executable's
-runtime and vendor together with the leaf's current machine requirements.
-Upgrade clients before scheduling GPU work. An older client that omits
-per-card runtime support remains eligible for CPU work.
-
-Native tasks require a trusted head and a checksum for each executable.
-The head matches each volunteer's operating system and architecture to
-a binary key such as `linux_amd64`. When earlier versions still have
-queued copies, the client requests one matching assignment at a time
-and checks the returned program against local settings.
-Native tasks can use a CUDA device identified by UUID on Linux or Windows, or
-a single Apple Metal device on Apple silicon. Container support depends on
-the host and engine. Native and container tasks reserve from the same
-pool. The client reserves an eligible device before starting the deadline
-and tells the program its allowance. A trusted native program must respect
-those instructions. A suspended process keeps its original allowance on resume.
-A GPU task can run without shared files. A CPU task can request them.
 
 ## Reporting progress (recommended)
 
@@ -194,60 +169,6 @@ within `max_checkpoint_size_bytes` (default 100 MB).
 
 ---
 
-## Reuse a file across work units
-
-Native and container leaves can put up to 16 entries in
-`execution_config.shared_artifacts`. Each entry gives a single filename,
-an HTTPS URL, the lowercase SHA-256 digest of the bytes, and optionally
-`size_bytes`. Measure the file before publishing. A missing or zero size
-reserves up to 64 GiB for that file. Use a different name for each file,
-including when compared without regard to case. Use per-unit input for
-data that varies from task to task.
-
-The head sends work that requires shared files only to clients that
-report support for them in the work request. Each unit uses the file
-list for its pinned program version. Audit runners must
-also report support to claim a replay that requires shared files.
-
-Omit `shared_artifacts` from a leaf update to keep the current list.
-Send an empty array to remove all shared files from the configuration.
-A new list replaces the entire old list, so include the name, URL, and
-digest of every file you want to keep. The client treats an omitted
-size as unknown even if the previous entry had a size.
-
-For example, a simulation that needs a common mesh can set the following
-field. Replace the example URL, digest, and length together.
-
-```json
-{
-  "shared_artifacts": [
-    {
-      "name": "mesh.bin",
-      "url": "https://example.org/v1/mesh.bin",
-      "sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
-      "size_bytes": 3
-    }
-  ]
-}
-```
-
-The volunteer verifies the bytes before use. Read `LETTUCE_ARTIFACTS_JSON`
-as a JSON object mapping each name to its local path. Containers also get
-read-only mounts at `/artifacts/<name>`. Native tasks get a directory of
-links when the filesystem supports them. `LETTUCE_ARTIFACTS_DIR` names
-that directory when available. Use the manifest on every platform to find
-files by name. Treat all shared files as read-only inputs regardless of
-their position in the list.
-
-Budget for the image, all distinct cold files, and the task workspace
-in `resource_requirements.min_disk_mb`. Set `execution_config.max_disk_mb`
-for the workspace alone. A cached image still needs space for missing
-files. The client counts each hard-linked file and image ID once. For
-different images it budgets full sizes because layer overlap is unknown.
-
-Interrupted transfers resume when the origin supports byte ranges. An
-expired reservation still ends preparation.
-
 ## Updating a leaf's artifact — versions & rollback
 
 When you change a leaf's compute artifact (a new native binary, or a new container
@@ -264,14 +185,10 @@ curl -s -X POST $HEAD/api/v1/leafs/$LEAF_ID/versions \
   -d '{"version_label":"native-go-2.0","notes":"3D rewrite"}'
 ```
 
-At **first dispatch** the head saves either the current version ID or, for
-an unversioned leaf, a copy of its execution configuration. The head sends
-the same saved configuration to every volunteer assigned that unit.
-Use immutable artifacts so the configuration always resolves to the same
-bytes. A publication or rollback affects units
-the head has yet to assign. A unit that started before the first
-publication stays unversioned. Browser and CLI results can count toward
-the same quorum only when their versions match.
+The head stamps the current version into every new assignment, so a running volunteer
+runs the new artifact on its **next work request** (within the leaf-snapshot TTL, ~30s)
+— no restart. Old in-flight work finishes on its pinned version, and redundant copies
+of one work unit always run the same version (homogeneous redundancy).
 
 - **List history:** `GET /api/v1/leafs/{id}/versions`
 - **Roll back / re-point:** `POST /api/v1/leafs/{id}/versions/{version_id}/activate`
@@ -279,12 +196,14 @@ the same quorum only when their versions match.
   pin a digest (`repo@sha256:…`) or an immutable tag (`:2.0`). A re-pushed `:latest` is
   never re-pulled by volunteers, the exact bug this versioning fixes.
 - **Don't garbage-collect a published image's blobs while units still reference it.**
-  A queued retry can still need the image from its first dispatch. If you push
-  a new image and a registry GC removes the **old version's
+  Work units are pinned to the artifact version that was current when they were
+  generated. If you push a new image and a registry GC removes the **old version's
   blobs**, its manifest may still resolve (200) while its layers 404 — volunteers
   pinned to it can no longer pull, and the failure can surface only as a confusing
-  `container create: no such image` at run time. Keep the old blobs until the
-  pinned work finishes. Restarting the head preserves the pin.
+  `container create: no such image` at run time. If you intend the old image to go
+  away, first move the affected QUEUED units onto the new version (regenerate them, or
+  re-point them and restart the head); otherwise keep the old blobs (disable registry
+  blob GC / `retention=all`). This bit a live head on 2026-06-27.
 
 ---
 
@@ -489,7 +408,7 @@ What the key settings mean:
 |---|---|
 | `runtime: NATIVE` | Volunteers run a compiled binary (matched to their OS/arch). |
 | `binaries` | Download URLs per platform. Volunteers fetch the one that matches them. |
-| `binary_checksums` | SHA-256 (lowercase hex) of each binary. Required for every NATIVE platform and for the `wasm` key on WASM leafs. A browser also checks the `wgsl` shader if you supply its checksum. Volunteers reject a download whose hash differs. |
+| `binary_checksums` | SHA-256 (lowercase hex) of each binary. **Required for NATIVE.** Volunteers verify the download and refuse to run a binary whose hash doesn't match. |
 | `max_cpu_seconds: 30` | Volunteer kills the binary after 30s of CPU time. |
 | `redundancy_factor: 1` | Each work unit goes to one volunteer. Set 2+ and the unit is sent to that many volunteers **in parallel**; their results are cross-checked and the unit validates once `agreement_threshold` of them agree (e.g. `3` + `0.67` ⇒ 2 of 3). This is the simple knob: it sets **both** how many copies to dispatch and how many must agree. To decouple them, use `target_copies` + `min_quorum` below. |
 | `target_copies` / `min_quorum` (optional) | Split `redundancy_factor` into how many copies to **dispatch** (`target_copies`) vs how many agreeing results **validate** (`min_quorum`), with `min_quorum ≤ target_copies`. Setting `target_copies` higher than `min_quorum` over-dispatches and validates as soon as a quorum agrees, **without waiting for the stragglers** — it absorbs vanished/slow volunteers without a serial re-dispatch round-trip (e.g. `target_copies: 3, min_quorum: 2` ⇒ send 3, validate on the first 2 that agree; the extra copy is dropped without penalty). Omit both ⇒ `target_copies = min_quorum = redundancy_factor` (unchanged behavior). |
@@ -547,8 +466,6 @@ curl -s -X POST $HEAD/api/v1/leafs/$LEAF_ID/aggregate \
 
 You should see a `mean` close to **3.14159** with a tight confidence interval. That's your
 first leaf, computed by volunteers and aggregated by your head.
-
-To keep the individual trials, [export validated results](#export-validated-results).
 
 ---
 
@@ -715,118 +632,6 @@ curl -s "$HEAD/api/v1/leafs/$LEAF_ID/work-units?state=QUEUED" \
 
 ---
 
-## Browser WebGPU results
-
-For browser WASM jobs with `gpu_required: true` and a shader URL in
-`binaries.wgsl`, the shader produces the final answer. Supply the module
-and shader checksums in `binary_checksums.wasm` and `binary_checksums.wgsl`.
-
-1. Have the WASM module write a nonempty `/work/gpu_input.bin` and exit
-   successfully. The worker runs the module once.
-2. Have the WGSL entry point `main` read group 0 binding 0 and write group 0
-   binding 1. The worker dispatches one workgroup per 256 input bytes, rounded
-   up. Guard against out-of-range invocations. The output has the same byte
-   length as the input. The worker pads transfers to four-byte boundaries
-   and removes that padding before submission.
-3. Read `gpu_output_base64` from the result JSON and decode it as standard
-   base64. For example, bytes `29 00 00 00` in hex (41 as a little-endian
-   unsigned integer) produce `{"gpu_output_base64":"KQAAAA=="}`. The checksum
-   covers that compact UTF-8 JSON, with no trailing newline.
-
-Allow space for the encoded JSON in `max_output_size_bytes`. For deterministic
-binary results, use `EXACT` comparison on the whole object or select
-`gpu_output_base64` in `compare_fields`. A missing input, disabled GPU, or
-failed shader stops this job. CPU jobs still use `/work/output.dat` or stdout.
-
-### Output limit and request limit
-
-The leaf's `max_output_size_bytes` applies to the result as the head stores
-it: for a GPU job, the JSON object above. A browser result must also fit in a
-request of at most 10,485,760 bytes (10 MiB), the limit that the head and its
-Caddy reverse proxy enforce. That request holds the result base64-encoded once
-more, plus about 250 bytes of metadata (the work unit ID, the checksum, the
-exit code, and the metrics). Base64 turns every 3 bytes into 4 characters,
-padded at the end, so a shader's output grows twice on the way:
-
-| Shader output | Result object (leaf limit) | Request (10 MiB limit) |
-|---:|---:|---:|
-| 5,242,880 bytes (5 MiB) | 6,990,532 bytes | 9,320,958 bytes |
-| 5,898,081 bytes | 7,864,132 bytes | 10,485,758 bytes |
-| 5,898,082 bytes | 7,864,136 bytes | 10,485,762 bytes, refused |
-| 6,291,456 bytes (6 MiB) | 8,388,632 bytes | 11,185,090 bytes, refused |
-
-The request sizes assume metrics that report less than 10 seconds and less than
-10 MiB of memory, which gives 246 bytes of metadata. The largest shader output
-that fits is then 5,898,081 bytes. Longer metrics take a few more bytes:
-5,898,075 bytes (about 5.62 MiB) still fits for a run of up to 11 days that
-uses all 4 GiB a 32-bit WASM module can address. So for browser GPU results
-the request limit binds first, and a leaf limit above 7,864,132 bytes never
-applies.
-
-A browser that would exceed the request limit does not upload the result. For
-a GPU job it already refuses after the WASM module writes `/work/gpu_input.bin`
-and before the shader runs, because the output size is known at that point.
-The volunteer's activity log shows the request size and the limit, the unit
-counts as failed, and the browser moves on to its next unit. The head receives
-nothing for that copy and treats it like any other copy that is never returned
-before its deadline. A browser CPU result is base64-encoded only once, so its
-largest output is about 7,864,000 bytes; its size is known only after the
-module finishes, so the browser checks it just before uploading.
-
-## Check output structure and compare copies
-
-An optional `validation_config.output_schema` checks inline JSON before
-comparison. For example, these settings require a measurement and two
-matching copies.
-
-```json
-{
-  "validation_config": {
-    "comparison_mode": "EXACT",
-    "redundancy_factor": 2,
-    "agreement_threshold": 1.0,
-    "output_schema": {
-      "type": "object",
-      "required": ["temperature"],
-      "properties": {"temperature": {"type": "number"}},
-      "additionalProperties": false
-    }
-  },
-  "data_config": {"max_output_size_bytes": 4096}
-}
-```
-
-The head applies the size limit to the submitted bytes before database
-normalization. It rejects unsupported assertions at configuration time.
-The supported subset covers types, required fields, properties, arrays,
-string and numeric bounds, patterns, enum, const, local references, and
-`allOf`, `anyOf`, and `oneOf`. Keep the compact schema within 256 KiB
-and 32 nested levels. The head bounds evaluation depth and total checks.
-The schema size limit includes the digits added when the database
-expands numbers written in scientific notation.
-
-The head compares numbers in a schema as exact decimals. After expanding
-any exponent, keep each value within 512 significant digits, 512 digits
-before the decimal point, and 1,024 decimal places. For example, `1e-520`
-uses one significant digit and 520 decimal places.
-
-Choose `NUMERIC_TOLERANCE` with a positive tolerance and fields to compare
-for approximate agreement. Both comparison modes can use an output schema.
-To remove it, set `output_schema` to `null`.
-
-Wait for all work units to finish before changing the schema, comparison
-rules, or required number of copies. The same restriction applies when
-lowering the output size limit. The head returns HTTP 409 for these edits
-while work remains, even on a paused leaf. A queued unit may already hold
-one answer that needs a second volunteer's confirmation under the same rules.
-
-If the head permits it, use `NONE` with an output schema, one target copy,
-and a quorum of one. Set `redundancy_factor` to 1 and clear any conflicting
-copy or comparison settings. Disable spot checks and leaf-level audits.
-The first eligible valid submission can earn credit. The head skips
-comparison audits for these tasks. A valid output can still describe a
-failed measurement. The research program determines which readings to use.
-
 ## Operating your leaf
 
 ```bash
@@ -839,54 +644,12 @@ curl -s -X POST $HEAD/api/v1/leafs/$LEAF_ID/work-units/generate \
   -H "Content-Type: application/json" -H "Authorization: Bearer $ADMIN_KEY" \
   -d '{"parameter_space": {"num_trials": 50}}'
 
-```
+# Collect validated results
+curl -s "$HEAD/api/v1/leafs/$LEAF_ID/results" \
+  -H "Authorization: Bearer $ADMIN_KEY" | python3 -m json.tool
 
-### Export validated results
-
-Each work unit can have several volunteer submissions. A plain `GET .../results`
-returns just the first 50 submissions by default, including any pending or
-disagreed copies. Use the [export script](examples/export-results/export_results.py)
-to keep one result per validated unit.
-
-Wait for all planned batches to finish. Pause an active leaf before the final
-export and leave it unchanged until you check the file. The API reads one page
-at a time, so the pages need a stable set of work units and submissions.
-
-Run this from the repository root with Python 3.9 or later. Use the total
-number of work units you planned across **all** batches. The Monte Carlo
-example starts with 100. The container example starts with 2. Include any
-extra units you added. Choose a private output path outside the repository.
-
-```bash
-ADMIN_KEY="$ADMIN_KEY" python3 guides/examples/export-results/export_results.py \
-  "$HEAD" "$LEAF_ID" "$HOME/$LEAF_ID.jsonl" --expected-units 100
-```
-
-The script follows each `pagination.next_cursor` while `has_more` is true. It
-checks the full work-unit list against the planned total and the head's counts
-before and after collection. It also compares the agreed submission IDs from
-two scans, one of all submissions and one with `validation_status=AGREED`.
-
-For each `VALIDATED` unit, the script takes its newest `AGREED` submission,
-breaking timestamp ties by greatest result UUID. This matches the head's
-aggregator. When numeric tolerance allows slightly different answers, you
-get that copy's actual value. Each JSON line carries the unit ID, parameters,
-agreed copy count, selected result ID, submission time, artifact version when
-available, source checksum, and inline output. The checksum refers to the
-original submission bytes. Reformatting JSON can change those bytes.
-
-**If the command fails, keep the leaf.** Check the reported counts and IDs for
-missing submissions, unfinished units, or flags for review. Resolve those
-issues and rerun. A failed check leaves any earlier export in place. This
-example requires inline outputs. It never follows redirects or downloads
-external output references.
-
-After a successful export, check the file and keep a backup. To archive a
-paused or completed leaf, run the following command separately. Archiving is
-permanent.
-
-```bash
-curl -fsS -X POST "$HEAD/api/v1/leafs/$LEAF_ID/archive" -H "Authorization: Bearer $ADMIN_KEY"
+# Archive when you're done (after collecting results)
+curl -s -X POST $HEAD/api/v1/leafs/$LEAF_ID/archive -H "Authorization: Bearer $ADMIN_KEY"
 ```
 
 ### Making a leaf's visualization public (`results_visibility`)

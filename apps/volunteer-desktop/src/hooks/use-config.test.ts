@@ -144,7 +144,7 @@ describe("useConfig", () => {
     });
 
     await act(async () => {
-      expect(await result.current.updateConfig({ log_level: "invalid" })).toBe(false);
+      await result.current.updateConfig({ log_level: "invalid" });
     });
 
     expect(result.current.toast).toBe("Error: Validation failed");
@@ -170,7 +170,7 @@ describe("useConfig", () => {
     expect(result.current.saving).toBe(false);
 
     // Start the update but don't resolve yet
-    let updatePromise: Promise<boolean>;
+    let updatePromise: Promise<void>;
     act(() => {
       updatePromise = result.current.updateConfig({ log_level: "debug" });
     });

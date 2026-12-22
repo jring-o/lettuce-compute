@@ -8,7 +8,6 @@ import (
 	"testing"
 
 	"github.com/lettuce-compute/volunteer-cli/internal/config"
-	"github.com/lettuce-compute/volunteer-cli/internal/daemon"
 	"github.com/lettuce-compute/volunteer-cli/internal/runtime"
 )
 
@@ -37,7 +36,7 @@ func TestCheckContainer_ProbeDerivedVerdict(t *testing.T) {
 	rep := &doctorReport{w: &buf}
 	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
 
-	if usable, _, _ := checkContainer(rep, logger, daemon.NewRuntimeRegistry()); usable {
+	if usable, _, _ := checkContainer(rep, logger); usable {
 		t.Fatal("checkContainer = usable with no engine detected")
 	}
 	out := buf.String()

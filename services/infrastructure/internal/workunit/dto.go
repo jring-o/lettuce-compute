@@ -13,8 +13,6 @@ type WorkUnitSummary struct {
 	State               WorkUnitState    `json:"state"`
 	Priority            WorkUnitPriority `json:"priority"`
 	Parameters          json.RawMessage  `json:"parameters,omitempty"`
-	CorrelationGroup    *string          `json:"correlation_group,omitempty"`
-	CorrelationCampaign string           `json:"correlation_campaign,omitempty"`
 	AssignedVolunteerID *types.ID        `json:"assigned_volunteer_id"`
 	ReassignmentCount   int              `json:"reassignment_count"`
 	FlaggedForReview    bool             `json:"flagged_for_review"`
@@ -29,8 +27,6 @@ func ToWorkUnitSummary(wu *WorkUnit) WorkUnitSummary {
 		State:               wu.State,
 		Priority:            wu.Priority,
 		Parameters:          wu.Parameters,
-		CorrelationGroup:    wu.CorrelationGroup,
-		CorrelationCampaign: wu.CorrelationCampaign,
 		AssignedVolunteerID: wu.AssignedVolunteerID,
 		ReassignmentCount:   wu.ReassignmentCount,
 		FlaggedForReview:    wu.FlaggedForReview,

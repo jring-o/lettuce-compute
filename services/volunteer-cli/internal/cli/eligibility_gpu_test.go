@@ -1,15 +1,11 @@
 package cli
 
 import (
-	"encoding/json"
-	"log/slog"
 	"strings"
 	"testing"
 
 	lettucev1 "github.com/lettuce-compute/infrastructure/proto/lettuce/v1"
 	"github.com/lettuce-compute/volunteer-cli/internal/config"
-	"github.com/lettuce-compute/volunteer-cli/internal/daemon"
-	"github.com/lettuce-compute/volunteer-cli/internal/management"
 )
 
 // gpuLeafInfo is a GPU leaf as the head describes it over gRPC, modelled on the
@@ -157,117 +153,45 @@ func TestEvaluateLeafEligibility_GPUVendorGate(t *testing.T) {
 	}
 }
 
-func TestEvaluateLeafEligibility_GPUConstraintsApplyWithEitherFlag(t *testing.T) {
+// TestEvaluateLeafEligibility_GPUSubGatesKeyOnTheSameFlagAsDispatch is the
+// mirror-image guard. The dispatch predicate keys each GPU sub-gate on a
+// DIFFERENT flag — presence and VRAM on either, the vendor gate on
+// execution_config.gpu_required alone, compute capability on
+// resource_requirements.gpu_required alone. Applying a sub-gate the head skips
+// makes the client stricter than the head, refusing a machine that would in fact
+// be sent work: the original divergence pointing the other way.
+func TestEvaluateLeafEligibility_GPUSubGatesKeyOnTheSameFlagAsDispatch(t *testing.T) {
 	amd := gpuCaps(8192, 50)
 	amd.gpuVendors = []string{"AMD"}
 	amd.gpuComputeCapabilities = []string{"7.5"}
 
-	vendorRequired := []*lettucev1.LeafInfo{{
+	// gpu_type is NVIDIA but only resource_requirements.gpu_required is set, so
+	// dispatch never applies the vendor gate.
+	vendorSkipped := []*lettucev1.LeafInfo{{
 		Id: "v", Slug: "v",
 		ExecutionSpec: &lettucev1.ExecutionSpec{Image: "x:1", GpuRequired: false, GpuType: "NVIDIA", MaxMemoryMb: 1024},
 		ResourceRequirements: &lettucev1.LeafResourceRequirements{
-			MinDiskMb: 1024, MinCpuCores: 1, GpuRequired: true,
+			MinDiskMb: 1024, MinCpuCores: 1, GpuRequired: true, GpuType: "NVIDIA",
 		},
 	}}
-	if res := evaluateLeafEligibility(vendorRequired, amd, trustingHead, nil); res.gpuBlocked != 1 {
-		t.Errorf("wrong vendor with only the resource flag set: eligible=%d", res.eligible)
+	if res := evaluateLeafEligibility(vendorSkipped, amd, trustingHead, nil); res.eligible != 1 {
+		t.Errorf("vendor gate applied where dispatch skips it: eligible=%d, want 1 (reason: %q)",
+			res.eligible, res.leaves[0].reason)
 	}
 
-	ccRequired := []*lettucev1.LeafInfo{{
+	// Compute capability set, but only execution_config.gpu_required is — dispatch
+	// keys that gate on resource_requirements.gpu_required, so it never fires.
+	ccSkipped := []*lettucev1.LeafInfo{{
 		Id: "c", Slug: "c",
 		ExecutionSpec: &lettucev1.ExecutionSpec{Image: "x:1", GpuRequired: true, MaxMemoryMb: 1024},
 		ResourceRequirements: &lettucev1.LeafResourceRequirements{
 			MinDiskMb: 1024, MinCpuCores: 1, GpuRequired: false, GpuComputeCapability: "8.6",
 		},
 	}}
-	if res := evaluateLeafEligibility(ccRequired, amd, trustingHead, nil); res.gpuBlocked != 1 {
-		t.Errorf("wrong capability with only the execution flag set: eligible=%d", res.eligible)
+	if res := evaluateLeafEligibility(ccSkipped, amd, trustingHead, nil); res.eligible != 1 {
+		t.Errorf("compute-capability gate applied where dispatch skips it: eligible=%d, want 1 (reason: %q)",
+			res.eligible, res.leaves[0].reason)
 	}
-}
-
-func TestPrintLeafsTable_GPUPlacement(t *testing.T) {
-	const small = `{"vendor":"nvidia","vram_mb":4096,"max_vram_pct":100,"compute_capability":"8.6","supported_runtimes":["CONTAINER"]}`
-	const large = `{"vendor":"amd","vram_mb":32768,"max_vram_pct":100,"compute_capability":"8.6","supported_runtimes":["CONTAINER"]}`
-	const match = `{"vendor":"nvidia","vram_mb":16384,"max_vram_pct":50,"compute_capability":"8.6","supported_runtimes":["CONTAINER"]}`
-	for _, tc := range []struct {
-		name, cards, want string
-	}{
-		{"split vendor and memory", "[" + small + "," + large + "]", "too small"},
-		{"split capability and memory", "[" + small + "," + strings.Replace(match, "8.6", "7.5", 1) + "]", "too small"},
-		{"split runtime and memory", "[" + small + "," + strings.Replace(match, "CONTAINER", "NATIVE", 1) + "]", "too small"},
-		{"no supported runtime", "[" + strings.Replace(match, `"CONTAINER"`, "", 1) + "]", "CONTAINER"},
-		{"missing capability", "[" + strings.Replace(match, "8.6", "", 1) + "]", "8.6"},
-		{"zero share", "[" + strings.Replace(match, ":50", ":0", 1) + "]", "CONTAINER"},
-		{"allowed share of matching card", "[" + large + "," + strings.Replace(match, ":50", ":25", 1) + "]", "4096 MB"},
-		{"card meets all requirements", "[" + large + "," + match + "]", ""},
-		{"explicit empty inventory", "[]", "GPU"},
-		{"older management API", "", ""},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			cards := ""
-			if tc.cards != "" {
-				cards = `,"gpu_cards":` + tc.cards
-			}
-			data := `{"machine":{"runtimes":["container"],"has_gpu":true,"max_gpu_vram_mb":32768,
-				"gpu_card_vram_mb":32768,"gpu_vendors":["AMD","NVIDIA"],"gpu_compute_capabilities":["8.6"]` + cards + `},
-				"heads":[{"name":"test-head","grpc_address":"test-head:9090","leafs":[
-				{"slug":"gpu-leaf","state":"ACTIVE","enabled":true,"execution_spec":{"image":"x:1","gpu_type":"NVIDIA"},
-				"resource_requirements":{"gpu_required":true,"gpu_compute_capability":"8.6","min_gpu_vram_mb":8192}}]}]}`
-			var resp leafsAPIResponse
-			if err := json.Unmarshal([]byte(data), &resp); err != nil {
-				t.Fatal(err)
-			}
-			var out strings.Builder
-			printLeafsTable(&out, &resp, []config.ServerConfig{trustingHead})
-			lines := strings.Split(out.String(), "\n")
-			if len(lines) < 2 || !strings.Contains(lines[1], "gpu-leaf") ||
-				strings.HasSuffix(strings.TrimSpace(lines[1]), "yes") != (tc.want == "") ||
-				!strings.Contains(strings.Join(lines[2:], "\n"), tc.want) {
-				t.Errorf("expected eligibility=%t and reason containing %q, got\n%s", tc.want == "", tc.want, out.String())
-			}
-		})
-	}
-}
-
-func TestDoctorGPUInventoryFromManagement(t *testing.T) {
-	conf := config.Defaults()
-	conf.DataDir = t.TempDir()
-	conf.ResourceLimits.MaxGPUVRAMPct = 50
-	d := daemon.NewDaemon(daemon.DaemonConfig{
-		Config: conf, Logger: slog.New(slog.DiscardHandler),
-		Hardware: &lettucev1.HardwareCapabilities{Gpus: []*lettucev1.GpuInfo{
-			{Vendor: "apple", VramMb: 32768, MaxVramPct: 25, SupportedRuntimes: []string{"NATIVE"}},
-			{Vendor: "nvidia", VramMb: 4096, MaxVramPct: 50, SupportedRuntimes: []string{"CONTAINER", "NATIVE"}},
-		}},
-	})
-	data, err := json.Marshal(management.NewDaemonBridge(d, "").MachineCaps())
-	if err != nil {
-		t.Fatal(err)
-	}
-	var machine leafsAPIMachine
-	if err := json.Unmarshal(data, &machine); err != nil {
-		t.Fatal(err)
-	}
-	if len(machine.GPUCards) != 2 || machine.MaxGPUVRAMMB != 8192 {
-		t.Fatalf("expected both cards and the aggregate budget: %s", data)
-	}
-	caps := gpuCaps(32768, 25)
-	caps.gpuCards = machine.GPUCards
-	leaf := gpuLeafInfo(8192, "ANY", "")
-	check := func(want int, reason string) {
-		t.Helper()
-		got := evaluateLeafEligibility([]*lettucev1.LeafInfo{leaf}, caps, trustingHead, nil)
-		if got.eligible != want || !strings.Contains(got.leaves[0].reason, reason) {
-			t.Errorf("want eligible=%d, reason containing %q, got %+v", want, reason, got.leaves)
-		}
-	}
-	check(0, "too small")
-	leaf.ExecutionSpec.Image = ""
-	leaf.ExecutionSpec.GpuType = " METAL "
-	check(1, "")
-	leaf.ExecutionSpec.GpuType = ""
-	leaf.ResourceRequirements.GpuType = "NVIDIA"
-	check(0, "too small")
 }
 
 // TestEvaluateLeafEligibility_GPUComputeCapabilityGate covers the third.

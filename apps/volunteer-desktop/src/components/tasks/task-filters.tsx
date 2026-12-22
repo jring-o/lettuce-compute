@@ -86,8 +86,7 @@ export function TaskFilters({
     return names;
   }, [tasks]);
 
-  // Even when the task count drops, volunteers must be able to clear a filter.
-  if (tasks.length < 4 && !filters.leafName && filters.status === "all" && !filters.showQueued) return null;
+  if (tasks.length < 4) return null;
 
   return (
     <div className="flex items-center gap-2 flex-wrap">

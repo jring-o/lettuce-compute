@@ -68,7 +68,6 @@ const (
 	DimTrustReservation  Dimension = "trusted_corroborator_reservation"
 	DimStanding          Dimension = "account_standing"
 	DimVisibility        Dimension = "leaf_visibility"
-	DimCorrelationGroup  Dimension = "correlation_group_separation"
 )
 
 // Leaf-visibility values for the DimVisibility dimension (PB-38). They mirror the
@@ -150,22 +149,6 @@ const (
 	// copies the fallback re-admits the requester (work never strands, PB-9); with
 	// any live copy the bench holds.
 	CooldownExpiredExhausted
-	// CooldownStartedAbandonStale: a run-started copy abandoned LONGER ago than the
-	// cooldown window. Does NOT bench — the cooldown has elapsed.
-	CooldownStartedAbandonStale
-	// CooldownStartedAbandonExhausted: a run-started copy abandoned inside the cooldown
-	// window but longer ago than the pool-exhausted fallback grace — the abandon twin of
-	// CooldownExpiredExhausted.
-	CooldownStartedAbandonExhausted
-	// CooldownReturnedRecent: an un-run give-back (RETURNED) within its short
-	// re-offer throttle (ReturnedCooldownSeconds). Benches.
-	CooldownReturnedRecent
-	// CooldownReturnedStale: a RETURNED give-back older than ReturnedCooldownSeconds
-	// (even though younger than the full unit deadline). Does NOT bench.
-	CooldownReturnedStale
-	// CooldownReturnedExhausted: a RETURNED give-back inside ReturnedCooldownSeconds
-	// (600s) but older than FallbackGraceSeconds (120s). Re-admits when uncovered.
-	CooldownReturnedExhausted
 )
 
 // FallbackGraceSeconds is the pool-exhausted fallback grace of the post-failure
@@ -174,35 +157,22 @@ const (
 // parity half asserts the two constants agree.
 const FallbackGraceSeconds = 120
 
-// ReturnedCooldownSeconds is the short re-offer throttle for a RETURNED give-back
-// and must equal workunit.ReturnedReofferCooldownSeconds, checked at compile
-// time in the SQL parity half.
-const ReturnedCooldownSeconds = 600
-
 // CooldownOutcomeAgoSeconds returns how many seconds in the past the requester's
 // benching outcome (outcome_at) should be placed for this scenario's cooldown state
 // — the single timing rule BOTH projections consume (the SQL half seeds a history
 // row this old; the Go half derives the candidate's timed bench entry from it).
 func (s Scenario) CooldownOutcomeAgoSeconds() int {
 	switch s.Cooldown {
-	case CooldownExpiredStale, CooldownStartedAbandonStale:
+	case CooldownExpiredStale:
 		// Older than the cooldown window (~one deadline): the cooldown has elapsed.
 		return s.DeadlineSeconds + 120
-	case CooldownReturnedStale:
-		// Older than the short RETURNED throttle (600s), though younger than the 3600s deadline.
-		return ReturnedCooldownSeconds + 60
-	case CooldownExpiredExhausted, CooldownStartedAbandonExhausted, CooldownReturnedExhausted:
-		// Inside the cooldown window (both 3600s and 600s) but past the fallback grace (120s).
+	case CooldownExpiredExhausted:
+		// Inside the cooldown window but past the fallback grace.
 		return FallbackGraceSeconds + 60
 	default:
 		// A fresh outcome (moments ago): inside both the window and the grace.
 		return 0
 	}
-}
-
-// IsReturned reports whether this cooldown state represents a RETURNED give-back.
-func (c CooldownState) IsReturned() bool {
-	return c == CooldownReturnedRecent || c == CooldownReturnedStale || c == CooldownReturnedExhausted
 }
 
 // benches reports whether this cooldown state creates a bench ENTRY for the
@@ -212,9 +182,7 @@ func (c CooldownState) IsReturned() bool {
 // benched set. Whether an entry actually REFUSES additionally depends on its window
 // and the pool-exhausted fallback (PB-9) — see CooldownExpiredExhausted.
 func (c CooldownState) benches() bool {
-	return c == CooldownExpiredRecent || c == CooldownStartedAbandon || c == CooldownUnstartedAbandon ||
-		c == CooldownExpiredExhausted || c == CooldownStartedAbandonExhausted ||
-		c == CooldownReturnedRecent || c == CooldownReturnedExhausted
+	return c == CooldownExpiredRecent || c == CooldownStartedAbandon || c == CooldownUnstartedAbandon || c == CooldownExpiredExhausted
 }
 
 // Gate identifies one of the four predicate implementations under parity test.
@@ -296,14 +264,6 @@ type Scenario struct {
 	SelfPendingResult bool
 	// Cooldown: the requester's most-recent closed copy of the target unit.
 	Cooldown CooldownState
-	// CooldownCopyLiveAtStaging: the requester's closed copy (Cooldown) was still live
-	// when the dispatch cache staged the unit, and was closed while the unit stayed
-	// staged. Only the in-memory layer has a staged snapshot: the refill counted the
-	// copy (its holder as a contributor, the copy in the coverage count) and the close
-	// must take it back out, leaving the cooldown alone to refuse the requester, as the
-	// SQL layer, which sees just the closed row, does. Meaningful only with a Cooldown
-	// state that writes a closed copy.
-	CooldownCopyLiveAtStaging bool
 
 	// --- Subject (DID) distinctness ------------------------------------------
 	// RequesterBinding is the requester row's DID-binding status: BindingNone
@@ -448,21 +408,6 @@ type Scenario struct {
 	// non-countable — the pending-by-stamped twin of the live-by-current filter.
 	OtherProbationPendingResults int
 
-	// --- Cross-unit correlation_group separation (TI-36 widened) -------------
-	// UnitCorrelationGroup is the target unit's correlation_group ("" = NULL / inert).
-	UnitCorrelationGroup string
-	// SiblingCorrelationGroup is the correlation_group of a SEPARATE work unit on a
-	// separate leaf (so it is never offered to a target-leaf-pinned request, while
-	// cross-unit correlation_group exclusion spans all leaves).
-	SiblingCorrelationGroup                  string
-	SiblingSelfLiveCopy                      bool // requester holds live copy on sibling
-	SiblingSelfCompletedCopy                 bool // requester completed copy on sibling
-	SiblingSelfAgreedResult                  bool // requester authored AGREED result on sibling
-	SiblingSameDIDLiveCopy                   bool // sibling account with same live DID holds live copy on sibling
-	SiblingSameHostOtherAccountLiveCopy      bool // distinct unbound account on requester's host_id holds live copy on sibling
-	SiblingSameHostOtherAccountCompletedCopy bool // distinct unbound account on requester's host_id completed copy on sibling
-	SiblingSelfAbandonedCopy                 bool // requester's copy on sibling closed ABANDONED (must NOT exclude)
-
 	// --- Expected verdict ----------------------------------------------------
 	// Eligible is the verdict BOTH full-predicate layers are expected to reach. For
 	// every scenario except a known divergence the two agree and this is the single
@@ -527,7 +472,7 @@ func (s Scenario) EnforcedBy(g Gate) bool {
 		// negative standing scenario can carry: the BENCHED reserver gate
 		// (standingExprSQL("vv") <> 'BENCHED'), and the countable-coverage headroom /
 		// trusted reservation (both embed countableCoverageSQL).
-		case DimRedundancy, DimTrustReservation, DimStanding, DimSelfLiveCopy, DimSelfPendingResult, DimSubjectDistinct, DimCorrelationGroup, DimCooldown, DimFeasibility, DimBaseline:
+		case DimRedundancy, DimTrustReservation, DimStanding, DimSelfLiveCopy, DimSelfPendingResult, DimSubjectDistinct, DimCooldown, DimFeasibility, DimBaseline:
 			return true
 		default: // capability, hr_class, inflight_cap, visibility — delegated to the hand-out
 			// (visibility is a SELECTION property: the landing write cannot see the
@@ -542,7 +487,7 @@ func (s Scenario) EnforcedBy(g Gate) bool {
 		// invariants owned by the read-side gate (FindNextAssignable), which ReserveCopy's
 		// caller runs first; ReserveCopy re-enforces only the per-volunteer distinctness /
 		// cooldown / feasibility guards. DimTrustReservation follows DimRedundancy exactly.
-		case DimSelfLiveCopy, DimSelfPendingResult, DimSubjectDistinct, DimCorrelationGroup, DimCooldown, DimFeasibility, DimBaseline:
+		case DimSelfLiveCopy, DimSelfPendingResult, DimSubjectDistinct, DimCooldown, DimFeasibility, DimBaseline:
 			return true
 		case DimStanding:
 			// A standing scenario splits: the BENCHED-requester refusal IS a per-account
@@ -753,58 +698,6 @@ func Scenarios() []Scenario {
 				SQL: false,
 				Why: "in-memory bench-fallback exhaustion trusts live holders only (stale dbActiveCount froze it, TB-26); the SQL landing re-refuses",
 			}
-		}),
-		// A run-started copy that was live when the unit was staged, then abandoned while
-		// the unit stayed staged. The closed row is neither a live copy nor a result, so the
-		// SQL refuses the requester for the cooldown only. The staged candidate had counted
-		// the copy as the requester's contribution; it must stop, or it refuses the requester
-		// as "already contributed" past the window and past the pool-exhausted fallback.
-		with("cooldown_copy_live_at_staging_abandoned_benched", DimCooldown, func(s *Scenario) {
-			s.Cooldown = CooldownStartedAbandon
-			s.CooldownCopyLiveAtStaging = true
-			s.Eligible = false
-		}),
-		with("cooldown_copy_live_at_staging_abandoned_window_elapsed_admitted", DimCooldown, func(s *Scenario) {
-			s.Cooldown = CooldownStartedAbandonStale
-			s.CooldownCopyLiveAtStaging = true
-			s.Eligible = true
-		}),
-		with("cooldown_copy_live_at_staging_abandoned_pool_exhausted_admitted", DimCooldown, func(s *Scenario) {
-			s.Cooldown = CooldownStartedAbandonExhausted
-			s.CooldownCopyLiveAtStaging = true
-			s.Eligible = true
-		}),
-		with("cooldown_returned_recent_benched", DimCooldown, func(s *Scenario) {
-			s.Cooldown = CooldownReturnedRecent
-			s.Eligible = false
-		}),
-		with("cooldown_returned_stale_window_elapsed", DimCooldown, func(s *Scenario) {
-			s.Cooldown = CooldownReturnedStale
-			s.Eligible = true
-		}),
-		with("cooldown_returned_pool_exhausted_fallback_readmitted", DimCooldown, func(s *Scenario) {
-			s.Cooldown = CooldownReturnedExhausted
-			s.Eligible = true
-		}),
-		with("cooldown_copy_live_at_staging_expired_benched", DimCooldown, func(s *Scenario) {
-			s.Cooldown = CooldownExpiredRecent
-			s.CooldownCopyLiveAtStaging = true
-			s.Eligible = false
-		}),
-		with("cooldown_copy_live_at_staging_expired_window_elapsed_admitted", DimCooldown, func(s *Scenario) {
-			s.Cooldown = CooldownExpiredStale
-			s.CooldownCopyLiveAtStaging = true
-			s.Eligible = true
-		}),
-		with("cooldown_copy_live_at_staging_returned_benched", DimCooldown, func(s *Scenario) {
-			s.Cooldown = CooldownReturnedRecent
-			s.CooldownCopyLiveAtStaging = true
-			s.Eligible = false
-		}),
-		with("cooldown_copy_live_at_staging_returned_window_elapsed_admitted", DimCooldown, func(s *Scenario) {
-			s.Cooldown = CooldownReturnedStale
-			s.CooldownCopyLiveAtStaging = true
-			s.Eligible = true
 		}),
 
 		// --- per-machine in-flight cap ---------------------------------------
@@ -1307,69 +1200,6 @@ func Scenarios() []Scenario {
 			// Control: a PUBLIC leaf serves the any-leaf fallback exactly as before.
 			s.LeafVisibility = VisibilityPublic
 			s.AnyLeafRequest = true
-			s.Eligible = true
-		}),
-
-		// --- cross-unit correlation_group separation (TI-36 widened) ---------
-		with("correlation_same_subject_live_sibling_refused", DimCorrelationGroup, func(s *Scenario) {
-			s.UnitCorrelationGroup = "item:sha256:abc123"
-			s.SiblingCorrelationGroup = "item:sha256:abc123"
-			s.SiblingSelfLiveCopy = true
-			s.Eligible = false
-		}),
-		with("correlation_same_subject_completed_sibling_refused", DimCorrelationGroup, func(s *Scenario) {
-			s.UnitCorrelationGroup = "item:sha256:abc123"
-			s.SiblingCorrelationGroup = "item:sha256:abc123"
-			s.SiblingSelfCompletedCopy = true
-			s.Eligible = false
-		}),
-		with("correlation_same_subject_agreed_result_sibling_refused", DimCorrelationGroup, func(s *Scenario) {
-			s.UnitCorrelationGroup = "item:sha256:abc123"
-			s.SiblingCorrelationGroup = "item:sha256:abc123"
-			s.SiblingSelfAgreedResult = true
-			s.Eligible = false
-		}),
-		with("correlation_same_did_live_sibling_refused", DimCorrelationGroup, func(s *Scenario) {
-			s.RequesterBinding = BindingOK
-			s.UnitCorrelationGroup = "item:sha256:abc123"
-			s.SiblingCorrelationGroup = "item:sha256:abc123"
-			s.SiblingSameDIDLiveCopy = true
-			s.Eligible = false
-		}),
-		with("correlation_same_host_other_account_live_sibling_refused", DimCorrelationGroup, func(s *Scenario) {
-			s.ReportsHost = true
-			s.MaxInflight = 4 // headroom on host in-flight so refusal is strictly correlation_group
-			s.UnitCorrelationGroup = "item:sha256:abc123"
-			s.SiblingCorrelationGroup = "item:sha256:abc123"
-			s.SiblingSameHostOtherAccountLiveCopy = true
-			s.Eligible = false
-		}),
-		with("correlation_same_host_other_account_completed_sibling_refused", DimCorrelationGroup, func(s *Scenario) {
-			s.ReportsHost = true
-			s.UnitCorrelationGroup = "item:sha256:abc123"
-			s.SiblingCorrelationGroup = "item:sha256:abc123"
-			s.SiblingSameHostOtherAccountCompletedCopy = true
-			s.Eligible = false
-		}),
-		with("correlation_abandoned_sibling_copy_admitted", DimCorrelationGroup, func(s *Scenario) {
-			// A failed or abandoned copy on a sibling
-			// unit produced no output and must NOT permanently exclude the volunteer from
-			// other units in the correlation_group.
-			s.UnitCorrelationGroup = "item:sha256:abc123"
-			s.SiblingCorrelationGroup = "item:sha256:abc123"
-			s.SiblingSelfAbandonedCopy = true
-			s.Eligible = true
-		}),
-		with("correlation_different_group_admitted", DimCorrelationGroup, func(s *Scenario) {
-			s.UnitCorrelationGroup = "item:sha256:alpha"
-			s.SiblingCorrelationGroup = "item:sha256:beta"
-			s.SiblingSelfLiveCopy = true
-			s.Eligible = true
-		}),
-		with("correlation_unset_target_inert_control", DimCorrelationGroup, func(s *Scenario) {
-			s.UnitCorrelationGroup = ""
-			s.SiblingCorrelationGroup = "item:sha256:abc123"
-			s.SiblingSelfLiveCopy = true
 			s.Eligible = true
 		}),
 	}

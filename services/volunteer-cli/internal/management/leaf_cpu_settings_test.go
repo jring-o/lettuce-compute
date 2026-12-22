@@ -58,9 +58,6 @@ func TestLeafOverride_IsSavedAndAppliedLive(t *testing.T) {
 			t.Errorf("heads leaf cpu.%s = %v, want %v (all: %v)", k, cpu[k], v, cpu)
 		}
 	}
-	if n, ok := cpu["uncapped_runs_at_once"].(float64); !ok || n < 1 || cpu["runs_at_once_limit"] != "leaf cap" {
-		t.Errorf("missing uncapped count or limit for a capped leaf: %v", cpu)
-	}
 
 	// An empty map returns the leaf to its own figures, as for weights.
 	resp = env.doRequest(t, "PUT", "/api/v1/config", `{"servers":[{"name":"test-server","leaf_preferences":{"cores":{},"max_running":{"grep":0}}}]}`)

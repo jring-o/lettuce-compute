@@ -2,6 +2,7 @@ package cli
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/lettuce-compute/volunteer-cli/internal/config"
@@ -32,7 +33,19 @@ func checkLeafOverrides(rep *doctorReport, servers []config.ServerConfig, live *
 	var parts []string
 	for _, srv := range servers {
 		lp := srv.LeafPreferences
-		for _, slug := range savedLeafSlugs(lp.Cores, lp.MaxRunning) {
+		slugs := make(map[string]bool)
+		for slug := range lp.Cores {
+			slugs[slug] = true
+		}
+		for slug := range lp.MaxRunning {
+			slugs[slug] = true
+		}
+		ordered := make([]string, 0, len(slugs))
+		for slug := range slugs {
+			ordered = append(ordered, slug)
+		}
+		sort.Strings(ordered)
+		for _, slug := range ordered {
 			var set []string
 			if n := lp.Cores[slug]; n > 0 {
 				set = append(set, pluralCount(n, "core")+" per task")
@@ -43,9 +56,6 @@ func checkLeafOverrides(rep *doctorReport, servers []config.ServerConfig, live *
 			part := fmt.Sprintf("%s on %s: %s", slug, srv.DisplayName(), strings.Join(set, ", "))
 			if c := liveLeafCPU(live, srv, slug); c != nil {
 				part += fmt.Sprintf(" (here: %s each, %d at once)", coreRangeLabel(c.TaskCoresMin, c.TaskCoresMax), c.RunsAtOnce)
-				if note := leafCapNote(c); note != "" {
-					part += ". " + note
-				}
 			}
 			parts = append(parts, part)
 		}
@@ -54,7 +64,7 @@ func checkLeafOverrides(rep *doctorReport, servers []config.ServerConfig, live *
 		return
 	}
 	rep.add(docInfo, "leaf cpu overrides",
-		strings.Join(parts, "\n    ")+"\n    New tasks use the cores set here within the leaf's range. A lower cap takes effect as running tasks finish.", "")
+		strings.Join(parts, "; ")+" — a leaf's tasks are given the cores set here within the range the leaf declares, they apply to tasks started afterwards (`lettuce-volunteer tasks restart <id>` restarts a running one), and the work buffer holds no more of a leaf than they let run", "")
 }
 
 // liveLeafCPU finds a leaf's CPU arrangement in the running daemon's leaf
@@ -64,7 +74,7 @@ func liveLeafCPU(live *leafsAPIResponse, srv config.ServerConfig, slug string) *
 		return nil
 	}
 	for _, h := range live.Heads {
-		if !h.matchesServer(srv) {
+		if !strings.EqualFold(h.GRPCAddress, srv.GRPCAddress) && h.Name != srv.DisplayName() {
 			continue
 		}
 		for _, l := range h.Leafs {

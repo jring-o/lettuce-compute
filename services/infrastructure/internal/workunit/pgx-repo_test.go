@@ -88,7 +88,7 @@ func createTestLeaf(t *testing.T, pool *pgxpool.Pool, creatorID *types.ID) types
 			is_ongoing, visibility, creator_id
 		) VALUES (
 			$1, $2, $3, $4, 'DRAFT', 'PARAMETER_SWEEP',
-			'{"runtime":"NATIVE","binaries":{"linux_amd64":"https://example.org/app"},"gpu_required":false,"gpu_type":"","max_memory_mb":4096,"max_disk_mb":10240,"max_cpu_seconds":86400,"network_access":false,"min_vram_gb":0}',
+			'{"runtime":"NATIVE","gpu_required":false,"gpu_type":"","max_memory_mb":4096,"max_disk_mb":10240,"max_cpu_seconds":86400,"network_access":false,"min_vram_gb":0}',
 			'{"redundancy_factor":2,"agreement_threshold":1.0,"comparison_mode":"EXACT","max_retries":3}',
 			'{"heartbeat_interval_seconds":300,"missed_heartbeats_threshold":3,"deadline_multiplier":3.0,"max_reassignments":3,"checkpointing_enabled":false}',
 			'{"transfer_strategy":"INLINE","aggregation_format":"JSON","max_input_size_bytes":1048576,"max_output_size_bytes":104857600}',
@@ -1365,7 +1365,7 @@ func createActiveTestLeafVis(t *testing.T, pool *pgxpool.Pool, creatorID *types.
 		resReqs = `{"min_cpu_cores":1,"min_memory_mb":512,"min_disk_mb":1024,"gpu_required":false,"min_gpu_vram_mb":0}`
 	}
 	if execConfig == "" {
-		execConfig = `{"runtime":"NATIVE","binaries":{"linux_amd64":"https://example.org/app"},"gpu_required":false}`
+		execConfig = `{"runtime":"NATIVE","gpu_required":false}`
 	}
 	if valConfig == "" {
 		valConfig = `{"redundancy_factor":2,"agreement_threshold":1.0,"comparison_mode":"EXACT","max_retries":3}`
@@ -1452,7 +1452,6 @@ func TestFindNextAssignable_BasicMatch(t *testing.T) {
 		MaxDiskMB:         10240,
 		HasGPU:            false,
 		AvailableRuntimes: []string{"NATIVE"},
-		NativePlatform:    "linux_amd64",
 	}
 
 	found, err := repo.FindNextAssignable(ctx, opts)
@@ -1506,7 +1505,6 @@ func TestFindNextAssignable_HomogeneousRedundancy(t *testing.T) {
 		MaxMemoryMB:       16384,
 		MaxDiskMB:         10240,
 		AvailableRuntimes: []string{"NATIVE"},
-		NativePlatform:    "linux_amd64",
 	}
 
 	diff := base
@@ -1540,7 +1538,6 @@ func TestFindNextAssignable_NoWorkReturnsNil(t *testing.T) {
 		MaxMemoryMB:       16384,
 		MaxDiskMB:         10240,
 		AvailableRuntimes: []string{"NATIVE"},
-		NativePlatform:    "linux_amd64",
 	}
 
 	found, err := repo.FindNextAssignable(ctx, opts)
@@ -1586,7 +1583,6 @@ func TestFindNextAssignable_PriorityOrdering(t *testing.T) {
 		MaxMemoryMB:       16384,
 		MaxDiskMB:         10240,
 		AvailableRuntimes: []string{"NATIVE"},
-		NativePlatform:    "linux_amd64",
 	}
 
 	found, err := repo.FindNextAssignable(ctx, opts)
@@ -1629,7 +1625,6 @@ func TestFindNextAssignable_RedundancyLimit(t *testing.T) {
 			MaxMemoryMB:       16384,
 			MaxDiskMB:         10240,
 			AvailableRuntimes: []string{"NATIVE"},
-			NativePlatform:    "linux_amd64",
 		}
 	}
 
@@ -1702,7 +1697,6 @@ func TestFindNextAssignable_CapabilityMismatch(t *testing.T) {
 		MaxMemoryMB:       16384,
 		MaxDiskMB:         10240,
 		AvailableRuntimes: []string{"NATIVE"},
-		NativePlatform:    "linux_amd64",
 	}
 
 	found, err := repo.FindNextAssignable(ctx, opts)
@@ -1729,7 +1723,7 @@ func TestFindNextAssignable_GPURequiredViaExecutionConfig(t *testing.T) {
 	// GPU required ONLY via execution_config; resource_requirements leaves it false.
 	leafID := createActiveTestLeaf(t, pool, &userID,
 		`{"min_cpu_cores":1,"min_memory_mb":512,"min_disk_mb":1024,"gpu_required":false,"min_gpu_vram_mb":0}`,
-		`{"runtime":"NATIVE","binaries":{"linux_amd64":"https://example.org/app"},"gpu_required":true,"max_memory_mb":4096}`, "")
+		`{"runtime":"NATIVE","gpu_required":true,"max_memory_mb":4096}`, "")
 	repo := NewPgxWorkUnitRepository(pool)
 	ctx := context.Background()
 
@@ -1747,7 +1741,6 @@ func TestFindNextAssignable_GPURequiredViaExecutionConfig(t *testing.T) {
 		MaxDiskMB:         10240,
 		HasGPU:            false,
 		AvailableRuntimes: []string{"NATIVE"},
-		NativePlatform:    "linux_amd64",
 	}
 	found, err := repo.FindNextAssignable(ctx, gpuless)
 	if err != nil {
@@ -1766,9 +1759,7 @@ func TestFindNextAssignable_GPURequiredViaExecutionConfig(t *testing.T) {
 		HasGPU:            true,
 		MaxGPUVRAMMB:      24000,
 		AvailableRuntimes: []string{"NATIVE"},
-		NativePlatform:    "linux_amd64",
 		GPUVendors:        []string{"NVIDIA"},
-		GPUOffers:         []GPUOffer{{Runtime: "NATIVE", Vendor: "NVIDIA", AllowedVRAMMB: 24000}},
 	}
 	found, err = repo.FindNextAssignable(ctx, gpuful)
 	if err != nil {
@@ -1776,37 +1767,6 @@ func TestFindNextAssignable_GPURequiredViaExecutionConfig(t *testing.T) {
 	}
 	if found == nil {
 		t.Errorf("a GPU-required leaf must still be assignable to a volunteer with a GPU")
-	}
-}
-
-func TestFindNextAssignable_GPUSameDevice(t *testing.T) {
-	pool, cleanup := setupTestDB(t)
-	defer cleanup()
-	userID := createTestUser(t, pool, "gpu-device-fit")
-	leafID := createActiveTestLeaf(t, pool, &userID,
-		`{"gpu_required":true,"min_gpu_vram_mb":24576,"gpu_compute_capability":"8.6"}`,
-		`{"runtime":"NATIVE","binaries":{"linux_amd64":"https://example.org/app"},"gpu_required":true,"gpu_type":"NVIDIA","max_memory_mb":1024}`, "")
-	ctx := t.Context()
-	repo := NewPgxWorkUnitRepository(pool)
-	wu := newTestWorkUnit(leafID, nil)
-	wu.State = WorkUnitStateQueued
-	if err := repo.Create(ctx, wu); err != nil {
-		t.Fatal(err)
-	}
-	opts := AssignmentOptions{VolunteerID: createTestVolunteer(t, pool), MaxCPUCores: 4, MaxMemoryMB: 16384, MaxDiskMB: 65536,
-		AvailableRuntimes: []string{"NATIVE"},
-		NativePlatform:    "linux_amd64",
-		GPUOffers: []GPUOffer{
-			{Runtime: "NATIVE", Vendor: "NVIDIA", ComputeCapability: "8.6", AllowedVRAMMB: 4096},
-			{Runtime: "CONTAINER", Vendor: "NVIDIA", ComputeCapability: "8.6", AllowedVRAMMB: 32768},
-			{Runtime: "NATIVE", Vendor: "NVIDIA", ComputeCapability: "7.5", AllowedVRAMMB: 32768},
-			{Runtime: "NATIVE", Vendor: "AMD", ComputeCapability: "8.6", AllowedVRAMMB: 32768}}}
-	if got, err := repo.FindNextAssignable(ctx, opts); err != nil || got != nil {
-		t.Fatalf("mixed constraints: %v, %v", got, err)
-	}
-	opts.GPUOffers[0].AllowedVRAMMB = 24576
-	if got, err := repo.FindNextAssignable(ctx, opts); err != nil || got == nil || got.ID != wu.ID {
-		t.Fatalf("exact fit: %v, %v", got, err)
 	}
 }
 
@@ -1835,7 +1795,6 @@ func TestFindNextAssignable_RuntimeMismatch(t *testing.T) {
 		MaxMemoryMB:       16384,
 		MaxDiskMB:         10240,
 		AvailableRuntimes: []string{"NATIVE"},
-		NativePlatform:    "linux_amd64",
 	}
 
 	found, err := repo.FindNextAssignable(ctx, opts)
@@ -1872,7 +1831,6 @@ func TestFindNextAssignable_InlineDataDelivered(t *testing.T) {
 		MaxMemoryMB:       16384,
 		MaxDiskMB:         10240,
 		AvailableRuntimes: []string{"NATIVE"},
-		NativePlatform:    "linux_amd64",
 	}
 
 	found, err := repo.FindNextAssignable(ctx, opts)
@@ -2003,7 +1961,6 @@ func TestFindNextAssignable_SkipsDraftProjects(t *testing.T) {
 		MaxMemoryMB:       16384,
 		MaxDiskMB:         10240,
 		AvailableRuntimes: []string{"NATIVE"},
-		NativePlatform:    "linux_amd64",
 	}
 
 	found, err := repo.FindNextAssignable(ctx, opts)
@@ -2046,7 +2003,6 @@ func TestFindNextAssignable_ProjectIDFilter(t *testing.T) {
 		MaxMemoryMB:       16384,
 		MaxDiskMB:         10240,
 		AvailableRuntimes: []string{"NATIVE"},
-		NativePlatform:    "linux_amd64",
 	}
 
 	found, err := repo.FindNextAssignable(ctx, opts)
@@ -2092,7 +2048,6 @@ func TestFindNextAssignable_BlockedProjectFilter(t *testing.T) {
 		MaxMemoryMB:       16384,
 		MaxDiskMB:         10240,
 		AvailableRuntimes: []string{"NATIVE"},
-		NativePlatform:    "linux_amd64",
 	}
 
 	found, err := repo.FindNextAssignable(ctx, opts)
@@ -2496,7 +2451,7 @@ func TestFindStuckSpotCheckUnits_QueuedTimeout(t *testing.T) {
 	defer cleanup()
 
 	userID := createTestUser(t, pool, "spotcheckexp")
-	leafID := createActiveTestLeaf(t, pool, &userID, "", "", `{"comparison_mode":"EXACT","redundancy_factor":1,"spot_check_enabled":true,"spot_check_percentage":10}`)
+	leafID := createTestLeaf(t, pool, &userID)
 	repo := NewPgxWorkUnitRepository(pool)
 	ctx := context.Background()
 
@@ -2559,7 +2514,7 @@ func TestClearSpotCheck(t *testing.T) {
 	defer cleanup()
 
 	userID := createTestUser(t, pool, "clearspot")
-	leafID := createActiveTestLeaf(t, pool, &userID, "", "", `{"comparison_mode":"EXACT","redundancy_factor":1,"spot_check_enabled":true,"spot_check_percentage":10}`)
+	leafID := createTestLeaf(t, pool, &userID)
 	repo := NewPgxWorkUnitRepository(pool)
 	ctx := context.Background()
 

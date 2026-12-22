@@ -2,7 +2,6 @@ package server
 
 import (
 	"context"
-	"errors"
 	"io"
 	"log/slog"
 	"sync"
@@ -145,9 +144,6 @@ func (f *fakeWURepo) FlushReservations(_ context.Context, recs []workunit.FlushR
 	// Default: every copy lands (one FlushedCopy per input rec).
 	out := make([]workunit.FlushedCopy, len(recs))
 	for i, r := range recs {
-		if r.HRClass != "" {
-			_, _ = f.EnsureWorkUnitHRClass(context.Background(), r.WorkUnitID, r.HRClass)
-		}
 		out[i] = workunit.FlushedCopy{WorkUnitID: r.WorkUnitID, VolunteerID: r.VolunteerID}
 	}
 	return out, nil
@@ -309,7 +305,6 @@ func nativeLeaf(id types.ID, redundancy int, spotEnabled bool, spotPct float64) 
 		State: leaf.StateActive,
 		ExecutionConfig: leaf.ExecutionConfig{
 			Runtime:     leaf.RuntimeNative,
-			Binaries:    map[string]string{"linux_amd64": "https://example.org/app"},
 			MaxMemoryMB: 512,
 		},
 		ValidationConfig: leaf.ValidationConfig{
@@ -344,7 +339,6 @@ func capableOpts(vol types.ID, maxInflight int) workunit.AssignmentOptions {
 		MaxMemoryMB:             4096,
 		MaxDiskMB:               100000,
 		AvailableRuntimes:       []string{leaf.RuntimeNative},
-		NativePlatform:          "linux_amd64",
 		MaxInflightPerVolunteer: maxInflight,
 	}
 }
@@ -527,41 +521,6 @@ func TestHandOutBasic(t *testing.T) {
 	}
 	if got := c.pendingWriteCount(); got != 1 {
 		t.Fatalf("expected 1 pending reservation write, got %d", got)
-	}
-}
-
-type failedVersionStore struct {
-	leaf.ArtifactVersionRepository
-	pinFails bool
-}
-
-func (s failedVersionStore) PreviewWorkUnitPins(_ context.Context, ids []types.ID) (map[types.ID]leaf.WorkUnitPin, error) {
-	if s.pinFails {
-		return nil, errors.New("cannot load program")
-	}
-	id := types.NewID()
-	return map[types.ID]leaf.WorkUnitPin{ids[0]: {VersionID: &id}}, nil
-}
-
-func (failedVersionStore) GetVersionByID(context.Context, types.ID) (*leaf.ArtifactVersion, error) {
-	return nil, errors.New("cannot load immutable version")
-}
-
-func TestHandOutRejectsUnresolvedArtifact(t *testing.T) {
-	for _, failPin := range []bool{true, false} {
-		repo := &fakeLeafRepo{}
-		c := newTestCache(&fakeWURepo{}, repo, &fakeAssignRepo{})
-		c.deps.artifactVersionRepo = failedVersionStore{pinFails: failPin}
-		lf := nativeLeaf(types.NewID(), 1, false, 0)
-		version := types.NewID()
-		lf.CurrentArtifactVersionID = &version
-		c.warm(lf, repo)
-		c.stageUnit(types.NewID(), lf.ID, 1, 0)
-		vol := types.NewID()
-		got, _ := c.HandOut(vol, capableOpts(vol, 0), 1)
-		if len(got) != 0 || c.pendingWriteCount() != 0 {
-			t.Errorf("pin failure=%v: assignments=%d pending=%d, want 0/0", failPin, len(got), c.pendingWriteCount())
-		}
 	}
 }
 
@@ -2330,7 +2289,7 @@ func TestResolveHostRuntimes_ColdMissReadsHostRowThenWarm(t *testing.T) {
 
 	// Cold miss: reads the host row and warms the cache.
 	rts, ok := c.resolveHostRuntimes(hostID)
-	if !ok || len(rts.runtimes) != 1 || rts.runtimes[0] != leaf.RuntimeNative {
+	if !ok || len(rts) != 1 || rts[0] != leaf.RuntimeNative {
 		t.Fatalf("cold-miss resolve = %v,%v; want [NATIVE],true", rts, ok)
 	}
 	if hr.calls() != 1 {
@@ -2338,7 +2297,7 @@ func TestResolveHostRuntimes_ColdMissReadsHostRowThenWarm(t *testing.T) {
 	}
 
 	// Warm: a second resolve is served from memory with NO further DB read.
-	if rts2, ok := c.resolveHostRuntimes(hostID); !ok || len(rts2.runtimes) != 1 {
+	if rts2, ok := c.resolveHostRuntimes(hostID); !ok || len(rts2) != 1 {
 		t.Fatalf("warm resolve = %v,%v; want [NATIVE],true", rts2, ok)
 	}
 	if hr.calls() != 1 {

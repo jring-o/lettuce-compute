@@ -146,7 +146,7 @@ func (t *noWorkTally) noteLocked(c *dispatchCache, volunteerID, hostKey types.ID
 		reason = next
 	}
 	switch reason {
-	case rejectAlreadyContributed, rejectSelfHeld, rejectCorrelationGroup:
+	case rejectAlreadyContributed, rejectSelfHeld:
 		t.contributed++
 	case rejectBenched:
 		t.cooldown++

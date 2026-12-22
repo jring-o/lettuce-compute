@@ -189,8 +189,8 @@ func TestE2EV02Lifecycle(t *testing.T) {
 	// --- Step 3: PUT .../projects/{id} with full configs → 200 ---
 	execCfg := leaf.ExecutionConfig{
 		Runtime:         "NATIVE",
-		Binaries:        map[string]string{"linux_amd64": "https://example.com/bin/linux-amd64"},
-		BinaryChecksums: map[string]string{"linux_amd64": "0000000000000000000000000000000000000000000000000000000000000000"},
+		Binaries:        map[string]string{"linux-amd64": "https://example.com/bin/linux-amd64"},
+		BinaryChecksums: map[string]string{"linux-amd64": "0000000000000000000000000000000000000000000000000000000000000000"},
 		GPUType:         "ANY",
 		MaxMemoryMB:     4096,
 		MaxDiskMB:       10240,

@@ -44,7 +44,6 @@ services:
         condition: service_healthy
     environment:
       LETTUCE_DB_HOST: postgres
-      LETTUCE_HEAD_REQUIRE_RESULT_COMPARISON: ${LETTUCE_HEAD_REQUIRE_RESULT_COMPARISON:-}
       LETTUCE_DB_PORT: "5432"
       LETTUCE_DB_DATABASE: lettuce
       LETTUCE_DB_USER: lettuce
@@ -53,7 +52,6 @@ services:
       LETTUCE_SERVER_HTTP_ADDR: ":8080"
       LETTUCE_SERVER_GRPC_ADDR: ":9090"
       LETTUCE_LOG_LEVEL: debug
-      LETTUCE_HEAD_DISPATCH_SHUFFLE_SEED: ${LETTUCE_HEAD_DISPATCH_SHUFFLE_SEED:-}
       LETTUCE_LOG_FORMAT: json
       # Shared replay + rate-limit store (Layer 3). Wired so the dev stack
       # exercises the multi-replica code path; harmless with one replica.

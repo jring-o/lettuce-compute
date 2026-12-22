@@ -2,7 +2,6 @@ package config
 
 import (
 	"net"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -84,8 +83,6 @@ func clearLettuceEnv(t *testing.T) {
 		"LETTUCE_HEAD_REGISTRATION_POW_ENABLED", "LETTUCE_HEAD_REGISTRATION_POW_DIFFICULTY_BITS",
 		"LETTUCE_HEAD_REGISTRATION_POW_CHALLENGE_TTL_SECONDS",
 		"LETTUCE_HEAD_HOST_CAP_PER_ACCOUNT", "LETTUCE_HEAD_HOST_CAP_ACTIVE_DAYS",
-		"LETTUCE_HEAD_REQUIRE_RESULT_COMPARISON",
-		"LETTUCE_HEAD_DISPATCH_SHUFFLE_SEED",
 	}
 	for _, e := range envVars {
 		if orig, ok := os.LookupEnv(e); ok {
@@ -390,20 +387,13 @@ func TestDatabaseURLSpecialChars(t *testing.T) {
 		SSLMode:  "prefer",
 	}
 	got := cfg.DatabaseURL()
-	parsed, err := url.Parse(got)
-	if err != nil || parsed.User == nil {
-		t.Fatal("expected a valid database URL with user information")
+	// Password should be URL-encoded
+	if got == "" {
+		t.Fatal("DatabaseURL() returned empty string")
 	}
-	password, ok := parsed.User.Password()
-	if !ok || password != cfg.Password || parsed.User.Username() != cfg.User {
-		t.Fatal("database credentials did not survive URL encoding")
-	}
-	if parsed.String() != got {
-		t.Fatal("database URL does not use canonical escaping")
-	}
-	parsed.User = nil
-	if parsed.String() != "postgres://"+cfg.Host+":5432/lettuce?sslmode=prefer" {
-		t.Fatal("unexpected database URL structure")
+	// Verify it contains the encoded password and correct structure
+	if got != "postgres://lettuce:p%40ss%3Aword%2Fspecial@localhost:5432/lettuce?sslmode=prefer" {
+		t.Errorf("DatabaseURL() = %q, expected proper URL encoding of special characters", got)
 	}
 }
 
@@ -716,21 +706,6 @@ func TestHeadEffectiveDispatchDefaults(t *testing.T) {
 	}
 	if got := h2.EffectiveTargetRequestRatePerSec(); got != 250 {
 		t.Errorf("EffectiveTargetRequestRatePerSec() = %v, want 250", got)
-	}
-}
-
-func TestDispatchShuffleSeedSetting(t *testing.T) {
-	clearLettuceEnv(t)
-	path := writeTestConfig(t, `head: { name: "test", dispatch_shuffle_seed: " from-file " }`)
-	for raw, want := range map[string]string{"": "from-file", "  ": "", " override ": "override"} {
-		t.Setenv("LETTUCE_HEAD_DISPATCH_SHUFFLE_SEED", raw)
-		cfg, err := Load(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got := cfg.Head.EffectiveDispatchShuffleSeed(); got != want {
-			t.Errorf("seed override %q gave %q, want %q", raw, got, want)
-		}
 	}
 }
 
@@ -2040,16 +2015,4 @@ func contains(s, substr string) bool {
 		}
 	}
 	return false
-}
-
-func TestRequireResultComparison(t *testing.T) {
-	var cfg Config
-	t.Setenv("LETTUCE_HEAD_REQUIRE_RESULT_COMPARISON", "true")
-	if err := applyEnvOverrides(&cfg); err != nil || !cfg.Head.RequireResultComparison {
-		t.Fatalf("override failed: %v", err)
-	}
-	t.Setenv("LETTUCE_HEAD_REQUIRE_RESULT_COMPARISON", "invalid")
-	if err := applyEnvOverrides(&cfg); err == nil {
-		t.Fatal("invalid comparison policy accepted")
-	}
 }

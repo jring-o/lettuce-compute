@@ -20,7 +20,6 @@ import (
 // reason (noWorkReply, the zero value when there is none).
 type handOutReply struct {
 	noWorkReply
-	missingSharedArtifacts bool // an in-scope program requires file support
 	// inflightCap is the cap this hand-out enforced for the machine (0 when the head sets
 	// none); inflightHeld is how many copies the machine holds on this head afterwards.
 	inflightCap  int

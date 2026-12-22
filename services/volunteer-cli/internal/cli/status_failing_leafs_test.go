@@ -54,24 +54,6 @@ func stubStatusAPI(t *testing.T, body map[string]any) string {
 	return dataDir
 }
 
-func TestStatusOmitsRecoveredLeafs(t *testing.T) {
-	recovered := map[string]any{"leaf_name": "recovered", "consecutive_failures": 0, "total_failures": 1, "paused": false}
-	dataDir := stubStatusAPI(t, map[string]any{"failing_leafs": []any{recovered}})
-	out := captureStdout(t, func() { printActiveTasks(dataDir) })
-	if strings.Contains(out, "Failing leafs") || strings.Contains(out, "retrying") {
-		t.Errorf("status shows a past failure as current:\n%s", out)
-	}
-
-	dataDir = stubStatusAPI(t, map[string]any{"failing_leafs": []any{
-		recovered,
-		map[string]any{"leaf_name": "still-paused", "consecutive_failures": 0, "total_failures": 3, "paused": true},
-	}})
-	out = captureStdout(t, func() { printActiveTasks(dataDir) })
-	if strings.Contains(out, "recovered") || !strings.Contains(out, "Failing leafs (1)") || !strings.Contains(out, "still-paused") {
-		t.Errorf("status should count and show only the paused leaf:\n%s", out)
-	}
-}
-
 func TestStatusReportsLeafsWhoseWorkIsFailingHere(t *testing.T) {
 	dataDir := stubStatusAPI(t, map[string]any{
 		"active_tasks": []any{},
@@ -158,10 +140,9 @@ func TestStatusKeepsAFailureReasonToOneCell(t *testing.T) {
 		"active_tasks": []any{},
 		"queued_tasks": []any{},
 		"failing_leafs": []any{map[string]any{
-			"leaf_name":            "l",
-			"consecutive_failures": 1,
-			"total_failures":       1,
-			"last_reason":          "non-zero exit code 2; output: " + strings.Repeat("noise ", 200),
+			"leaf_name":      "l",
+			"total_failures": 1,
+			"last_reason":    "non-zero exit code 2; output: " + strings.Repeat("noise ", 200),
 		}},
 	})
 

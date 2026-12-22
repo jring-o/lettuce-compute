@@ -69,45 +69,23 @@ func (m *LazyManager) Run(ctx context.Context, interval time.Duration) {
 	}
 }
 
-// scanProjects visits every active page, even one containing only eager
-// leaves. The list cursor belongs to this scan only. Each lazy leaf keeps
-// its own generation cursor, so the next scan can restart at the first page
-// after a failed read without repeating any committed work.
+// scanProjects finds all ACTIVE leaves with lazy generation and checks each.
 func (m *LazyManager) scanProjects(ctx context.Context) {
 	activeState := leaf.StateActive
-	filters := leaf.LeafListFilters{State: &activeState}
-	page := types.PaginationRequest{PageSize: types.MaxPageSize}
-	for ctx.Err() == nil {
-		projects, next, err := m.leafRepo.List(ctx, filters, page)
-		if err != nil {
-			m.logger.ErrorContext(ctx, "lazy manager: failed to list projects", "error", err)
-			return
-		}
-		if next.HasMore && (next.NextCursor == "" || next.NextCursor == page.Cursor || len(projects) == 0) {
-			m.logger.ErrorContext(ctx, "lazy manager: active leaf pagination did not advance")
-			return
-		}
-		m.refillPage(ctx, projects)
-		if !next.HasMore {
-			return
-		}
-		page.Cursor = next.NextCursor
+	projects, _, err := m.leafRepo.List(ctx, leaf.LeafListFilters{
+		State: &activeState,
+	}, types.PaginationRequest{PageSize: 200})
+	if err != nil {
+		m.logger.Error("lazy manager: failed to list projects", "error", err)
+		return
 	}
-}
 
-func (m *LazyManager) refillPage(ctx context.Context, projects []*leaf.Leaf) {
 	for _, proj := range projects {
-		if ctx.Err() != nil {
-			return
-		}
 		if proj.DataConfig.GenerationMode != leaf.GenerationModeLazy {
 			continue
 		}
 
 		count, err := m.wuRepo.CountByLeafAndState(ctx, proj.ID, workunit.WorkUnitStateQueued)
-		if ctx.Err() != nil {
-			return
-		}
 		if err != nil {
 			m.logger.Error("lazy manager: failed to count queued work units",
 				"leaf_id", proj.ID, "error", err)

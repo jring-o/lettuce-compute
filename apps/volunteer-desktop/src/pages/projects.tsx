@@ -16,7 +16,6 @@ import { memoryAllowanceCeilingMb } from "@/lib/resource-limits";
 import { HeadSection } from "@/components/heads/head-section";
 import { RunPreviewCard } from "@/components/run-preview-card";
 import { RestartRunningTasksNote } from "@/components/restart-running-tasks-note";
-import { clearTaskRestarts, useTaskRestarts } from "@/hooks/use-task-restarts";
 import { AddServerDialog } from "@/components/heads/add-server-dialog";
 import { markRestartRequired } from "@/hooks/use-restart-required";
 import { Button } from "@/components/ui/button";
@@ -56,9 +55,9 @@ export function ProjectsPage() {
   const [toast, setToast] = useState<string | null>(null);
   const [toastType, setToastType] = useState<"error" | "warning">("error");
   const [addDialogOpen, setAddDialogOpen] = useState(false);
-  // Both settings refresh the preview, but only a core change can affect a running task.
+  // Bumped when a leaf's CPU setting is saved: the preview is asked again,
+  // and the note about running tasks is shown.
   const [cpuSettingsSaved, setCpuSettingsSaved] = useState(0);
-  const { tasks, coresSaved, dismiss } = useTaskRestarts("projects");
 
   useEffect(() => {
     if (toast) {
@@ -162,11 +161,8 @@ export function ProjectsPage() {
       await writeLeafCPUOverride(head, leafSlug, key, value);
       refetch();
       setCpuSettingsSaved((n) => n + 1);
-      const leaf = head.leafs.find((l) => l.slug === leafSlug);
-      if (key === "cores" && leaf) void coresSaved(leaf.id);
-      else clearTaskRestarts();
     },
-    [writeLeafCPUOverride, refetch, coresSaved]
+    [writeLeafCPUOverride, refetch]
   );
 
   // Every leaf on, no leaf weights and no CPU overrides: the head's defaults,
@@ -177,10 +173,7 @@ export function ProjectsPage() {
   const handleResetDefaults = useCallback(
     (head: HeadInfo) => {
       writeLeafPrefs(head, { mode: "ALL", weights: {}, cores: {}, max_running: {} })
-        .then(() => {
-          clearTaskRestarts();
-          refetch();
-        })
+        .then(() => refetch())
         .catch((err: unknown) => {
           setToastType("error");
           setToast(
@@ -278,7 +271,7 @@ export function ProjectsPage() {
 
       {/* What runs together under the current settings */}
       {heads.length > 0 && <RunPreviewCard refreshKey={cpuSettingsSaved} page="projects" />}
-      {tasks.length > 0 && <RestartRunningTasksNote tasks={tasks} onDone={dismiss} />}
+      <RestartRunningTasksNote show={cpuSettingsSaved > 0} />
 
       {/* Head sections */}
       {heads.map((head) => (

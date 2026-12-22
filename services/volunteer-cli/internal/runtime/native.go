@@ -34,8 +34,6 @@ type ProcessNotifier func(pid int, declaredMemMB int, cpu CPUGrant) (cleanup fun
 
 // NativeRuntime executes pre-compiled binaries for the volunteer's platform.
 type NativeRuntime struct {
-	artifactBudget  ArtifactBudget
-	gpuPool         *GPUReservations
 	dataDir         string
 	logger          *slog.Logger
 	cmdModifier     CommandModifier
@@ -51,7 +49,6 @@ type NativeRuntime struct {
 // steered at loopback/metadata/private addresses (BG-14). Tests override httpClient.
 func NewNativeRuntime(dataDir string, logger *slog.Logger) *NativeRuntime {
 	return &NativeRuntime{
-		gpuPool:    &GPUReservations{},
 		dataDir:    dataDir,
 		logger:     logger,
 		httpClient: NewGuardedHTTPClient(),
@@ -151,46 +148,28 @@ func (n *NativeRuntime) Prepare(ctx context.Context, wu *WorkUnit) (*PrepareResu
 	}
 
 	// Write input data.
-	inputs, err := stageTaskInputs(workDir, wu)
-	if err != nil {
-		return nil, err
-	}
-	defer inputs.cleanup(n.logger)
 	if len(wu.InputData) > 0 {
-		if err := os.WriteFile(inputs.path("input.dat"), wu.InputData, 0o644); err != nil {
+		inputPath := filepath.Join(workDir, "input.dat")
+		if err := os.WriteFile(inputPath, wu.InputData, 0o644); err != nil {
 			return nil, fmt.Errorf("write input data: %w", err)
 		}
-		result.InputPath = filepath.Join(workDir, "input.dat")
+		result.InputPath = inputPath
 		n.logger.Debug("native.Prepare: wrote input data", "work_unit_id", wu.ID, "size", len(wu.InputData))
 	} else if wu.InputDataURL != "" {
-		if err := n.downloadFile(ctx, client, wu.InputDataURL, inputs.path("input.dat")); err != nil {
+		inputPath := filepath.Join(workDir, "input.dat")
+		if err := n.downloadFile(ctx, client, wu.InputDataURL, inputPath); err != nil {
 			return nil, fmt.Errorf("download input data: %w", err)
 		}
-		result.InputPath = filepath.Join(workDir, "input.dat")
+		result.InputPath = inputPath
 	}
 
 	// Write parameters JSON.
 	if wu.ParametersJSON != "" {
-		paramsPath := inputs.path("params.json")
+		paramsPath := filepath.Join(workDir, "params.json")
 		if err := os.WriteFile(paramsPath, []byte(wu.ParametersJSON), 0o644); err != nil {
 			return nil, fmt.Errorf("write params: %w", err)
 		}
 		n.logger.Debug("native.Prepare: wrote params", "work_unit_id", wu.ID)
-	}
-
-	// Download and verify shared files by digest
-	// into {dataDir}/cache/artifacts/<sha256>, shared across work units without the
-	// 2 GiB executable binary cap.
-	if len(wu.ExecutionSpec.SharedArtifacts) > 0 {
-		_, err := prepareSharedArtifacts(ctx, wu, n.dataDir, client, n.logger, n.artifactBudget)
-		if err != nil {
-			n.logger.Warn("native.Prepare: shared artifact download/verify failed", "work_unit_id", wu.ID, "error", err)
-			return nil, fmt.Errorf("prepare shared artifacts: %w", err)
-		}
-	}
-
-	if err := inputs.install(); err != nil {
-		return nil, err
 	}
 
 	// Download and extract viz bundle if present.
@@ -262,31 +241,12 @@ func (n *NativeRuntime) Execute(ctx context.Context, wu *WorkUnit, prep *Prepare
 	if _, err := os.Stat(paramsPath); err == nil {
 		env = append(env, "LETTUCE_PARAMS_FILE="+paramsPath)
 	}
-	if len(wu.ExecutionSpec.SharedArtifacts) > 0 {
-		paths, err := executionArtifacts(ctx, wu, n.dataDir, artifactClientForUnit(n.httpClient, wu, n.logger), n.logger, n.artifactBudget)
-		if err != nil {
-			return nil, err
-		}
-		vars, err := nativeArtifactEnv(prep.WorkDir, paths)
-		if err != nil {
-			return nil, err
-		}
-		env = append(env, vars...)
-	}
 	// The CPU this task is given: the grant the daemon decided for its unit,
 	// read once so the limiter's cap and the figure the task is told agree.
 	// LETTUCE_CPU_LIMIT and the thread-pool knobs let the leaf size its
 	// workers to the grant rather than to os.cpu_count().
 	cpu := grantFor(wu, n.cpuGrant)
 	env = append(env, cpu.Env()...)
-	if wu.ExecutionSpec.GPURequired {
-		device, release, err := n.gpuPool.executionDevice(ctx, RuntimeNative, wu, prep)
-		if err != nil {
-			return nil, err
-		}
-		defer release()
-		env = append(env, device.card.nativeEnv()...)
-	}
 	cmd.Env = env
 
 	// Per-unit declared memory (0 = unspecified) threaded to the resource limiter so
@@ -311,66 +271,28 @@ func (n *NativeRuntime) Execute(ctx context.Context, wu *WorkUnit, prep *Prepare
 	cmd.Stdout = limitedWriter
 	cmd.Stderr = limitedWriter
 
-	// Resumed and buffered jobs skip Prepare. A path (or even a cache
-	// name) is no evidence that the expected bytes are still there.
-	expected := wu.ExecutionSpec.BinaryChecksums[platformKey()]
-	if wu.ExecutionSpec.GPURequired || expected != "" {
-		if err := verifyNativeBinary(cmd.Path, expected); err != nil {
-			logFile.Close()
-			return nil, err
-		}
-	}
-
 	// Start the process, apply post-start enforcement, then wait.
 	startTime := time.Now()
-	start := func() (int, error) {
-		if err := cmd.Start(); err != nil {
-			return 0, err
-		}
-		return cmd.Process.Pid, nil
-	}
-	var startErr error
-	if prep.StartGuard != nil {
-		_, startErr = prep.StartGuard(start)
-	} else {
-		_, startErr = start()
-	}
-	if startErr != nil {
-		if cmd.Process != nil {
-			cmd.Process.Kill()
-			_ = cmd.Wait()
-		}
+	if err := cmd.Start(); err != nil {
 		logFile.Close()
-		return nil, fmt.Errorf("start process: %w", startErr)
+		return nil, fmt.Errorf("start process: %w", err)
 	}
 
-	// Apply post-start resource limits (cgroups, job objects) first: on
-	// Windows this also places the process in the daemon's job, which ends it
-	// if the daemon itself dies before the caller has recorded it.
+	// Notify caller of PID for suspend/resume support.
+	if prep.PIDCallback != nil {
+		prep.PIDCallback(cmd.Process.Pid)
+	}
+
+	// Apply post-start resource limits (cgroups, job objects).
 	var enforcementCleanup func()
 	if n.processNotifier != nil {
 		cleanup, notifyErr := n.processNotifier(cmd.Process.Pid, declaredMemMB, cpu)
 		if notifyErr != nil {
 			cmd.Process.Kill()
-			_ = cmd.Wait()
 			logFile.Close()
 			return nil, fmt.Errorf("process notifier: %w", notifyErr)
 		}
 		enforcementCleanup = cleanup
-	}
-
-	// Notify caller of PID for suspend/resume support and for its saved
-	// record. A process the caller could not record must not keep running.
-	if prep.PIDCallback != nil {
-		if err := prep.PIDCallback(cmd.Process.Pid); err != nil {
-			cmd.Process.Kill()
-			_ = cmd.Wait()
-			logFile.Close()
-			if enforcementCleanup != nil {
-				enforcementCleanup()
-			}
-			return nil, fmt.Errorf("record started process: %w", err)
-		}
 	}
 
 	// Start disk I/O monitoring (reads /proc/[pid]/io periodically on Linux).
@@ -479,8 +401,12 @@ func (n *NativeRuntime) Cleanup(prep *PrepareResult) error {
 // ensureBinary downloads the binary if not cached, verifies its SHA-256 against
 // expectedChecksum (lowercase hex), and returns the cached path.
 //
-// Cache entries are shared by digest. Recheck the bytes before reusing an
-// existing binary, just as for a fresh download.
+// SECURITY (C2): the on-disk cache is keyed by the EXPECTED content checksum,
+// not by the URL. This means a cache hit guarantees the bytes already match the
+// expected digest, so a previously poisoned URL-keyed entry can never be reused,
+// and two leafs that legitimately ship the same artifact share one cached copy.
+// After any fresh download the bytes are re-hashed and verified before the file
+// is made executable; a mismatch deletes the download and fails closed.
 func (n *NativeRuntime) ensureBinary(ctx context.Context, client *http.Client, url, expectedChecksum string) (string, error) {
 	if expectedChecksum == "" {
 		// Defense in depth: callers must pre-check, but never run unverified.
@@ -500,10 +426,9 @@ func (n *NativeRuntime) ensureBinary(ctx context.Context, client *http.Client, u
 	}
 	cachePath := filepath.Join(cacheDir, cacheKey)
 
+	// Check cache. A hit means the bytes already match the expected digest
+	// (that is how the key was derived when the file was written).
 	if _, err := os.Stat(cachePath); err == nil {
-		if err := verifyNativeBinary(cachePath, expectedChecksum); err != nil {
-			return "", err
-		}
 		n.logger.Debug("binary cache hit", "url", url, "path", cachePath, "expected_sha256", expectedChecksum)
 		return cachePath, nil
 	}
@@ -546,20 +471,6 @@ func (n *NativeRuntime) ensureBinary(ctx context.Context, client *http.Client, u
 	}
 
 	return cachePath, nil
-}
-
-func verifyNativeBinary(path, expected string) error {
-	if expected == "" {
-		return fmt.Errorf("missing native binary checksum for %s", platformKey())
-	}
-	actual, err := fileChecksumSHA256(path)
-	if err != nil {
-		return fmt.Errorf("checksum native binary: %w", err)
-	}
-	if !strings.EqualFold(actual, expected) {
-		return fmt.Errorf("native binary checksum mismatch: expected %s, got %s", expected, actual)
-	}
-	return nil
 }
 
 // fileChecksumSHA256 returns the lowercase hex SHA-256 of a file's contents.

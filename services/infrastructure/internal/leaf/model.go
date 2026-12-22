@@ -64,22 +64,8 @@ const (
 	GPUTypeAny    = "ANY"
 	GPUTypeNvidia = "NVIDIA"
 	GPUTypeAMD    = "AMD"
-	GPUTypeApple  = "APPLE"
-	GPUTypeMetal  = "METAL"
 	GPUTypeWebGPU = "WEBGPU"
 )
-
-// MaxSharedArtifactBytes is the head-side maximum declared byte size for a single
-// shared artifact (64 GiB).
-const MaxSharedArtifactBytes int64 = 64 * 1024 * 1024 * 1024
-
-// SharedArtifact is a reusable file pinned with the execution configuration.
-type SharedArtifact struct {
-	Name      string `json:"name"`
-	URL       string `json:"url"`
-	SHA256    string `json:"sha256"`
-	SizeBytes int64  `json:"size_bytes,omitempty"`
-}
 
 // Script language constants.
 const (
@@ -92,11 +78,8 @@ const (
 const (
 	ComparisonExact            = "EXACT"
 	ComparisonNumericTolerance = "NUMERIC_TOLERANCE"
-	ComparisonNone             = "NONE"
 	ComparisonCustom           = "CUSTOM"
 )
-
-const MaxOutputSchemaBytes = 256 * 1024 // compact schema bytes
 
 // Transfer strategy constants.
 const (
@@ -120,22 +103,21 @@ type ExecutionConfig struct {
 	// BinaryChecksums maps each platform key in Binaries to the lowercase hex
 	// SHA-256 of the artifact at that URL. Volunteers verify downloaded bytes
 	// against this before execution. Required for every Binaries entry when
-	// Runtime is NATIVE and for the "wasm" entry when Runtime is WASM.
+	// Runtime is NATIVE; optional (but format-validated) otherwise.
 	BinaryChecksums map[string]string `json:"binary_checksums,omitempty"`
-	SharedArtifacts []SharedArtifact  `json:"shared_artifacts,omitempty"`
 	Image           *string           `json:"image"`
-	Dockerfile      *string           `json:"dockerfile"`
-	Language        *string           `json:"language"`
-	EntryPoint      *string           `json:"entry_point"`
-	Dependencies    *string           `json:"dependencies"`
-	GPURequired     bool              `json:"gpu_required"`
-	GPUType         string            `json:"gpu_type"`
+	Dockerfile    *string           `json:"dockerfile"`
+	Language      *string           `json:"language"`
+	EntryPoint    *string           `json:"entry_point"`
+	Dependencies  *string           `json:"dependencies"`
+	GPURequired bool   `json:"gpu_required"`
+	GPUType     string `json:"gpu_type"`
 	// A leaf's VRAM requirement lives in ResourceRequirements.MinGPUVRAMMB, the
 	// field dispatch gates on. There was a second, parallel min_vram_gb here that
 	// nothing enforced; it was deleted in TB-20 after a leaf set the two
 	// independently and the public catalog published the inert one. Any min_vram_gb
 	// still present in a stored execution_config is ignored on read.
-	NetworkAccess bool              `json:"network_access"`
+	NetworkAccess bool `json:"network_access"`
 	MaxMemoryMB   int               `json:"max_memory_mb"`
 	MaxDiskMB     int               `json:"max_disk_mb"`
 	MaxCPUSeconds int               `json:"max_cpu_seconds"`
@@ -242,10 +224,6 @@ type ValidationConfig struct {
 	// the threat model's primary adversary, so a leaf can volunteer for MORE
 	// scrutiny but never dodge the head's sampling floor.
 	AuditRate float64 `json:"audit_rate,omitempty"`
-
-	// OutputSchema checks each inline submission before comparison. It is
-	// optional for exact and numeric comparisons and required for NONE.
-	OutputSchema   json.RawMessage `json:"output_schema,omitempty"`
 }
 
 // EffectiveTargetCopies resolves the target_copies 0 sentinel (TODO #50): the configured

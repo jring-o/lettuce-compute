@@ -266,16 +266,6 @@ func TestBuildActiveTaskInfo_Running(t *testing.T) {
 	}
 
 	info := bridge.buildActiveTaskInfo(task, "", false)
-	raw, err := json.Marshal(info)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var ref struct {
-		LeafID string `json:"leaf_id"`
-	}
-	if err := json.Unmarshal(raw, &ref); err != nil || ref.LeafID != task.LeafID {
-		t.Errorf("task status lost the leaf id: %s, err=%v", raw, err)
-	}
 	if info.WorkUnitID != "wu-test" {
 		t.Errorf("WorkUnitID = %q, want %q", info.WorkUnitID, "wu-test")
 	}

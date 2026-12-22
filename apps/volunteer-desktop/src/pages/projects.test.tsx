@@ -1,10 +1,8 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { invoke } from "@tauri-apps/api/core";
 import { ProjectsPage } from "./projects";
-import { Tabs, TabsTrigger, TabsContent } from "@/components/ui/tabs";
-import { makeTask } from "@/components/tasks/test-helpers";
 import { RestartRequiredBanner } from "@/components/restart-required-banner";
 import { resetRestartRequiredForTest, useRestartRequired } from "@/hooks/use-restart-required";
 import { renderHook } from "@testing-library/react";
@@ -21,8 +19,6 @@ const mockWriteHeadWeight = vi.fn();
 const mockWriteLeafWeight = vi.fn();
 const mockWriteLeafCPUOverride = vi.fn();
 const mockClient = {
-  restartTask: vi.fn(),
-  headsAndMachine: vi.fn(),
   detachHead: vi.fn(),
   attachHead: vi.fn(),
   config: vi.fn(),
@@ -58,12 +54,8 @@ vi.mock("@/hooks/use-heads", () => ({
   }),
 }));
 
-const mockStatus = vi.fn();
-vi.mock("@/hooks/use-daemon-status", () => ({
-  useDaemonStatus: () => mockStatus(),
-}));
-
-// The preview of what runs together polls through useApiQuery.
+// The preview of what runs together and the running-tasks note poll through
+// useApiQuery; mockUseApiQuery answers them.
 const mockUseApiQuery = vi.fn(() => ({ data: null, isLoading: false, error: null, refetch: vi.fn() }));
 
 vi.mock("@/hooks/use-api", () => ({
@@ -189,7 +181,6 @@ function headsState(overrides: Partial<ReturnType<typeof mockUseHeads>> = {}) {
 describe("ProjectsPage", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    mockStatus.mockReturnValue({ status: { active_tasks: [] } });
     resetRestartRequiredForTest();
     mockInvoke.mockReset();
     mockInvoke.mockResolvedValue(undefined);
@@ -210,89 +201,6 @@ describe("ProjectsPage", () => {
       error: null,
       refresh: vi.fn(),
     });
-  });
-
-  function withRunningTasks() {
-    const cpu = { cores_override: 0, max_running_override: 0, task_cores_min: 1, task_cores_max: 4, runs_at_once: 2 };
-    const leaf = makeLeaf({ cpu, resource_requirements: { min_cpu_cores: 1, max_cpu_cores: 4 } });
-    const head = { ...mockHeads[0], leafs: [leaf, { ...leaf, id: "leaf-2", slug: "other" }] };
-    mockUseHeads.mockReturnValue(headsState({ heads: [head] }));
-    const updated = { ...leaf, cpu: { ...cpu, cores_override: 2, task_cores_min: 2, task_cores_max: 2 } };
-    mockClient.headsAndMachine.mockResolvedValue({ heads: [{ ...head, leafs: [updated, head.leafs[1]] }] });
-    const task = makeTask({
-      work_unit_id: "before", leaf_name: leaf.name, leaf_id: leaf.id,
-      progress_pct: 95, elapsed_seconds: 100, deadline_seconds: 3600, cpu_cores: 4,
-    });
-    mockStatus.mockReturnValue({ status: { active_tasks: [
-      task,
-      { ...task, work_unit_id: "other", leaf_id: "leaf-2" },
-      { ...task, work_unit_id: "same", cpu_cores: 2 },
-    ] } });
-    return task;
-  }
-
-  it("keeps a core restart offer across tabs and only restarts the affected leaf's changed grants", async () => {
-    const user = userEvent.setup();
-    withRunningTasks();
-    render(
-      <Tabs defaultValue="projects">
-        <TabsTrigger value="projects">Projects</TabsTrigger>
-        <TabsTrigger value="overview">Overview</TabsTrigger>
-        <TabsContent value="projects"><ProjectsPage /></TabsContent>
-      </Tabs>
-    );
-    await user.selectOptions(screen.getAllByLabelText("Cores per task")[0], "2");
-    await screen.findByTestId("restart-running-note");
-    await user.click(screen.getByRole("tab", { name: "Overview" }));
-    await user.click(screen.getByRole("tab", { name: "Projects" }));
-    await user.click(screen.getByText("Restart it with the new settings…"));
-    const dialog = screen.getByRole("alertdialog");
-    expect(dialog).toHaveTextContent("95%");
-    expect(dialog).toHaveTextContent("1m 40s");
-    expect(dialog).toHaveTextContent("1h 0m");
-    expect(within(dialog).getAllByRole("checkbox")).toHaveLength(1);
-    await user.click(within(dialog).getByRole("button", { name: "Restart" }));
-    expect(mockClient.restartTask.mock.calls).toEqual([["before"]]);
-  });
-
-  it("drops the offer when a new task replaces the one that was running at save", async () => {
-    const user = userEvent.setup();
-    const task = withRunningTasks();
-    const { rerender } = render(<ProjectsPage />);
-    await user.selectOptions(screen.getAllByLabelText("Cores per task")[0], "2");
-    await screen.findByTestId("restart-running-note");
-    mockStatus.mockReturnValue({ status: { active_tasks: [{ ...task, work_unit_id: "after" }] } });
-    rerender(<ProjectsPage />);
-    expect(screen.queryByTestId("restart-running-note")).toBeNull();
-    mockStatus.mockReturnValue({ status: { active_tasks: [task] } });
-    rerender(<ProjectsPage />);
-    expect(screen.queryByTestId("restart-running-note")).toBeNull();
-  });
-
-  it("does not offer a restart after changing Run at most", async () => {
-    const user = userEvent.setup();
-    withRunningTasks();
-    render(<ProjectsPage />);
-    await user.selectOptions(screen.getAllByLabelText("Run at most")[0], "1");
-    await waitFor(() => expect(mockRefetch).toHaveBeenCalled());
-    expect(screen.queryByTestId("restart-running-note")).toBeNull();
-  });
-
-  it("does not revive an offer from a slow daemon response after saving a cap", async () => {
-    const user = userEvent.setup();
-    const task = withRunningTasks();
-    let finish!: () => void;
-    mockClient.headsAndMachine.mockReturnValueOnce(new Promise((resolve) => {
-      finish = () => resolve({ heads: [{ leafs: [
-        { id: task.leaf_id, cpu: { task_cores_min: 2, task_cores_max: 2 } },
-      ] }] });
-    }));
-    render(<ProjectsPage />);
-    await user.selectOptions(screen.getAllByLabelText("Cores per task")[0], "2");
-    await user.selectOptions(screen.getAllByLabelText("Run at most")[0], "1");
-    expect(mockRefetch).toHaveBeenCalledTimes(2);
-    await act(async () => { finish(); });
-    expect(screen.queryByTestId("restart-running-note")).toBeNull();
   });
 
   it("renders head sections for each connected server", () => {

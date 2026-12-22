@@ -18,7 +18,7 @@ func tb43GPULeaf() leafRequirements {
 	return leafRequirements{
 		name: "extract2-student-crowd-v1-gpu", needsContainer: true,
 		diskMB: 20000, cpuCores: 1,
-		needsGPU: true,
+		needsGPU: true, specGPURequired: true, rrGPURequired: true,
 	}
 }
 

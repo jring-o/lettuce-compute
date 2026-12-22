@@ -25,8 +25,6 @@ type LeafHandler struct {
 	// dispatchInvalidator lets every leaf mutation reach the in-process dispatch
 	// cache (PB-16 / PB-38b); optional, nil = no-op.
 	dispatchInvalidator DispatchInvalidator
-	// RequireResultComparison is set once by the head when wiring its routes.
-	RequireResultComparison bool
 }
 
 // NewLeafHandler creates a new LeafHandler.
@@ -483,34 +481,10 @@ func (h *LeafHandler) handleUpdate(w http.ResponseWriter, r *http.Request) {
 	// required".) rawReq is still used for the field-by-field merge payload.
 	if req.ExecutionConfig != nil {
 		raw := rawReq["execution_config"]
-		var fields map[string]json.RawMessage
-		if err := json.Unmarshal(raw, &fields); err != nil {
-			apierror.WriteError(w, apierror.ValidationError("invalid execution_config", nil))
-			return
-		}
-		if _, legacy := fields["model_artifacts"]; legacy {
-			apierror.WriteError(w, apierror.ValidationError("use shared_artifacts for named files", validationDetail{Field: "execution_config.model_artifacts", Reason: "retired"}))
-			return
-		}
 		merged := p.ExecutionConfig
-		// Overlay settings, but replace the file list as a whole. Decoding an
-		// array onto the old slice can reuse its elements, including a digest
-		// or size omitted from a new entry. Keep the last supplied list raw
-		// until it can be decoded into fresh storage.
-		update := struct {
-			*ExecutionConfig
-			Files json.RawMessage `json:"shared_artifacts"`
-		}{ExecutionConfig: &merged}
-		if err := json.Unmarshal(raw, &update); err != nil {
+		if err := json.Unmarshal(raw, &merged); err != nil {
 			apierror.WriteError(w, apierror.ValidationError("invalid execution_config", nil))
 			return
-		}
-		if update.Files != nil {
-			merged.SharedArtifacts = nil
-			if err := json.Unmarshal(update.Files, &merged.SharedArtifacts); err != nil {
-				apierror.WriteError(w, apierror.ValidationError("invalid shared_artifacts", nil))
-				return
-			}
 		}
 		if p.State == StateActive && merged.Runtime != p.ExecutionConfig.Runtime {
 			apierror.WriteError(w, apierror.Conflict(
@@ -538,18 +512,9 @@ func (h *LeafHandler) handleUpdate(w http.ResponseWriter, r *http.Request) {
 			apierror.WriteError(w, apierror.ValidationError("invalid validation_config", nil))
 			return
 		}
-		// RawMessage preserves an explicit JSON null. Omission retains the
-		// previous schema, but null clears it.
-		if bytes.Equal(bytes.TrimSpace(merged.OutputSchema), []byte("null")) {
-			merged.OutputSchema = nil
-		}
 		ApplyValidationConfigDefaults(&merged)
 		if apiErr := ValidateValidationConfig(&merged); apiErr != nil {
 			apierror.WriteError(w, apiErr)
-			return
-		}
-		if h.RequireResultComparison && merged.ComparisonMode == ComparisonNone {
-			apierror.WriteError(w, apierror.ValidationError("this head requires a comparison method", nil))
 			return
 		}
 		p.ValidationConfig = merged
@@ -760,10 +725,6 @@ func (h *LeafHandler) handleTransition(w http.ResponseWriter, r *http.Request, t
 		return
 	}
 	from := p.State
-	if h.RequireResultComparison && target == StateActive && p.ValidationConfig.ComparisonMode == ComparisonNone {
-		apierror.WriteError(w, apierror.ValidationError("this head requires a comparison method", nil))
-		return
-	}
 
 	if err := TransitionLeaf(r.Context(), h.repo, p, target); err != nil {
 		l.Info(op+" transition failed", "error", err, "leaf_id", id, "state", p.State)
@@ -852,3 +813,4 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
 }
+

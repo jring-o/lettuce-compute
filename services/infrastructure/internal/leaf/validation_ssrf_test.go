@@ -43,10 +43,9 @@ func TestSSRFURLScreening(t *testing.T) {
 				"wasm": "https://cdn.example.com/module.wasm",
 				"viz":  vizURL,
 			},
-			BinaryChecksums: map[string]string{"wasm": strings.Repeat("a", 64)},
-			MaxMemoryMB:     4096,
-			MaxDiskMB:       10240,
-			MaxCPUSeconds:   86400,
+			MaxMemoryMB:   4096,
+			MaxDiskMB:     10240,
+			MaxCPUSeconds: 86400,
 		}
 	}
 	if err := ValidateExecutionConfig(wasmLeaf("https://169.254.169.254/viz.tar")); err == nil {

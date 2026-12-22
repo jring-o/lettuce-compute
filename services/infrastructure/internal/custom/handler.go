@@ -28,8 +28,6 @@ type WorkUnitInput struct {
 	Parameters               json.RawMessage `json:"parameters,omitempty"`
 	EstimatedDurationSeconds *int            `json:"estimated_duration_seconds,omitempty"`
 	OutputSpec               json.RawMessage `json:"output_spec,omitempty"`
-	CorrelationGroup         *string         `json:"correlation_group,omitempty"`
-	CorrelationCampaign      string          `json:"correlation_campaign,omitempty"`
 }
 
 // BulkUploadResponse is the response body for POST /work-units/bulk.
@@ -98,19 +96,12 @@ func (h *BulkUploadHandler) HandleBulkUpload(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	var req struct {
-		BulkUploadRequest
-		RetiredShuffleSeed json.RawMessage `json:"shuffle_seed"`
-	}
+	var req BulkUploadRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		apierror.WriteError(w, apierror.ValidationError("invalid request body", nil))
 		return
 	}
 
-	if req.RetiredShuffleSeed != nil {
-		apierror.WriteError(w, apierror.ValidationError("shuffle_seed is no longer supported on uploads. The head operator controls dispatch order.", nil))
-		return
-	}
 	if len(req.WorkUnits) == 0 {
 		apierror.WriteError(w, apierror.ValidationError("work_units array is required and must not be empty", nil))
 		return
@@ -136,21 +127,6 @@ func (h *BulkUploadHandler) HandleBulkUpload(w http.ResponseWriter, r *http.Requ
 		if wu.EstimatedDurationSeconds != nil && *wu.EstimatedDurationSeconds <= 0 {
 			apierror.WriteError(w, apierror.ValidationError(
 				fmt.Sprintf("work_units[%d]: estimated_duration_seconds must be > 0", i), nil))
-			return
-		}
-		normGroup, err := workunit.NormalizeCorrelationGroup(wu.CorrelationGroup)
-		if err != nil {
-			apierror.WriteError(w, apierror.ValidationError(
-				fmt.Sprintf("work_units[%d]: %s", i, err.Error()), nil))
-			return
-		}
-		req.WorkUnits[i].CorrelationGroup = normGroup
-		if err := workunit.ValidateCorrelationCampaign(wu.CorrelationCampaign); err != nil {
-			apierror.WriteError(w, apierror.ValidationError(fmt.Sprintf("work_units[%d]: %s", i, err), nil))
-			return
-		}
-		if normGroup == nil && wu.CorrelationCampaign != "" {
-			apierror.WriteError(w, apierror.ValidationError(fmt.Sprintf("work_units[%d]: correlation_campaign requires correlation_group", i), nil))
 			return
 		}
 	}
@@ -194,8 +170,7 @@ func (h *BulkUploadHandler) HandleBulkUpload(w http.ResponseWriter, r *http.Requ
 	wus := make([]*workunit.WorkUnit, len(req.WorkUnits))
 	for i, input := range req.WorkUnits {
 		wu := &workunit.WorkUnit{
-			ID:                       types.NewID(),
-			LeafID:                   proj.ID,
+			LeafID:                proj.ID,
 			BatchID:                  &batch.ID,
 			State:                    workunit.WorkUnitStateCreated,
 			Priority:                 workunit.WorkUnitPriorityNormal,
@@ -207,8 +182,6 @@ func (h *BulkUploadHandler) HandleBulkUpload(w http.ResponseWriter, r *http.Requ
 			Parameters:               input.Parameters,
 			EstimatedDurationSeconds: input.EstimatedDurationSeconds,
 			OutputSpec:               input.OutputSpec,
-			CorrelationGroup:         input.CorrelationGroup,
-			CorrelationCampaign:      input.CorrelationCampaign,
 		}
 		wus[i] = wu
 	}

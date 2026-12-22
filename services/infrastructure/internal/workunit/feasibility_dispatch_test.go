@@ -10,7 +10,7 @@ import (
 
 // leaf execution_config carrying a per-unit FP-ops estimate so the feasibility
 // gate has something to compute against. 1e12 FP ops per unit.
-const feasibilityExecConfig = `{"runtime":"NATIVE","binaries":{"linux_amd64":"https://example.org/app"},"gpu_required":false,"rsc_fpops_est":1000000000000}`
+const feasibilityExecConfig = `{"runtime":"NATIVE","gpu_required":false,"rsc_fpops_est":1000000000000}`
 
 // TestFindNextAssignable_FeasibilityByDeadline verifies the dispatch query excludes
 // a unit when the requester's benchmark (carried on AssignmentOptions) says it
@@ -39,7 +39,6 @@ func TestFindNextAssignable_FeasibilityByDeadline(t *testing.T) {
 		MaxMemoryMB:       16384,
 		MaxDiskMB:         10240,
 		AvailableRuntimes: []string{"NATIVE"},
-		NativePlatform:    "linux_amd64",
 	}
 
 	// Slow host: est = 1e12 / 1e9 = 1000s > 10s -> excluded.
