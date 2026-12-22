@@ -2425,9 +2425,11 @@ func (s *volunteerService) SaveCheckpoint(ctx context.Context, req *lettucev1.Sa
 		s.logger.Error("failed to load volunteer checkpoint sequence", "error", err)
 		return nil, status.Errorf(codes.Internal, "internal error")
 	}
+	// The answer carries the stored sequence: a client whose earlier upload
+	// committed without its reply arriving, or that restarted from an older
+	// number, continues above it.
 	if int(req.CheckpointSequence) <= volunteerLastSeq {
-		return nil, status.Errorf(codes.AlreadyExists,
-			"checkpoint sequence must be greater than %d", volunteerLastSeq)
+		return nil, lettucev1.StaleCheckpointSequenceError(int32(volunteerLastSeq))
 	}
 
 	// Validate data size.
@@ -2455,6 +2457,10 @@ func (s *volunteerService) SaveCheckpoint(ctx context.Context, req *lettucev1.Sa
 	}
 
 	if err := s.checkpointRepo.Save(ctx, cp, req.CheckpointData); err != nil {
+		var stale *checkpoint.StaleSequenceError
+		if errors.As(err, &stale) {
+			return nil, lettucev1.StaleCheckpointSequenceError(int32(stale.Latest))
+		}
 		s.logger.Error("failed to save checkpoint", "error", err)
 		return nil, status.Errorf(codes.Internal, "internal error")
 	}

@@ -1182,12 +1182,16 @@ func (x *StartWorkResponse) GetMessage() string {
 }
 
 type SaveCheckpointRequest struct {
-	state              protoimpl.MessageState `protogen:"open.v1"`
-	WorkUnitId         string                 `protobuf:"bytes,1,opt,name=work_unit_id,json=workUnitId,proto3" json:"work_unit_id,omitempty"`
-	VolunteerId        string                 `protobuf:"bytes,2,opt,name=volunteer_id,json=volunteerId,proto3" json:"volunteer_id,omitempty"`
-	PublicKey          string                 `protobuf:"bytes,3,opt,name=public_key,json=publicKey,proto3" json:"public_key,omitempty"`
-	CheckpointData     []byte                 `protobuf:"bytes,4,opt,name=checkpoint_data,json=checkpointData,proto3" json:"checkpoint_data,omitempty"`              // opaque blob, max size configurable (default 100 MB)
-	CheckpointSequence int32                  `protobuf:"varint,5,opt,name=checkpoint_sequence,json=checkpointSequence,proto3" json:"checkpoint_sequence,omitempty"` // must be > current sequence for this work unit
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	WorkUnitId     string                 `protobuf:"bytes,1,opt,name=work_unit_id,json=workUnitId,proto3" json:"work_unit_id,omitempty"`
+	VolunteerId    string                 `protobuf:"bytes,2,opt,name=volunteer_id,json=volunteerId,proto3" json:"volunteer_id,omitempty"`
+	PublicKey      string                 `protobuf:"bytes,3,opt,name=public_key,json=publicKey,proto3" json:"public_key,omitempty"`
+	CheckpointData []byte                 `protobuf:"bytes,4,opt,name=checkpoint_data,json=checkpointData,proto3" json:"checkpoint_data,omitempty"` // opaque blob, max size configurable (default 100 MB)
+	// Must be greater than the latest sequence the head stores for this
+	// volunteer's copy of the work unit. Otherwise the head answers
+	// ALREADY_EXISTS with an ErrorInfo detail (reason
+	// CHECKPOINT_SEQUENCE_STALE) whose metadata "latest_sequence" holds it.
+	CheckpointSequence int32 `protobuf:"varint,5,opt,name=checkpoint_sequence,json=checkpointSequence,proto3" json:"checkpoint_sequence,omitempty"`
 	unknownFields      protoimpl.UnknownFields
 	sizeCache          protoimpl.SizeCache
 }

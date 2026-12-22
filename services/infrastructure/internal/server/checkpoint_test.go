@@ -63,6 +63,17 @@ func setupCheckpointServer(t *testing.T) (
 	func(),
 ) {
 	t.Helper()
+	return setupCheckpointServerWithRepo(t, nil)
+}
+
+// setupCheckpointServerWithRepo is setupCheckpointServer with the checkpoint
+// repository passed through wrap, when wrap is not nil.
+func setupCheckpointServerWithRepo(t *testing.T, wrap func(checkpoint.Repository) checkpoint.Repository) (
+	*pgxpool.Pool,
+	lettucev1.VolunteerServiceClient,
+	func(),
+) {
+	t.Helper()
 
 	dbURL := os.Getenv("LETTUCE_TEST_DB_URL")
 	if dbURL == "" {
@@ -88,7 +99,10 @@ func setupCheckpointServer(t *testing.T) (
 	resultRepo := result.NewPgxRepository(pool)
 	batchRepo := workunit.NewPgxBatchRepository(pool)
 	creditRepo := credit.NewPgxRepository(pool)
-	checkpointRepo := checkpoint.NewPgxRepository(pool, storageDir)
+	var checkpointRepo checkpoint.Repository = checkpoint.NewPgxRepository(pool, storageDir)
+	if wrap != nil {
+		checkpointRepo = wrap(checkpointRepo)
+	}
 	validationEngine := validation.NewEngine(resultRepo, wuRepo, leafRepo, creditRepo, nil, volunteerRepo, assignRepo, nil, nil, nil, logger, nil, transition.TrustPolicy{}).
 		WithTxRunner(validation.NewPgxFinalizationTxRunner(pool)) // prod-shaped: atomic finalization, as main.go wires it (★BG-21e)
 	volunteerSvc := server.NewVolunteerService(pool, "0.9.0-test", startTime, volunteerRepo, wuRepo, leafRepo, assignRepo, resultRepo, batchRepo, checkpointRepo, validationEngine, logger, transition.TrustPolicy{})
