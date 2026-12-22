@@ -36,14 +36,21 @@ func (h *nativeProcessHandle) PID() int {
 	return h.pid
 }
 
-// isProcessAlive checks whether a process with the given PID exists.
+// isProcessAlive checks whether a process with the given PID is still
+// running. An exited process stays openable for as long as any handle to it
+// is open, including this daemon's own while it waits for that exit, so ask
+// whether the process object is signalled rather than whether it exists.
 func isProcessAlive(pid int) bool {
-	handle, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(pid))
+	if pid <= 0 || uint64(pid) > uint64(^uint32(0)) {
+		return false
+	}
+	handle, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.SYNCHRONIZE, false, uint32(pid))
 	if err != nil {
 		return false
 	}
-	windows.CloseHandle(handle)
-	return true
+	defer windows.CloseHandle(handle)
+	event, err := windows.WaitForSingleObject(handle, 0)
+	return err == nil && event == uint32(windows.WAIT_TIMEOUT)
 }
 
 func ntProcessCall(proc *windows.LazyProc, pid int) error {

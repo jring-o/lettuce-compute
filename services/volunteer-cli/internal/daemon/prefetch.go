@@ -34,6 +34,9 @@ type PreFetchItem struct {
 	// it as running here, so it is started as asked, not judged again for the
 	// buffer's give-backs.
 	RunStarted bool
+	// Worker identifies the resumed native process of an item whose Prep
+	// has an OrphanPID, so the slot can verify it before stopping it.
+	Worker *savedWorker
 }
 
 // StartBy is when the buffer gives this unit up if no slot has started it:

@@ -299,7 +299,11 @@ message SaveCheckpointRequest {
   string volunteer_id = 2;
   string public_key = 3;
   bytes checkpoint_data = 4;        // opaque blob, max size configurable (default 100 MB)
-  int32 checkpoint_sequence = 5;    // must be > current sequence for this work unit
+  // Must be greater than the latest sequence the head stores for this
+  // volunteer's copy of the work unit. Otherwise the head answers
+  // ALREADY_EXISTS with an ErrorInfo detail (reason
+  // CHECKPOINT_SEQUENCE_STALE) whose metadata "latest_sequence" holds it.
+  int32 checkpoint_sequence = 5;
 }
 
 message SaveCheckpointResponse {

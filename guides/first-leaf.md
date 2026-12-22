@@ -738,6 +738,41 @@ binary results, use `EXACT` comparison on the whole object or select
 `gpu_output_base64` in `compare_fields`. A missing input, disabled GPU, or
 failed shader stops this job. CPU jobs still use `/work/output.dat` or stdout.
 
+### Output limit and request limit
+
+The leaf's `max_output_size_bytes` applies to the result as the head stores
+it: for a GPU job, the JSON object above. A browser result must also fit in a
+request of at most 10,485,760 bytes (10 MiB), the limit that the head and its
+Caddy reverse proxy enforce. That request holds the result base64-encoded once
+more, plus about 250 bytes of metadata (the work unit ID, the checksum, the
+exit code, and the metrics). Base64 turns every 3 bytes into 4 characters,
+padded at the end, so a shader's output grows twice on the way:
+
+| Shader output | Result object (leaf limit) | Request (10 MiB limit) |
+|---:|---:|---:|
+| 5,242,880 bytes (5 MiB) | 6,990,532 bytes | 9,320,958 bytes |
+| 5,898,081 bytes | 7,864,132 bytes | 10,485,758 bytes |
+| 5,898,082 bytes | 7,864,136 bytes | 10,485,762 bytes, refused |
+| 6,291,456 bytes (6 MiB) | 8,388,632 bytes | 11,185,090 bytes, refused |
+
+The request sizes assume metrics that report less than 10 seconds and less than
+10 MiB of memory, which gives 246 bytes of metadata. The largest shader output
+that fits is then 5,898,081 bytes. Longer metrics take a few more bytes:
+5,898,075 bytes (about 5.62 MiB) still fits for a run of up to 11 days that
+uses all 4 GiB a 32-bit WASM module can address. So for browser GPU results
+the request limit binds first, and a leaf limit above 7,864,132 bytes never
+applies.
+
+A browser that would exceed the request limit does not upload the result. For
+a GPU job it already refuses after the WASM module writes `/work/gpu_input.bin`
+and before the shader runs, because the output size is known at that point.
+The volunteer's activity log shows the request size and the limit, the unit
+counts as failed, and the browser moves on to its next unit. The head receives
+nothing for that copy and treats it like any other copy that is never returned
+before its deadline. A browser CPU result is base64-encoded only once, so its
+largest output is about 7,864,000 bytes; its size is known only after the
+module finishes, so the browser checks it just before uploading.
+
 ## Check output structure and compare copies
 
 An optional `validation_config.output_schema` checks inline JSON before

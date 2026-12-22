@@ -107,9 +107,17 @@ type PrepareResult struct {
 	WorkDir       string    // temp working directory for execution
 	VizBundlePath string    // path to extracted viz bundle ({workDir}/.lettuce-viz), or "" if none
 
+	// StartGuard, when set, is called by the native runtime with the function
+	// that starts the process and returns its PID. The caller runs it, or
+	// refuses the start with an error, and so knows of every process from
+	// the moment it exists.
+	StartGuard func(start func() (pid int, err error)) (int, error)
+
 	// PIDCallback is called by the native runtime after the process starts,
-	// passing the child PID. Set by the slot before calling Execute().
-	PIDCallback func(pid int)
+	// passing the child PID. Set by the slot before calling Execute(). An
+	// error means the caller could not record the process: the runtime kills
+	// it, waits for it to exit, and fails the execution.
+	PIDCallback func(pid int) error
 
 	// ContainerIDCallback is called by the container runtime after the
 	// container starts. Set by the slot before calling Execute().

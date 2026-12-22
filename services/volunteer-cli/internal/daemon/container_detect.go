@@ -871,6 +871,14 @@ func (d *Daemon) RedetectContainerRuntime(ctx context.Context, forceMachineSetup
 func (d *Daemon) registerContainerRuntime(ctx context.Context, rt runtime.Runtime, backend runtime.BackendInfo) {
 	d.wireArtifactBudget(rt)
 	d.wireGPUReservations(rt)
+	// The engine may still run a GPU container from before the daemon
+	// started. Keep its card, until the engine removes it, before the new
+	// runtime can be given work.
+	if cr, ok := rt.(*runtime.ContainerRuntime); ok && cr != nil && d.IsRunning() && d.slotManager != nil && d.prefetchQueue != nil {
+		if d.protectStrandedGPUContainers(ctx, cr, d.ownedWorkUnitIDs()) {
+			d.persistActiveTasks()
+		}
+	}
 	d.runtimeRegistry.Register(rt)
 	d.refreshGPUInventory()
 	// The runtime was built with the start-up memory ceiling; give it the

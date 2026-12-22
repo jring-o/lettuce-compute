@@ -28,5 +28,5 @@ func (h *nativeProcessHandle) PID() int {
 
 // isProcessAlive checks whether a process with the given PID exists.
 func isProcessAlive(pid int) bool {
-	return syscall.Kill(pid, 0) == nil
+	return pid > 0 && syscall.Kill(pid, 0) == nil
 }

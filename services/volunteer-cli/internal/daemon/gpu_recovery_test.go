@@ -24,6 +24,9 @@ func savedGPUFixture(t *testing.T) (*Daemon, *mockClient, *runtime.NativeRuntime
 	d.cfg.DataDir = t.TempDir()
 	d.cfg.ResourceLimits.MaxGPUVRAMPct = 100
 	d.cfg.ResourceLimits.MaxMemoryMB = 8192
+	// Free disk space is simulated, so admission does not depend on the
+	// machine running the test.
+	d.limiter = &thresholdLimiter{availMB: 1 << 20}
 	d.slotManager = NewSlotManager(2, d.logger)
 	d.prefetchQueue = NewPreFetchQueue(2, d.logger)
 	d.runtimeRegistry = NewRuntimeRegistry()

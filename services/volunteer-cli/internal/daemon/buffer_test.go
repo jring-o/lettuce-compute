@@ -16,6 +16,9 @@ func newBufferTestDaemon(t *testing.T, hours float64, maxSlots int, benchFPOPS f
 	t.Helper()
 	logger := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError}))
 	cfg := config.Defaults()
+	// Never the volunteer's own data directory: a GPU start saves its
+	// record there before launch.
+	cfg.DataDir = t.TempDir()
 	cfg.WorkBufferHours = hours
 	setTestSlots(cfg, maxSlots)
 	return &Daemon{

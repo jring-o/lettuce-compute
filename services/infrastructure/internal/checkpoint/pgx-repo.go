@@ -100,19 +100,23 @@ func (r *PgxRepository) Save(ctx context.Context, cp *Checkpoint, data []byte) e
 	}
 	defer rows.Close()
 	var oldKeys []string
+	var latest int
 	for rows.Next() {
 		var key string
 		var seq int
 		if err := rows.Scan(&key, &seq); err != nil {
 			return apierror.Internal("failed to scan old checkpoint", err)
 		}
-		if seq >= cp.CheckpointSequence {
-			return apierror.Conflict("checkpoint sequence must increase", nil)
-		}
+		latest = max(latest, seq)
 		oldKeys = append(oldKeys, key)
 	}
 	if err := rows.Err(); err != nil {
 		return apierror.Internal("failed to replace old checkpoint records", err)
+	}
+	// This is the check that holds when overlapping saves of one copy both
+	// passed the RPC's check. Report the stored sequence to the caller.
+	if len(oldKeys) > 0 && latest >= cp.CheckpointSequence {
+		return &StaleSequenceError{Latest: latest}
 	}
 
 	// Insert new checkpoint record.

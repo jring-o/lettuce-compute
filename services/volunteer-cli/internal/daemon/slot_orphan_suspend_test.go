@@ -102,8 +102,9 @@ func TestSpinChildFrozenRejectsExitedProcess(t *testing.T) {
 }
 
 // daemonForOrphan builds a daemon wired enough to drive resumePersistedTasks against
-// a single native orphan whose process is `pid`, and persists that task.
-func daemonForOrphan(t *testing.T, pid int) (*Daemon, context.Context, context.CancelFunc) {
+// a single native orphan, the test child, and persists that task with the
+// binary and work directory that identify the child as the saved worker.
+func daemonForOrphan(t *testing.T, child *spinChild) (*Daemon, context.Context, context.CancelFunc) {
 	t.Helper()
 	mc := &mockClient{} // StartWork defaults to {Ok: true}
 	d := newTestDaemon(mc, &mockRuntime{canHandle: true, name: "native"})
@@ -120,8 +121,9 @@ func daemonForOrphan(t *testing.T, pid int) (*Daemon, context.Context, context.C
 		ServerName:        srv.Name,
 		VolunteerID:       srv.VolunteerID,
 		RuntimeName:       "native",
-		WorkDir:           t.TempDir(),
-		PID:               pid,
+		WorkDir:           filepath.Dir(child.spinFile),
+		BinaryPath:        child.cmd.Path,
+		PID:               child.pid,
 		StartedAt:         time.Now().Add(-time.Minute),
 	}
 	if err := SaveActiveState(d.cfg.DataDir, []PersistedTask{pt}); err != nil {
@@ -163,7 +165,7 @@ func TestResumedOrphan_CoveredBySuspendAll(t *testing.T) {
 		t.Fatalf("child did not freeze after Suspend(); platform suspend unreliable here")
 	}
 
-	d, ctx, cancel := daemonForOrphan(t, child.pid)
+	d, ctx, cancel := daemonForOrphan(t, child)
 	defer cancel()
 
 	// Resume: should unfreeze, adopt into a slot, and wire a suspendable handle.
@@ -212,7 +214,7 @@ func TestResumedOrphan_SuspendedByScheduleGate(t *testing.T) {
 		t.Fatalf("child did not freeze after Suspend(); platform suspend unreliable here")
 	}
 
-	d, ctx, cancel := daemonForOrphan(t, child.pid)
+	d, ctx, cancel := daemonForOrphan(t, child)
 	defer cancel()
 
 	// Schedule is INACTIVE right now: WHEN_IDLE with the machine reported as not idle.

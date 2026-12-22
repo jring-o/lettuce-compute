@@ -422,15 +422,14 @@ func TestGPUReplacementRequiresDurableReservation(t *testing.T) {
 	if err := SaveActiveState(d.cfg.DataDir, []PersistedTask{other}); err != nil {
 		t.Fatal(err)
 	}
-	task.RscFpopsEst = math.NaN() // the new snapshot cannot be encoded
-	state := &PersistedState{Tasks: []PersistedTask{task, other}}
+	d.beginRecovery(&PersistedState{Tasks: []PersistedTask{task, other}})
+	defer d.endRecovery()
 	item := &PreFetchItem{
-		WU:      &runtime.WorkUnit{ID: task.WorkUnitID, ExecutionSpec: task.ExecutionSpec},
+		// The new snapshot cannot be encoded.
+		WU:      &runtime.WorkUnit{ID: task.WorkUnitID, ExecutionSpec: task.ExecutionSpec, RscFpopsEst: math.NaN()},
 		Runtime: cr, Conn: d.multiClient.Servers()[0], Prep: &runtime.PrepareResult{WorkDir: task.WorkDir},
 	}
-	err := d.slotManager.startSlot(t.Context(), d.slotManager.AvailableSlotID(), item, d, func() error {
-		return d.bindGPUReplacement(state, 0, cr)
-	})
+	err := d.slotManager.StartSlot(t.Context(), d.slotManager.AvailableSlotID(), item, d)
 	if err == nil || d.slotManager.ActiveCount() != 0 || !nr.CanRunGPU(task.ExecutionSpec, true) {
 		t.Fatal("failed snapshot must prevent launch and release the new reservation")
 	}

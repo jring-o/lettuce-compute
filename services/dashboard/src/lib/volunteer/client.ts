@@ -2,6 +2,7 @@
 
 import type { VolunteerIdentity } from "./identity";
 import { base64urlEncode, bytesToHex } from "./identity";
+import { MAX_SIGNED_REQUEST_BYTES, RequestTooLargeError } from "./request-limit";
 import type {
   HardwareCapabilities,
   RegisterResponse,
@@ -95,9 +96,8 @@ export interface VolunteerClient {
   submitResult(result: SubmitResultRequest): Promise<SubmitResultResponse>;
 }
 
-async function sha256Hex(data: string): Promise<string> {
-  const encoded = new TextEncoder().encode(data);
-  const hash = await crypto.subtle.digest("SHA-256", encoded.buffer as ArrayBuffer);
+async function sha256Hex(data: Uint8Array): Promise<string> {
+  const hash = await crypto.subtle.digest("SHA-256", data.buffer as ArrayBuffer);
   return bytesToHex(new Uint8Array(hash));
 }
 
@@ -105,7 +105,7 @@ async function signRequest(
   identity: VolunteerIdentity,
   method: string,
   path: string,
-  body: string
+  body: Uint8Array
 ): Promise<string> {
   const timestamp = Math.floor(Date.now() / 1000);
   const bodyHash = await sha256Hex(body);
@@ -132,7 +132,13 @@ export function createVolunteerClient(
     timeoutMs: number = DEFAULT_TIMEOUT_MS
   ): Promise<Response> {
     const bodyStr = JSON.stringify(body);
-    const authHeader = await signRequest(identity, "POST", path, bodyStr);
+    // The head and its proxy limit the encoded body, so measure exactly the
+    // bytes that would be sent and refuse to sign or upload anything larger.
+    const bodyBytes = new TextEncoder().encode(bodyStr);
+    if (bodyBytes.byteLength > MAX_SIGNED_REQUEST_BYTES) {
+      throw new RequestTooLargeError(bodyBytes.byteLength);
+    }
+    const authHeader = await signRequest(identity, "POST", path, bodyBytes);
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {

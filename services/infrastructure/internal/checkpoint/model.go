@@ -2,6 +2,7 @@ package checkpoint
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/lettuce-compute/infrastructure/internal/types"
@@ -20,10 +21,21 @@ type Checkpoint struct {
 	CreatedAt          time.Time `json:"created_at"`
 }
 
+// StaleSequenceError reports that the volunteer already stores a checkpoint
+// for the work unit at Latest, which is not below the sequence being saved.
+type StaleSequenceError struct {
+	Latest int
+}
+
+func (e *StaleSequenceError) Error() string {
+	return fmt.Sprintf("checkpoint sequence must be greater than %d", e.Latest)
+}
+
 // Repository defines the data-access interface for checkpoints.
 type Repository interface {
-	// Save stores a checkpoint, replacing any existing checkpoint for the work unit
-	// with a lower sequence number. Updates work_units.last_checkpoint_at and
+	// Save stores a checkpoint, replacing the volunteer's existing checkpoint
+	// for the work unit when that has a lower sequence number, and otherwise
+	// returns a *StaleSequenceError. Updates work_units.last_checkpoint_at and
 	// last_checkpoint_sequence.
 	Save(ctx context.Context, cp *Checkpoint, data []byte) error
 
