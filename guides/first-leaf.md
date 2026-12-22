@@ -755,7 +755,7 @@ padded at the end, so a shader's output grows twice on the way:
 | 5,898,082 bytes | 7,864,136 bytes | 10,485,762 bytes, refused |
 | 6,291,456 bytes (6 MiB) | 8,388,632 bytes | 11,185,090 bytes, refused |
 
-The request sizes assume a run shorter than 10 seconds that reports less than
+The request sizes assume metrics that report less than 10 seconds and less than
 10 MiB of memory, which gives 246 bytes of metadata. The largest shader output
 that fits is then 5,898,081 bytes. Longer metrics take a few more bytes:
 5,898,075 bytes (about 5.62 MiB) still fits for a run of up to 11 days that

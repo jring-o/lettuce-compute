@@ -458,6 +458,15 @@ describe("Volunteer REST Client", () => {
       );
       expect(crypto.subtle.sign).not.toHaveBeenCalled();
       expect(mockFetch).not.toHaveBeenCalled();
+
+      // As many characters as the limit allows, but one byte more in UTF-8.
+      const fits = request(0);
+      const twoByteCharacter = { ...fits, work_unit_id: fits.work_unit_id.replace("0", "\u00e9") };
+      expect(JSON.stringify(twoByteCharacter)).toHaveLength(limit);
+      await expect(client.submitResult(twoByteCharacter)).rejects.toThrow(
+        "the request would be 10,485,761 bytes"
+      );
+      expect(mockFetch).not.toHaveBeenCalled();
     });
   });
 });

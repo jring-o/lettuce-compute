@@ -18,7 +18,8 @@ export interface PoolManagerOptions {
   leafIds?: string[];
   gpuEnabled: boolean;
   onProgress?: (stats: PoolStats) => void;
-  // Called with the reason whenever a work unit is counted as failed.
+  // Called with the reason when a work unit fails in its worker or its result
+  // cannot be submitted. A worker that crashes without a message is not reported.
   onWorkUnitFailed?: (workUnitId: string, message: string) => void;
 }
 
