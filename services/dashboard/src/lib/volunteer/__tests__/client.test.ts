@@ -432,5 +432,32 @@ describe("Volunteer REST Client", () => {
         })
       ).rejects.toThrow("Submit result failed: 500");
     });
+
+    it("sends a body of exactly 10,485,760 bytes and refuses one byte more unsent", async () => {
+      const limit = 10 * 1024 * 1024;
+      const request = (extraBytes: number) => {
+        const empty = {
+          work_unit_id: "00000000-0000-4000-8000-000000000001",
+          output_data: "",
+          output_checksum: "c".repeat(64),
+          exit_code: 0,
+          metrics: { wall_clock_seconds: 3, cpu_seconds_user: 3, peak_memory_mb: 6 },
+        };
+        const padding = limit - JSON.stringify(empty).length + extraBytes;
+        return { ...empty, output_data: "A".repeat(padding) };
+      };
+
+      mockResponse(200, { accepted: true, validation_status: "VALIDATION_PENDING" });
+      await client.submitResult(request(0));
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+      expect(new TextEncoder().encode(mockFetch.mock.calls[0][1].body).byteLength).toBe(limit);
+
+      jest.clearAllMocks();
+      await expect(client.submitResult(request(1))).rejects.toThrow(
+        "the request would be 10,485,761 bytes, over the head's 10,485,760-byte request limit"
+      );
+      expect(crypto.subtle.sign).not.toHaveBeenCalled();
+      expect(mockFetch).not.toHaveBeenCalled();
+    });
   });
 });

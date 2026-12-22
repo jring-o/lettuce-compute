@@ -5,6 +5,13 @@ import { BrowserWASI, WASIExitError } from "./wasi-shim";
 import { sha256Hex, verifiedArtifact } from "./artifact";
 import { bytesToBase64 } from "./identity";
 import { dispatchGPUCompute } from "./webgpu-dispatch";
+import {
+  MAX_SIGNED_REQUEST_BYTES,
+  RequestTooLargeError,
+  base64Length,
+  resultRequestBytes,
+  utf8ByteLength,
+} from "./request-limit";
 import type {
   MainToWorkerMessage,
   WorkerToMainMessage,
@@ -19,6 +26,11 @@ function post(msg: WorkerToMainMessage): void {
 }
 
 let aborted = false;
+
+// The head stores JSON, so a shader's binary answer travels in this object.
+function gpuResultJSON(outputBase64: string): string {
+  return JSON.stringify({ gpu_output_base64: outputBase64 });
+}
 
 // Compilation can be reused only after verifying this unit's download.
 // Bounded to MAX_MODULE_CACHE_SIZE entries to prevent unbounded memory growth.
@@ -137,6 +149,17 @@ async function executeWorkUnit(
     wasi.setMemory(wasmMemory);
   }
 
+  const measure = (): ExecutionMetrics => {
+    const wallClockSeconds = Math.round((performance.now() - startTime) / 1000);
+    return {
+      wall_clock_seconds: wallClockSeconds,
+      cpu_seconds_user: wallClockSeconds, // Approximate — no per-thread CPU tracking in browsers.
+      peak_memory_mb: wasmMemory
+        ? Math.ceil(wasmMemory.buffer.byteLength / (1024 * 1024))
+        : 0,
+    };
+  };
+
   if (aborted) {
     post({ type: "error", message: "aborted", fatal: false });
     return;
@@ -178,6 +201,20 @@ async function executeWorkUnit(
       const input = wasi.getFileContents("/work/gpu_input.bin");
       if (!input?.byteLength) throw new Error("Missing or empty /work/gpu_input.bin");
 
+      // The answer has the input's length, so the size of the request that
+      // will carry it is known before the shader runs. Only the metrics can
+      // still grow, which makes this a lower bound: refuse here only when
+      // even that cannot fit, and leave the exact check to the client.
+      const minimumRequest = resultRequestBytes(
+        workUnit.work_unit_id,
+        utf8ByteLength(gpuResultJSON("")) + base64Length(input.byteLength),
+        wasi.getExitCode(),
+        measure()
+      );
+      if (minimumRequest > MAX_SIGNED_REQUEST_BYTES) {
+        throw new RequestTooLargeError(minimumRequest, true);
+      }
+
       const bytes = await dispatchGPUCompute({
         wgslShaderUrl: shader,
         wgslChecksum: workUnit.execution_spec.binary_checksums?.wgsl,
@@ -187,11 +224,13 @@ async function executeWorkUnit(
       if (bytes.byteLength !== input.byteLength) throw new Error("Incomplete GPU readback");
       // The head stores JSON. Hash and send the exact UTF-8 bytes of the
       // envelope, preserving arbitrary binary data in its base64 field.
-      output = new TextEncoder().encode(
-        JSON.stringify({ gpu_output_base64: bytesToBase64(bytes) })
-      );
+      output = new TextEncoder().encode(gpuResultJSON(bytesToBase64(bytes)));
     } catch (err) {
-      post({ type: "error", message: `WebGPU dispatch failed: ${err}`, fatal: true });
+      const message =
+        err instanceof RequestTooLargeError
+          ? `Refused before the GPU run: ${err.message}`
+          : `WebGPU dispatch failed: ${err}`;
+      post({ type: "error", message, fatal: true });
       return;
     }
   } else {
@@ -199,22 +238,13 @@ async function executeWorkUnit(
     output = file?.byteLength ? file : wasi.getStdout();
   }
 
-  const endTime = performance.now();
-  const wallClockSeconds = Math.round((endTime - startTime) / 1000);
+  const metrics = measure();
   const checksum = await sha256Hex(new Uint8Array(output).buffer);
 
   if (aborted) {
     post({ type: "error", message: "aborted", fatal: false });
     return;
   }
-
-  const metrics: ExecutionMetrics = {
-    wall_clock_seconds: wallClockSeconds,
-    cpu_seconds_user: wallClockSeconds, // Approximate — no per-thread CPU tracking in browsers.
-    peak_memory_mb: wasmMemory
-      ? Math.ceil(wasmMemory.buffer.byteLength / (1024 * 1024))
-      : 0,
-  };
 
   post({
     type: "result",

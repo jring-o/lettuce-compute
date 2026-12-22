@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -205,6 +206,66 @@ func TestEd25519Auth_EmptyBody(t *testing.T) {
 
 	if rec.Code != http.StatusOK {
 		t.Errorf("expected 200, got %d", rec.Code)
+	}
+}
+
+// The signed-request body limit is shared with the browser volunteer, which
+// refuses to send a larger body (MAX_SIGNED_REQUEST_BYTES in the dashboard's
+// src/lib/volunteer/request-limit.ts), and with the proxy's limit on signed
+// routes in the Caddyfile. A body of exactly the limit must pass and one byte
+// more must not reach the handler.
+func TestEd25519Auth_BodyAtLimitAcceptedOneByteMoreRejected(t *testing.T) {
+	if ed25519MaxBodySize != 10485760 {
+		t.Fatalf("ed25519MaxBodySize = %d, want 10485760; change the browser client and the Caddyfile with it", ed25519MaxBodySize)
+	}
+	const path = "/api/v1/volunteers/submit-result"
+	envelope := `{"output_data":""}`
+
+	for _, tc := range []struct {
+		name       string
+		size       int
+		wantStatus int
+	}{
+		{"exactly the limit", ed25519MaxBodySize, http.StatusOK},
+		{"one byte more", ed25519MaxBodySize + 1, http.StatusUnauthorized},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pubKey, privKey, _ := ed25519.GenerateKey(rand.Reader)
+			body := `{"output_data":"` + strings.Repeat("A", tc.size-len(envelope)) + `"}`
+			if len(body) != tc.size {
+				t.Fatalf("built a %d-byte body, want %d", len(body), tc.size)
+			}
+
+			received := -1
+			handler := ed25519AuthRequired(func(w http.ResponseWriter, r *http.Request) {
+				b, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Errorf("read body: %v", err)
+				}
+				received = len(b)
+				w.WriteHeader(http.StatusOK)
+			})
+
+			req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+			req.Header.Set("Authorization", signRequest(t, privKey, pubKey, "POST", path, body, time.Now().Unix()))
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("status = %d, want %d (body %q)", rec.Code, tc.wantStatus, rec.Body.String())
+			}
+			if tc.wantStatus == http.StatusOK && received != tc.size {
+				t.Fatalf("handler received %d bytes, want %d", received, tc.size)
+			}
+			if tc.wantStatus != http.StatusOK {
+				if received != -1 {
+					t.Fatalf("handler ran for an oversized body (%d bytes)", received)
+				}
+				if !strings.Contains(rec.Body.String(), "request body too large") {
+					t.Fatalf("response %q does not name the size limit", rec.Body.String())
+				}
+			}
+		})
 	}
 }
 
