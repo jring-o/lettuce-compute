@@ -1041,7 +1041,7 @@ func (d *Daemon) handleSlotResult(ctx context.Context, result SlotResult) {
 
 	if result.Result.ExitCode != 0 {
 		reason := fmt.Sprintf("non-zero exit code %d", result.Result.ExitCode)
-		if note := d.containerKillNote(wu, result.Result.ExitCode); note != "" {
+		if note := d.containerKillNote(wu, result.Result); note != "" {
 			reason += " (" + note + ")"
 		}
 		d.logger.Error("slot execution non-zero exit",
@@ -1920,13 +1920,23 @@ const fallbackBufferUnitsPerSlot = 2
 
 // maxSlots is how many tasks this machine can run at once (>= 1): the most
 // units of any one enabled leaf the CPU and memory budgets hold together
-// (runnableAtOnce), bounded by max_running_tasks when the volunteer set one
+// (runnableAtOnce), or, when more than that, how many units of the enabled
+// leafs run together when the buffer holds work of every one of them
+// (runnableTogether), bounded by max_running_tasks when the volunteer set one
 // and by the slot pool. The work buffer and the idle-slot diagnostics count
 // in these slots — work_buffer_hours per task that can run. It used to be
-// max_concurrent_tasks, which defaulted to 1 whatever the budgets allowed
-//.
+// max_concurrent_tasks, which defaulted to 1 whatever the budgets allowed.
 func (d *Daemon) maxSlots() int {
 	n := d.runnableAtOnce()
+	if together := d.runnableTogether(); together > n {
+		n = together
+	}
+	return d.withinSlotLimits(n)
+}
+
+// withinSlotLimits bounds a count of tasks by max_running_tasks when the
+// volunteer set one and by the slot pool, and keeps it at one at least.
+func (d *Daemon) withinSlotLimits(n int) int {
 	if limit := d.maxRunningTasks(); limit > 0 && limit < n {
 		n = limit
 	}
@@ -1954,8 +1964,9 @@ func (d *Daemon) maxRunningTasks() int {
 // together: for each leaf, its runtime's CPU budget over the leaf's minimum
 // cores and its memory budget over the leaf's booked memory, whichever is
 // fewer; the largest of those. With no leaf known yet it is the CPU budget
-// (one-core units). An upper bound for a mix of leafs, which run fewer
-// together than the most parallel of them alone.
+// (one-core units). A mix of leafs can run fewer together than that (a
+// memory-heavy leaf beside a light one), or more, when the leafs are held by
+// different limits (runnableTogether).
 func (d *Daemon) runnableAtOnce() int {
 	best := 0
 	for _, leaf := range d.allEnabledLeafs() {
@@ -1998,6 +2009,83 @@ func (d *Daemon) leafRunnableAtOnce(leaf CachedLeafInfo) int {
 		n = 1
 	}
 	return n
+}
+
+// runnableTogether is how many units of the enabled leafs the budgets run at
+// once when the buffer holds work of every one of them: a unit shaped like
+// each leaf's declaration, one leaf after another and round after round,
+// placed on an idle machine by the admission ledger (budgetLedger), each at
+// the fewest cores it would be granted, up to the first that would wait only
+// for cores — the "together" figure of the run preview (RunPreview), which
+// places the same units the same way with their grants. A grant takes only
+// cores no unit behind it could use, so the count is the same.
+//
+// It is what counts when the leafs are held by different limits: a leaf the
+// volunteer runs one of at a time beside a container leaf the engine's VM runs
+// one of at a time run two tasks between them, though each alone runs one.
+// Counting the most parallel leaf alone, the machine believed it had one slot
+// while it ran two, so an idle slot could not be reported and the buffer, and
+// with it the fetch, were sized for one.
+//
+// Only leafs this machine can be handed are placed: not one that needs a GPU
+// it does not offer, one that can never start here, or one whose runtime it
+// does not offer that leaf's head — the fetcher never asks for those, and a
+// slot counted for them would be one nothing can fill. 0 when no such leaf is
+// known.
+func (d *Daemon) runnableTogether() int {
+	leafs := d.handableLeafs()
+	if len(leafs) == 0 {
+		return 0
+	}
+	rounds := 0
+	bookings := make([]budgetBooking, len(leafs))
+	for i, hl := range leafs {
+		if n := d.leafRunnableAtOnce(hl.leaf); n > rounds {
+			rounds = n
+		}
+		bookings[i] = d.bookingOf(leafShapeUnit(hl.leaf))
+	}
+	// No leaf runs more units than it runs alone, and a round places one of
+	// each, so the most parallel leaf's figure is enough rounds.
+	rounds = d.withinSlotLimits(rounds)
+	ledger := d.emptyLedger()
+	started := 0
+	for round := 0; round < rounds; round++ {
+		for _, b := range bookings {
+			if !ledger.admits(b, false) {
+				if ledger.admits(b, true) {
+					return started // the slot filler holds the free cores for it
+				}
+				continue
+			}
+			ledger.takeBooking(b, b.cores)
+			started++
+		}
+	}
+	return started
+}
+
+// handableLeafs is the enabled leafs, each with its head, that heads can hand
+// this machine and that can start on it: the run preview's runnable leafs,
+// less those whose runtime this machine does not offer their head
+// (leafRuntimeVerdict, the fetcher's own pre-request skip).
+func (d *Daemon) handableLeafs() []headLeaf {
+	if d.multiClient == nil {
+		return nil
+	}
+	var out []headLeaf
+	for _, srv := range d.multiClient.Servers() {
+		for _, leaf := range d.enabledLeafs(srv.Name) {
+			if d.leafNeedsAbsentGPU(leaf) || d.cannotStartReason(leaf) != "" {
+				continue
+			}
+			if _, missing, untrusted := leafRuntimeVerdict(leaf, d.runtimeRegistry, srv.Config); missing || untrusted {
+				continue
+			}
+			out = append(out, headLeaf{head: srv.Name, leaf: leaf})
+		}
+	}
+	return out
 }
 
 // slotPoolSize is how many execution slots the daemon allocates at start: as
@@ -2408,12 +2496,12 @@ func (d *Daemon) containerBufferFullVerdict(wu *runtime.WorkUnit) (bool, string)
 // tasks takes, its memory budget over its booked memory, and the volunteer's
 // max_running for it). At least one.
 //
-// The slot count is set by the most parallel enabled leaf, so on its own it
-// over-states how many units of a wider leaf, or of one the volunteer capped,
-// run together: sizing that leaf's buffer by it would hold work for tasks
-// that never start, which then sits toward its deadline. That is the
-// running-task limit that makes a client fetch far more than it can finish,
-// and the per-leaf buffer class below is what stops it.
+// The slot count is at least the most parallel enabled leaf's figure, so on
+// its own it over-states how many units of a wider leaf, or of one the
+// volunteer capped, run together: sizing that leaf's buffer by it would hold
+// work for tasks that never start, which then sits toward its deadline. That
+// is the running-task limit that makes a client fetch far more than it can
+// finish, and the per-leaf buffer class below is what stops it.
 func (d *Daemon) leafSlotsFor(leaf CachedLeafInfo) int {
 	n := d.maxSlots()
 	if m := d.leafRunnableAtOnce(leaf); m < n {
@@ -3606,8 +3694,12 @@ func (d *Daemon) abandonUnit(wu *runtime.WorkUnit, conn *ServerConnection, reaso
 	d.logger.Info("abandoned failed work unit back to head", "work_unit_id", wu.ID, "reason", reason)
 }
 
-// restoreCheckpoint downloads and extracts a checkpoint for a work unit.
-func (d *Daemon) restoreCheckpoint(ctx context.Context, wu *runtime.WorkUnit, prep *runtime.PrepareResult, conn *ServerConnection) {
+// restoreCheckpoint downloads and extracts a checkpoint for a work unit, and
+// reports whether it did. Every failure leaves the unit to start fresh, and the
+// slot then does not call the task resumed: before, a checkpoint that failed to
+// download (one over gRPC's 4 MiB receive limit, every time) was reported as
+// "resumed from checkpoint" while the unit ran from the beginning.
+func (d *Daemon) restoreCheckpoint(ctx context.Context, wu *runtime.WorkUnit, prep *runtime.PrepareResult, conn *ServerConnection) bool {
 	resp, getErr := conn.Client.GetCheckpoint(ctx, &lettucev1.GetCheckpointRequest{
 		WorkUnitId: wu.ID,
 	})
@@ -3616,24 +3708,25 @@ func (d *Daemon) restoreCheckpoint(ctx context.Context, wu *runtime.WorkUnit, pr
 			"work_unit_id", wu.ID,
 			"error", getErr,
 		)
-		return
+		return false
 	}
 	if !resp.HasCheckpoint {
-		return
+		return false
 	}
 	checkpointDir := filepath.Join(prep.WorkDir, "checkpoint")
 	if mkErr := os.MkdirAll(checkpointDir, 0755); mkErr != nil {
 		d.logger.Warn("failed to create checkpoint dir", "error", mkErr)
-		return
+		return false
 	}
 	if exErr := extractTar(resp.CheckpointData, checkpointDir); exErr != nil {
 		d.logger.Warn("failed to extract checkpoint", "error", exErr)
-		return
+		return false
 	}
 	d.logger.Info("restored checkpoint",
 		"work_unit_id", wu.ID,
 		"sequence", resp.CheckpointSequence,
 	)
+	return true
 }
 
 // runSlotHeartbeat (per-task heartbeat loop) is removed: per-task heartbeats no
@@ -4727,23 +4820,49 @@ func (s *vmNoticeState) forget(code string) {
 }
 
 // containerKillNote explains an exit code 137 on a container unit: 137 is a
-// kill, and for a container almost always the out-of-memory kill. When the unit
-// declares more than container work on this machine can be given — the engine's
-// VM is smaller than the declaration — the note says so with both figures, so
-// the abandon reason the head logs and the leaf-failing notice the volunteer
-// sees read "killed for memory: … VM …" instead of a bare exit code (TB-63).
-// Empty for any other exit code or a non-container unit.
-func (d *Daemon) containerKillNote(wu *runtime.WorkUnit, exitCode int) string {
-	if wu == nil || exitCode != 137 || wu.Runtime != runtime.RuntimeContainer {
+// kill, and for a container almost always the kill at its memory limit. The
+// note goes into the abandon reason the head logs and into the leaf-failing
+// notice the volunteer sees, so it says whose limit it was: the earlier "usually
+// out of memory at its 7000 MB limit" was read as the volunteer's own machine
+// running out, even on machines allowing Lettuce hundreds of gigabytes.
+//
+//   - The leaf's own limit: the figure the leaf declares, set by its owner and
+//     the same on every machine. Not this computer running out of memory.
+//   - Lettuce's default, when the leaf declares none: also the same everywhere.
+//   - Lowered here: the leaf declares more than this machine gave it. The
+//     container engine's VM (both figures and the VM's size, as before), or
+//     this machine's memory setting for Lettuce, with both figures.
+//
+// The figure is the limit the container was started with, as the runtime
+// reports it (ExecutionResult.MemoryLimitMB), not one recomputed at the kill
+// from a budget the volunteer may have changed while the unit ran. A result
+// that does not carry it (a container adopted from an earlier session) falls
+// back to the limit the current budget gives. Exit 137 is any SIGKILL, so the
+// note says "most likely". Empty for any other exit code or a non-container
+// unit.
+func (d *Daemon) containerKillNote(wu *runtime.WorkUnit, res *runtime.ExecutionResult) string {
+	if wu == nil || res == nil || res.ExitCode != 137 || wu.Runtime != runtime.RuntimeContainer {
 		return ""
 	}
-	budget := d.ContainerMemoryBudgetMB()
 	declared := int(wu.ExecutionSpec.MaxMemoryMB)
-	booked := runtime.BookedMemMB(declared, budget)
-	if engineMB := d.ContainerVMMemoryMB(); engineMB > 0 && declared > budget {
-		return fmt.Sprintf("killed for memory: the unit declares %d MB but container work on this machine is limited to %d MB by the container engine's VM of %d MB", declared, budget, engineMB)
+	limit := res.MemoryLimitMB
+	if limit <= 0 {
+		limit = runtime.BookedMemMB(declared, d.ContainerMemoryBudgetMB())
 	}
-	return fmt.Sprintf("killed, usually out of memory at its %d MB limit", booked)
+	if declared > limit {
+		// This machine gave the unit less than the leaf declares. Name what did:
+		// the VM, when it is what bounds container work's budget here, else the
+		// volunteer's own memory setting.
+		configMB := d.HostMemoryBudgetMB()
+		if engineMB := d.ContainerVMMemoryMB(); engineMB > 0 && (configMB <= 0 || d.ContainerMemoryBudgetMB() < configMB) {
+			return fmt.Sprintf("killed for memory: the unit declares %d MB but container work on this machine is limited to %d MB by the container engine's VM of %d MB", declared, limit, engineMB)
+		}
+		return fmt.Sprintf("killed, most likely for using more than its memory limit of %d MB: the leaf declares %d MB, and this machine's memory setting for Lettuce lowered that to %d MB", limit, declared, limit)
+	}
+	if declared <= 0 {
+		return fmt.Sprintf("killed, most likely for using more than its memory limit of %d MB, Lettuce's default for a leaf that declares none, the same on every machine; it does not mean this computer ran out of memory", limit)
+	}
+	return fmt.Sprintf("killed, most likely for using more than the leaf's own memory limit of %d MB, which the leaf's owner sets and which is the same on every machine; it does not mean this computer ran out of memory", limit)
 }
 
 // ContainerBackend reports the engine the registered container runtime is
